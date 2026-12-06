@@ -36,3 +36,9 @@ Also do **not** bump `api/versions.json` → `beta_version` or `v6_version` for 
 5. **Token refresh for Twitch *user* tokens is in-process** (`twitch_token_refresh()` background task in bot.py). There is **no** `refresh_twitch_tokens.py` for user tokens. The shared Specter **app** access token (`website.bot_chat_token`, Helix Send Chat Message) is checked by `./bot/refresh_twitch_app_token.py` via `token_refresh_scheduler`. Companion scripts: `refresh_custom_bot_tokens.py`, `refresh_spotify_tokens.py`, `refresh_streamelements_tokens.py`, `refresh_discord_tokens.py`.
 6. **Beta and V6 version strings never change** on routine fixes (see table above). Only stable gets patch bumps + public `docs/<ver>.md` releases.
 7. **5.9 is the shipped stable release.** New features go in `./bot/beta-v6.py` only. A stable critical fix still lands in `./bot/bot.py` and is mirrored to `./bot/beta.py` and `./bot/beta-v6.py`.
+
+## v6 hosting (2026-12-07)
+
+- v6 is **one shared process** (`v6-host.service`), not one process per channel. See `system_bot.md` (Multi-channel host).
+- While a streamer has v6 joined (`users.v6_joined=1`), stable and beta cannot run on their channel.
+- There is **no beta bot after v6**. `beta.py` is retired; do not add to it.

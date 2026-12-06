@@ -1,0 +1,18 @@
+[Unit]
+Description=BotOfTheSpecter v6 host (beta-v6.py, every joined channel in one process)
+After=network.target
+
+[Service]
+Type=simple
+User=botofthespecter
+Group=botofthespecter
+WorkingDirectory=/home/botofthespecter
+EnvironmentFile=-/home/botofthespecter/.env
+ExecStart=/home/botofthespecter/venvs/v6/bin/python -u /home/botofthespecter/beta-v6.py
+Restart=on-failure
+RestartSec=5
+# Give every channel time to leave cleanly before systemd stops waiting
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

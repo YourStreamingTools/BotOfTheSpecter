@@ -1,5 +1,6 @@
 # Standard library imports
 import os, re, sys, ast, signal, argparse, traceback, math, ssl, inspect, uuid
+import importlib.util
 import json, time, random, base64, operator, threading
 from asyncio import Queue, subprocess
 from asyncio import CancelledError as asyncioCancelledError
@@ -79,6 +80,471 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
+# ===== V6 multi-channel host =====
+# Run with no channel flags this file is the host: one process, one Twitch chat conduit, one copy of the channel code per joined streamer.
+# A copy is this same file loaded again with HOST_CONFIG set, so every command, integration, self mode and custom bot name keeps working per channel.
+SQL_HOST = os.getenv('SQL_HOST')
+SQL_USER = os.getenv('SQL_USER')
+SQL_PASSWORD = os.getenv('SQL_PASSWORD')
+CLIENT_ID = os.getenv('CLIENT_ID')
+CLIENT_SECRET = os.getenv('CLIENT_SECRET')
+BOT_ID = os.getenv('BOT_ID')
+OWNER_ID = os.getenv('OWNER_ID')
+HOST_CONFIG = globals().get("HOST_CONFIG")
+HOST_MODE = bool(__name__ == "__main__" and not HOST_CONFIG and "-channel" not in sys.argv)
+HOST_FILE = os.path.abspath(__file__)
+HOST_POLL_SECONDS = int(os.getenv("V6_HOST_POLL_SECONDS", "15"))
+HOST_MOD_CHECK_SECONDS = int(os.getenv("V6_HOST_MOD_CHECK_SECONDS", "300"))
+HOST_SPECTER_USER_ID = "971436498"
+# Twitch endpoints, overridable so the host can be exercised against a local stand-in
+HOST_HELIX_BASE = os.getenv("V6_HOST_HELIX_BASE", "https://api.twitch.tv/helix/")
+HOST_ID_BASE = os.getenv("V6_HOST_ID_BASE", "https://id.twitch.tv/")
+HOST_SPECTER_LOGIN = "botofthespecter"
+HOST_CUSTOM_MODULES_DIR = os.path.join(os.path.dirname(HOST_FILE), "custom_channel_modules")
+host_logger = getLogger("v6host")
+if not host_logger.handlers:
+    host_logger.setLevel(LoggingLevel)
+    _host_console = LoggingStreamHandler(sys.stdout)
+    _host_console.setFormatter(loggingFormatter('%(asctime)s - %(levelname)s - [HOST] %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
+    host_logger.addHandler(_host_console)
+
+
+def host_channel_config(row, announce=False, conduit_id=None):
+    # Turn one users row into the settings a channel copy needs. Returns (config, problem); problem is a short reason when it cannot join.
+    login = str(row.get("username") or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9_]+", login):
+        return None, "bad_username"
+    for key in ("twitch_user_id", "access_token", "refresh_token", "api_key"):
+        if not str(row.get(key) or "").strip():
+            return None, f"missing_{key}"
+    use_custom = bool(row.get("use_custom")) and bool(row.get("custom_bot_username")) and bool(row.get("custom_bot_verified"))
+    if row.get("use_custom") and not use_custom:
+        return None, "custom_bot_unverified"
+    use_self = bool(row.get("use_self")) and not use_custom
+    module_file = os.path.join(HOST_CUSTOM_MODULES_DIR, f"{login}.py")
+    return {
+        "channel": login,
+        "channel_id": str(row["twitch_user_id"]),
+        "token": str(row["access_token"]),
+        "refresh": str(row["refresh_token"]),
+        "apitoken": str(row["api_key"]),
+        "custom": use_custom,
+        "botusername": str(row["custom_bot_username"]).lower() if use_custom else None,
+        "self_mode": use_self,
+        "load_custom_module": bool(row.get("use_custom_module")) and os.path.isfile(module_file),
+        "announce": bool(announce),
+        "conduit_id": conduit_id,
+    }, None
+
+
+def host_settings_fingerprint(config):
+    # The part of a channel's settings that needs a rejoin when it changes (tokens refresh in place)
+    return (config["channel"], config["custom"], config["botusername"], config["self_mode"], config["load_custom_module"])
+
+
+def host_needs_mod_check(row, config):
+    # Self mode runs as the streamer and Specter's own channel needs no mod, so neither depends on moderator status
+    return not (config["self_mode"] or str(row.get("twitch_user_id")) == HOST_SPECTER_USER_ID)
+
+
+def host_decide(rows, joined, mod_state, now, mod_check_seconds=HOST_MOD_CHECK_SECONDS):
+    # Pure reconcile step. rows: users rows. joined: {twitch_user_id: fingerprint} for channels running now.
+    # mod_state: {twitch_user_id: (is_mod True/False/None, checked_at)}. Returns (to_join, to_leave, to_check, status).
+    to_join, to_leave, to_check, status, wanted = [], [], [], {}, set()
+    for row in rows:
+        tid = str(row.get("twitch_user_id") or "")
+        if not tid:
+            continue
+        opted_in = bool(row.get("v6_joined"))
+        config, problem = host_channel_config(row)
+        if not opted_in:
+            wanted.discard(tid)
+            if tid in joined:
+                to_leave.append((tid, "left"))
+            else:
+                status[tid] = "left"
+            continue
+        if problem:
+            if tid in joined:
+                to_leave.append((tid, problem))
+            else:
+                status[tid] = problem
+            continue
+        needs_mod = host_needs_mod_check(row, config)
+        is_mod, checked_at = mod_state.get(tid, (None, 0))
+        if needs_mod and (now - checked_at) >= mod_check_seconds:
+            to_check.append(tid)
+        if needs_mod and is_mod is False:
+            if tid in joined:
+                to_leave.append((tid, "not_mod"))
+            else:
+                status[tid] = "not_mod"
+            continue
+        if needs_mod and is_mod is None and tid not in joined:
+            status[tid] = "checking"
+            continue
+        wanted.add(tid)
+        if tid not in joined:
+            to_join.append(tid)
+        elif joined[tid] != host_settings_fingerprint(config):
+            to_leave.append((tid, "rejoin"))
+            to_join.append(tid)
+    for tid in list(joined):
+        if tid not in {str(r.get("twitch_user_id")) for r in rows}:
+            to_leave.append((tid, "left"))
+    return to_join, to_leave, to_check, status
+
+
+class HostBot(commands.AutoBot):
+    # The one TwitchIO connection. Chat for every joined channel arrives here on the shared conduit and is handed to that channel's copy.
+    def __init__(self, host, conduit_id, **options):
+        self.host = host
+        extra = {}
+        if conduit_id is not None:
+            extra["conduit_id"] = conduit_id
+        super().__init__(prefix="!", client_id=CLIENT_ID, client_secret=CLIENT_SECRET, bot_id=BOT_ID, owner_id=OWNER_ID,
+                         subscriptions=[], force_subscribe=False, shard_ids=[0] if conduit_id is True else None, **extra, **options)
+
+    async def setup_hook(self):
+        host_logger.info("Chat connection is set up")
+
+    async def event_ready(self):
+        self.host.chat_ready.set()
+        host_logger.info("Chat conduit is ready")
+
+    async def event_message(self, payload):
+        await self.host.route_chat(payload)
+
+    async def event_command_error(self, payload):
+        # Each channel copy reports its own command errors
+        return None
+
+
+class V6Host:
+    def __init__(self):
+        self.channels = {}          # twitch_user_id -> ChannelRuntime
+        self.mod_state = {}         # twitch_user_id -> (is_mod, checked_at)
+        self.reported = {}          # twitch_user_id -> last status written to the DB
+        self.bot = None
+        self.bot_task = None
+        self.conduit_id = None
+        self.chat_ready = asyncio.Event()
+        self.stopping = asyncio.Event()
+        self._app_token = None
+        self._app_token_expires = 0.0
+
+    # ---- database ----
+    async def db(self):
+        return await sql_connect(host=SQL_HOST, user=SQL_USER, password=SQL_PASSWORD, db="website", autocommit=True)
+
+    async def fetch_rows(self):
+        conn = await self.db()
+        try:
+            async with conn.cursor(DictCursor) as cur:
+                await cur.execute(
+                    "SELECT u.username, u.twitch_user_id, u.access_token, u.refresh_token, u.api_key, u.use_custom, u.use_self, "
+                    "u.use_custom_module, u.v6_joined, u.v6_status, cb.bot_username AS custom_bot_username, cb.is_verified AS custom_bot_verified, "
+                    "tba.twitch_access_token AS bot_access_token "
+                    "FROM users u "
+                    "LEFT JOIN custom_bots cb ON cb.channel_id IN (CAST(u.id AS CHAR), u.twitch_user_id) "
+                    "LEFT JOIN twitch_bot_access tba ON tba.twitch_user_id = u.twitch_user_id "
+                    "WHERE u.v6_joined = 1 OR u.v6_status IN ('joined','joining','checking','not_mod','leaving')"
+                )
+                fetched = await cur.fetchall()
+        finally:
+            conn.close()
+        # A user with more than one custom_bots row would otherwise show up twice; the verified one wins
+        unique = {}
+        for item in sorted(fetched, key=lambda r: not r.get("custom_bot_verified")):
+            unique.setdefault(str(item["twitch_user_id"]), item)
+        return list(unique.values())
+
+    async def write_status(self, twitch_user_id, status):
+        if self.reported.get(twitch_user_id) == status:
+            return
+        self.reported[twitch_user_id] = status
+        try:
+            conn = await self.db()
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute("UPDATE users SET v6_status = %s, v6_status_at = NOW() WHERE twitch_user_id = %s", (status[:64], twitch_user_id))
+            finally:
+                conn.close()
+        except Exception as e:
+            host_logger.error(f"Could not record status {status} for {twitch_user_id}: {e}")
+
+    # ---- twitch helpers ----
+    async def app_token(self, force=False):
+        now = time.monotonic()
+        if not force and self._app_token and now < self._app_token_expires:
+            return self._app_token
+        payload = {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "grant_type": "client_credentials"}
+        async with httpClientSession(timeout=ClientTimeout(total=20)) as session:
+            async with session.post(f"{HOST_ID_BASE}oauth2/token", data=payload) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"App access token request failed: HTTP {response.status}")
+                data = await response.json()
+        self._app_token = data["access_token"]
+        self._app_token_expires = now + max(60, int(data.get("expires_in", 3600)) - 300)
+        return self._app_token
+
+    async def helix(self, method, path, params=None, token=None):
+        # Helix call with an app token, or a user token when one is given. Returns (status, body).
+        for attempt in range(2):
+            bearer = token or await self.app_token(force=(attempt == 1))
+            headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {bearer}"}
+            async with httpClientSession(timeout=ClientTimeout(total=20)) as session:
+                async with session.request(method, f"{HOST_HELIX_BASE}{path}", headers=headers, params=params) as response:
+                    if response.status == 401 and attempt == 0 and not token:
+                        continue
+                    if response.status == 204:
+                        return 204, {}
+                    try:
+                        return response.status, await response.json(content_type=None)
+                    except Exception:
+                        return response.status, {}
+        return 401, {}
+
+    async def helix_list(self, path, params=None):
+        items, query = [], dict(params or {})
+        for _ in range(50):
+            status, body = await self.helix("GET", path, query)
+            if status != 200:
+                raise RuntimeError(f"GET {path} failed: HTTP {status}")
+            items.extend(body.get("data", []))
+            cursor = (body.get("pagination") or {}).get("cursor")
+            if not cursor:
+                break
+            query["after"] = cursor
+        return items
+
+    async def check_mod(self, row):
+        # True/False when Twitch answered, None when it could not be told (dead token, rate limit, outage): never treat that as an unmod
+        tokens = [t for t in (row.get("bot_access_token"), row.get("access_token")) if t]
+        for token in tokens:
+            status, body = await self.helix("GET", "moderation/moderators", {"broadcaster_id": row["twitch_user_id"], "user_id": HOST_SPECTER_USER_ID}, token=token)
+            if status == 200:
+                return any(str(m.get("user_id")) == HOST_SPECTER_USER_ID for m in body.get("data", []))
+            if status != 401:
+                return None
+        return None
+
+    async def refresh_streamer_token(self, row):
+        # Fresh tokens on join so a copy never starts with an expired access token. Twitch rotates the refresh token, so it is saved straight away.
+        body = {"grant_type": "refresh_token", "refresh_token": row["refresh_token"], "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET}
+        async with httpClientSession(timeout=ClientTimeout(total=20)) as session:
+            async with session.post(f"{HOST_ID_BASE}oauth2/token", data=body) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+        access, refresh = data.get("access_token"), data.get("refresh_token") or row["refresh_token"]
+        if not access:
+            return None
+        conn = await self.db()
+        try:
+            async with conn.cursor() as cur:
+                await cur.execute("UPDATE users SET access_token = %s, refresh_token = %s WHERE twitch_user_id = %s", (access, refresh, row["twitch_user_id"]))
+                await cur.execute("INSERT INTO twitch_bot_access (twitch_user_id, twitch_access_token) VALUES (%s, %s) ON DUPLICATE KEY UPDATE twitch_access_token = %s", (row["twitch_user_id"], access, access))
+        finally:
+            conn.close()
+        return access, refresh
+
+    # ---- chat connection ----
+    async def start_chat(self):
+        conduits = await self.helix_list("eventsub/conduits")
+        self.conduit_id = conduits[0]["id"] if conduits else True
+        host_logger.info("Adopting conduit " + str(self.conduit_id) if conduits else "No conduit yet, a new one will be created")
+        self.bot = HostBot(self, self.conduit_id)
+        self.bot_task = asyncio.create_task(self.bot.start(load_tokens=False, save_tokens=False, with_adapter=False))
+        done, _ = await asyncio.wait({self.bot_task, asyncio.create_task(self.chat_ready.wait())}, return_when=asyncio.FIRST_COMPLETED, timeout=120)
+        if self.bot_task in done:
+            self.bot_task.result()
+            raise RuntimeError("Chat connection stopped during startup")
+        if not self.chat_ready.is_set():
+            raise RuntimeError("Chat connection did not become ready in 120s")
+        try:
+            self.conduit_id = self.bot.conduit_info.id
+        except Exception:
+            pass
+
+    async def route_chat(self, payload):
+        room = getattr(payload, "broadcaster", None)
+        runtime = self.channels.get(str(room.id)) if room is not None else None
+        if runtime is None:
+            return
+        try:
+            await runtime.bot.event_message(payload)
+        except Exception as e:
+            host_logger.error(f"Chat handler failed for {runtime.config['channel']}: {type(e).__name__}: {e}")
+
+    async def sync_subscriptions(self):
+        # Keep chat subscriptions equal to the joined channels: add what is missing, drop strays and anything left on old per-channel conduits
+        subs = await self.helix_list("eventsub/subscriptions", {"type": "channel.chat.message"})
+        subs = [s for s in subs if (s.get("transport") or {}).get("method") == "conduit"]
+        have = {}
+        for sub in subs:
+            broadcaster = str(sub["condition"].get("broadcaster_user_id"))
+            runtime = self.channels.get(broadcaster)
+            ours = sub["transport"].get("conduit_id") == self.conduit_id
+            right_user = runtime is not None and str(sub["condition"].get("user_id")) == str(runtime.sub_user_id)
+            if ours and right_user and sub.get("status") == "enabled" and broadcaster not in have:
+                have[broadcaster] = sub["id"]
+                continue
+            if runtime is not None or ours:
+                await self.helix("DELETE", "eventsub/subscriptions", {"id": sub["id"]})
+        missing = [r for tid, r in self.channels.items() if tid not in have]
+        if missing and self.bot is not None:
+            result = await self.bot.multi_subscribe([eventsub.ChatMessageSubscription(broadcaster_user_id=r.config["channel_id"], user_id=r.sub_user_id) for r in missing])
+            for err in getattr(result, "errors", []) or []:
+                host_logger.warning(f"Chat subscription failed: {err}")
+
+    # ---- channel lifecycle ----
+    def load_channel_copy(self, config):
+        name = f"v6_channel_{config['channel']}"
+        spec = importlib.util.spec_from_file_location(name, HOST_FILE)
+        module = importlib.util.module_from_spec(spec)
+        module.__dict__["HOST_CONFIG"] = config
+        sys.modules[name] = module
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            sys.modules.pop(name, None)
+            raise
+        return name, module
+
+    async def join(self, row, announce):
+        tid = str(row["twitch_user_id"])
+        fresh = await self.refresh_streamer_token(row)
+        if fresh is None:
+            await self.write_status(tid, "reauth_needed")
+            host_logger.warning(f"{row['username']}: token refresh failed, the streamer needs to log in again")
+            return
+        row = dict(row, access_token=fresh[0], refresh_token=fresh[1])
+        config, problem = host_channel_config(row, announce=announce, conduit_id=self.conduit_id)
+        if problem:
+            await self.write_status(tid, problem)
+            return
+        await self.write_status(tid, "joining")
+        try:
+            name, module = self.load_channel_copy(config)
+            bot, sub_user_id = await module.hosted_prepare()
+        except Exception as e:
+            host_logger.error(f"{config['channel']}: could not start channel code: {type(e).__name__}: {e}")
+            await self.write_status(tid, "error")
+            return
+        runtime = ChannelRuntime(config, name, module, bot, sub_user_id, config_fingerprint=host_settings_fingerprint(config))
+        self.channels[tid] = runtime
+        runtime.task = asyncio.create_task(self.run_channel(runtime))
+        await self.write_status(tid, "joined")
+        host_logger.info(f"Joined {config['channel']}")
+
+    async def run_channel(self, runtime):
+        try:
+            await runtime.bot.event_ready()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            host_logger.error(f"{runtime.config['channel']}: startup failed: {type(e).__name__}: {e}")
+
+    async def leave(self, tid, reason):
+        runtime = self.channels.pop(str(tid), None)
+        if runtime is None:
+            return
+        if runtime.task is not None:
+            runtime.task.cancel()
+        try:
+            await runtime.module.hosted_stop()
+        except Exception as e:
+            host_logger.error(f"{runtime.config['channel']}: error while stopping: {type(e).__name__}: {e}")
+        sys.modules.pop(runtime.module_name, None)
+        host_logger.info(f"Left {runtime.config['channel']} ({reason})")
+        if reason != "rejoin":
+            await self.write_status(str(tid), reason)
+
+    async def reconcile(self):
+        rows = await self.fetch_rows()
+        by_id = {str(r["twitch_user_id"]): r for r in rows}
+        joined = {tid: rt.config_fingerprint for tid, rt in self.channels.items()}
+        to_join, to_leave, to_check, status = host_decide(rows, joined, self.mod_state, time.time())
+        for tid in to_check:
+            self.mod_state[tid] = (await self.check_mod(by_id[tid]), time.time())
+        if to_check:
+            to_join, to_leave, _, status = host_decide(rows, joined, self.mod_state, time.time(), mod_check_seconds=10 ** 9)
+        for tid, reason in to_leave:
+            await self.leave(tid, reason)
+        for tid, text in status.items():
+            await self.write_status(tid, text)
+        for tid in to_join:
+            await self.join(by_id[tid], announce=(by_id[tid].get("v6_status") not in ("joined", "joining")))
+        if to_join or to_leave:
+            await self.sync_subscriptions()
+
+    async def run(self):
+        await self.start_chat()
+        while not self.stopping.is_set():
+            try:
+                await self.reconcile()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                host_logger.error(f"Reconcile failed: {type(e).__name__}: {e}")
+            if self.bot_task.done():
+                raise RuntimeError(f"Chat connection ended: {self.bot_task.exception()!r}")
+            try:
+                await asyncio.wait_for(self.stopping.wait(), timeout=HOST_POLL_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+
+    async def shutdown(self):
+        for tid in list(self.channels):
+            await self.leave(tid, "host_stopped")
+        if self.bot is not None:
+            try:
+                await self.bot.close()
+            except Exception:
+                pass
+
+
+class ChannelRuntime:
+    def __init__(self, config, module_name, module, bot, sub_user_id, config_fingerprint):
+        self.config = config
+        self.module_name = module_name
+        self.module = module
+        self.bot = bot
+        self.sub_user_id = sub_user_id
+        self.config_fingerprint = config_fingerprint
+        self.task = None
+
+
+def run_host():
+    if not (SQL_HOST and CLIENT_ID and CLIENT_SECRET):
+        host_logger.error("SQL_HOST, CLIENT_ID and CLIENT_SECRET must be set")
+        return 1
+    host = V6Host()
+
+    async def main_host():
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, host.stopping.set)
+            except NotImplementedError:
+                signal.signal(sig, lambda *_: loop.call_soon_threadsafe(host.stopping.set))
+        host_logger.info(f"v6 host starting (poll {HOST_POLL_SECONDS}s, mod check {HOST_MOD_CHECK_SECONDS}s)")
+        try:
+            await host.run()
+        finally:
+            await host.shutdown()
+
+    try:
+        asyncio.run(main_host())
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if HOST_MODE:
+    sys.exit(run_host())
+
 # Custom channel modules — imported only when -load-custom-module is set (this channel's .py only).
 _MODULE_CLASSES: list = []
 _channel_modules: list = []  # Active instances, populated on event_ready
@@ -101,7 +567,31 @@ parser.add_argument(
     action="store_true",
     help="Load custom_channel_modules/{channel}.py for this channel only (opt-in via dashboard)",
 )
-args = parser.parse_args()
+# Hosted copies get HOST_CONFIG from the host above; run by hand with the flags above it is still a single-channel bot
+if HOST_CONFIG:
+    args = argparse.Namespace(
+        target_channel=HOST_CONFIG["channel"],
+        channel_id=str(HOST_CONFIG["channel_id"]),
+        channel_auth_token=HOST_CONFIG["token"],
+        refresh_token=HOST_CONFIG["refresh"],
+        api_token=HOST_CONFIG.get("apitoken"),
+        custom_mode=bool(HOST_CONFIG.get("custom")),
+        bot_username=HOST_CONFIG.get("botusername"),
+        self_mode=bool(HOST_CONFIG.get("self_mode")),
+        load_custom_module=bool(HOST_CONFIG.get("load_custom_module")),
+    )
+else:
+    args = parser.parse_args()
+
+# Hosted copies keep track of every task they start so leaving a channel cancels only that channel's work
+_hosted_tasks = set()
+if HOST_CONFIG:
+    _plain_create_task = create_task
+    def create_task(coro, **kwargs):
+        task = _plain_create_task(coro, **kwargs)
+        _hosted_tasks.add(task)
+        task.add_done_callback(_hosted_tasks.discard)
+        return task
 
 # Twitch bot settings
 CHANNEL_NAME = args.target_channel
@@ -302,7 +792,7 @@ builtin_aliases = {
 }
 
 # Logs
-logs_root = "/home/botofthespecter/logs"
+logs_root = os.getenv("BOT_LOGS_ROOT", "/home/botofthespecter/logs")
 logs_directory = os.path.join(logs_root, "logs")
 log_types = ["bot", "chat", "twitch", "api", "chat_history", "event_log", "websocket", "system", "integrations"]
 
@@ -384,7 +874,7 @@ def maybe_rotate_daily_logs(tz):
 loggers = {}
 for log_type in log_types:
     log_file = os.path.join(logs_directory, log_type, f"{CHANNEL_NAME}.txt")
-    loggers[log_type] = setup_logger(f"bot.{log_type}", log_file)
+    loggers[log_type] = setup_logger(f"bot.{CHANNEL_NAME}.{log_type}", log_file)
 
 # Access individual loggers
 bot_logger = loggers['bot']
@@ -664,8 +1154,10 @@ async def async_signal_cleanup():
     sys.exit(0)  # Exit the program
 
 # Register the signal handler
-signal.signal(signal.SIGTERM, signal_handler)
-signal.signal(signal.SIGINT, signal_handler)  # Handle Ctrl+C as well
+# A hosted copy shares its process with other channels, so the host owns the signals
+if not HOST_CONFIG:
+    signal.signal(signal.SIGTERM, signal_handler)
+    signal.signal(signal.SIGINT, signal_handler)  # Handle Ctrl+C as well
 
 # Direct MySQL connection wrapper (one connection per call, no pooling)
 class DirectConnection:
@@ -946,6 +1438,9 @@ async def refresh_twitch_token(current_refresh_token):
                                 # Insert or update the access token for the given twitch_user_id
                                 query = "INSERT INTO twitch_bot_access (twitch_user_id, twitch_access_token) VALUES (%s, %s) ON DUPLICATE KEY UPDATE twitch_access_token = %s;"
                                 await cursor.execute(query, (CHANNEL_ID, CHANNEL_AUTH, CHANNEL_AUTH))
+                                if HOST_CONFIG:
+                                    # Twitch rotates refresh tokens and the host reloads them from users after a restart
+                                    await cursor.execute("UPDATE users SET access_token = %s, refresh_token = %s WHERE twitch_user_id = %s", (CHANNEL_AUTH, REFRESH_TOKEN, CHANNEL_ID))
                                 await connection.commit()
                         except Exception as e:
                             twitch_logger.error(f"Database update failed: {e}")
@@ -4075,7 +4570,11 @@ class TwitchBot(commands.AutoBot):
                 backoff = min(backoff * 2, CHAT_BACKOFF_MAX)
 
     async def event_ready(self):
-        bot_logger.info(f'Logged in as "{self.user.name}"')
+        try:
+            logged_in_as = self.user.name
+        except Exception:
+            logged_in_as = BOT_USERNAME
+        bot_logger.info(f'Logged in as "{logged_in_as}"')
         await update_version_control()
         await load_media_settings()
         await load_song_request_cache()
@@ -4087,8 +4586,9 @@ class TwitchBot(commands.AutoBot):
         global chat_ready_once, chat_last_received
         chat_ready_once = True
         chat_last_received = time.monotonic()
-        await get_or_create_conduit(self)
-        looped_tasks["chat_conduit_watchdog"] = create_task(self.chat_conduit_watchdog())
+        if not HOST_CONFIG:
+            await get_or_create_conduit(self)
+            looped_tasks["chat_conduit_watchdog"] = create_task(self.chat_conduit_watchdog())
         await load_automated_shoutout_tracking()
         looped_tasks["check_stream_online"] = create_task(check_stream_online())
         looped_tasks["periodic_stream_metadata_refresh"] = create_task(periodic_stream_metadata_refresh())
@@ -4187,7 +4687,9 @@ class TwitchBot(commands.AutoBot):
         ready_wait_started = time_right_now()
         while not websocket_connected and (time_right_now() - ready_wait_started).total_seconds() < 8:
             await sleep(0.25)
-        await send_chat_message(f"SpecterSystems connected and ready! Running V{VERSION} {SYSTEM}")
+        # After a host restart every channel reloads, so only say hello when the streamer just joined
+        if not HOST_CONFIG or HOST_CONFIG.get("announce"):
+            await send_chat_message(f"SpecterSystems connected and ready! Running V{VERSION} {SYSTEM}")
 
     # Errors
     async def event_command_error(self, payload: commands.CommandErrorPayload) -> None:
@@ -14529,7 +15031,7 @@ async def resolve_spotify_short_link(short_url):
                 final_url = str(response.url)
                 body = await response.text()
     except Exception as e:
-        api_logger.error(f"Could not resolve Spotify short link {short_url}: {e}")
+        api_logger.error(f"[SONG REQUEST] Could not resolve Spotify short link {short_url}: {e}")
         return None
     if re.search(r'open\.spotify\.com/', final_url):
         return final_url
@@ -14551,7 +15053,7 @@ def resolve_profile_timezone(tz_name):
     try:
         return pytz_timezone(tz_name)
     except Exception:
-        bot_logger.warning(f"Unknown profile timezone {tz_name!r}, using UTC")
+        bot_logger.warning(f"[TIMEZONE] Unknown profile timezone {tz_name!r}, using UTC")
         return set_timezone.UTC
 
 # Function to move a date or date-time to the same day next year (29 Feb becomes 28 Feb when next year isn't a leap year)
@@ -18980,10 +19482,10 @@ async def update_version_control():
     global SYSTEM, VERSION, CHANNEL_NAME
     try:
         # Paths must match bots_api VERSION_FILE_BY_TYPE (stable / beta / v6 / custom)
-        directory = "/home/botofthespecter/logs/version/"
-        beta_directory = "/home/botofthespecter/logs/version/beta/"
-        v6_directory = "/home/botofthespecter/logs/version/v6/"
-        custom_directory = "/home/botofthespecter/logs/version/custom/"
+        directory = os.path.join(logs_root, "version") + os.sep
+        beta_directory = os.path.join(logs_root, "version", "beta") + os.sep
+        v6_directory = os.path.join(logs_root, "version", "v6") + os.sep
+        custom_directory = os.path.join(logs_root, "version", "custom") + os.sep
         for d in (directory, beta_directory, v6_directory, custom_directory):
             if not os.path.exists(d):
                 os.makedirs(d)
@@ -22809,7 +23311,7 @@ async def _fetch_custom_bot_user_id() -> str:
     try:
         async with httpClientSession() as _session:
             _headers = {"Authorization": f"Bearer {BOT_OAUTH_TOKEN}", "Client-ID": CLIENT_ID}
-            async with _session.get("https://api.twitch.tv/helix/users", headers=_headers) as _resp:
+            async with _session.get(f"{HOST_HELIX_BASE}users", headers=_headers) as _resp:
                 if _resp.status == 200:
                     _data = await _resp.json()
                     _users = _data.get("data", [])
@@ -22818,6 +23320,49 @@ async def _fetch_custom_bot_user_id() -> str:
     except Exception as _e:
         system_logger.error(f"Failed to fetch custom bot user ID: {_e}")
     return CHANNEL_ID
+
+async def hosted_prepare():
+    # Build this channel's bot object without logging in: the host owns the Twitch connection and conduit.
+    # Returns the chat user id the host must subscribe as for this channel.
+    global BOTS_TWITCH_BOT, CHAT_SUB_USER_ID, CONDUIT_ID
+    if SELF_MODE:
+        bot_user_id = CHANNEL_ID
+    elif CUSTOM_MODE:
+        bot_user_id = await _fetch_custom_bot_user_id()
+    else:
+        bot_user_id = "971436498"
+    CHAT_SUB_USER_ID = bot_user_id
+    CONDUIT_ID = HOST_CONFIG.get("conduit_id")
+    bot = TwitchBot(prefix='!', client_id=CLIENT_ID, client_secret=CLIENT_SECRET, bot_id=BOT_ID, owner_id=OWNER_ID, subscriptions=[], force_subscribe=False)
+    await bot.setup_hook()
+    BOTS_TWITCH_BOT = bot
+    return bot, bot_user_id
+
+async def hosted_stop():
+    # Stop everything this channel started, leaving the other channels in the process alone
+    global _shared_http_session
+    for fn in (lambda: specterSocket.disconnect(), lambda: streamelements_socket.disconnect()):
+        try:
+            await fn()
+        except Exception:
+            pass
+    try:
+        ssh_manager.close_all_connections()
+    except Exception:
+        pass
+    pending = [t for t in list(scheduled_tasks) + list(looped_tasks.values()) + list(_hosted_tasks) if not t.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    scheduled_tasks.clear()
+    looped_tasks.clear()
+    if _shared_http_session is not None:
+        try:
+            await _shared_http_session.close()
+        except Exception:
+            pass
+        _shared_http_session = None
 
 async def main() -> None:
     global BOTS_TWITCH_BOT, CHAT_SUB_USER_ID

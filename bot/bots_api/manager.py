@@ -996,6 +996,8 @@ async def start_bot(
     channel = channel.lower()
     if bot_type not in CONTROL_TYPES:
         return {"success": False, "state": "error", "message": f"Invalid bot_type: {bot_type}"}
+    if bot_type == "v6":
+        return {"success": False, "state": "error", "message": "v6 runs in the shared v6 host (v6-host.service). Join the channel from the dashboard instead."}
     if custom and self_mode:
         return {"success": False, "state": "error", "message": "custom and self are mutually exclusive"}
     if self_mode and bot_type not in ("beta", "stable", "v6"):
