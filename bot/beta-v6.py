@@ -997,6 +997,9 @@ CHAT_SILENCE_REPAIR_AFTER = 900         # seconds of live-stream silence before 
 CHAT_FORCED_REPAIR_COOLDOWN = 900       # minimum seconds between forced re-associations
 CHAT_BACKOFF_START = 5
 CHAT_BACKOFF_MAX = 300
+CHAT_SHARD_COUNT = 1                    # one shard is plenty for a single channel and halves the websockets Twitch counts per IP
+CHAT_WS_URL = "https://eventsub.wss.twitch.tv/ws"
+CHAT_RATE_LIMIT_WAIT = 300              # seconds to hold off while Twitch answers 429 on the eventsub websocket
 _app_token_cache = {"token": None, "expires": 0.0}
 _app_token_lock = None
 chat_last_received = None               # monotonic seconds of the last chat message for this channel
@@ -1061,6 +1064,24 @@ async def fetch_chat_subscriptions():
     # Every channel.chat.message subscription on conduits for this client id
     subs = await twitch_app_list("eventsub/subscriptions", {"type": "channel.chat.message"})
     return [s for s in subs if (s.get("transport") or {}).get("method") == "conduit"]
+
+async def chat_ws_status():
+    # Plain GET on the eventsub websocket host; Twitch answers 429 here while this IP is rate limited. None if unreachable.
+    try:
+        async with httpClientSession() as session:
+            async with session.get(CHAT_WS_URL, timeout=ClientTimeout(total=10)) as resp:
+                return resp.status
+    except Exception:
+        return None
+
+async def chat_ws_failure_note():
+    # Extra detail for association failures, since TwitchIO only logs the real connect error at debug level
+    status = await chat_ws_status()
+    if status == 429:
+        return " [Twitch is rate limiting websocket connections from this IP (HTTP 429)]"
+    if status is None:
+        return " [eventsub websocket host unreachable from this server]"
+    return ""
 
 async def resolve_chat_conduit():
     # Pick the conduit this channel process should own.
@@ -3902,11 +3923,13 @@ class TwitchBot(commands.AutoBot):
     # Minimal Component surface for TwitchIO when Command._injected is the bot instance.
     __all_guards__ = ()
 
-    def __init__(self, prefix, client_id, client_secret, bot_id, owner_id, subscriptions, force_subscribe, conduit_id=None):
+    def __init__(self, prefix, client_id, client_secret, bot_id, owner_id, subscriptions, force_subscribe, conduit_id=None, shard_ids=None):
         extra_options = {}
         if conduit_id is not None:
             # A conduit id to adopt, or True to create a new one; left out, TwitchIO guesses
             extra_options["conduit_id"] = conduit_id
+        if shard_ids:
+            extra_options["shard_ids"] = shard_ids
         super().__init__(
                 prefix=prefix,
                 case_insensitive=True,
@@ -3970,7 +3993,7 @@ class TwitchBot(commands.AutoBot):
             problems.append("conduit missing")
             bot_logger.error(f"[CHAT WATCHDOG] Conduit {conduit_id} no longer exists on Twitch. Creating a new one.")
             old_sockets = list(info.websockets.values())
-            self._shard_ids = []
+            self._shard_ids = list(range(CHAT_SHARD_COUNT))
             self._subbed = False
             await self._generate_new_conduit()
             for sock in old_sockets:
@@ -4000,6 +4023,8 @@ class TwitchBot(commands.AutoBot):
             broken = list(range(info.shard_count or 0))
         if broken:
             problems.append(f"shards {broken}")
+            if await chat_ws_status() == 429:
+                raise RuntimeError("Twitch is rate limiting websocket connections from this IP (HTTP 429), not opening new shard sockets")
             bot_logger.warning(f"[CHAT WATCHDOG] Re-associating chat shard(s) {broken} on conduit {conduit_id}")
             await self._associate_shards(broken)
         # The chat subscription must exist on this conduit and be enabled
@@ -4042,7 +4067,10 @@ class TwitchBot(commands.AutoBot):
             except asyncioCancelledError:
                 raise
             except Exception as e:
-                bot_logger.error(f"[CHAT WATCHDOG] Check failed: {type(e).__name__}: {e}. Retrying in {backoff}s")
+                note = await chat_ws_failure_note() if "associate" in str(e) else ""
+                if "HTTP 429" in f"{e}{note}":
+                    backoff = max(backoff, CHAT_RATE_LIMIT_WAIT)
+                bot_logger.error(f"[CHAT WATCHDOG] Check failed: {type(e).__name__}: {e}{note}. Retrying in {backoff}s")
                 await sleep(backoff)
                 backoff = min(backoff * 2, CHAT_BACKOFF_MAX)
 
@@ -22805,6 +22833,10 @@ async def main() -> None:
     while True:
         try:
             # Each channel owns its own conduit; an app token is needed to look them up
+            if await chat_ws_status() == 429:
+                bot_logger.warning(f"[CHAT CONDUIT] Twitch is rate limiting websocket connections from this IP (HTTP 429). Not connecting, waiting {CHAT_RATE_LIMIT_WAIT}s")
+                await sleep(CHAT_RATE_LIMIT_WAIT)
+                continue
             conduit_choice = await resolve_chat_conduit()
             if conduit_choice is True:
                 bot_logger.info("[CHAT CONDUIT] No conduit of our own yet, a new one will be created")
@@ -22818,7 +22850,8 @@ async def main() -> None:
                 owner_id=OWNER_ID,
                 subscriptions=subs,
                 force_subscribe=True,
-                conduit_id=conduit_choice
+                conduit_id=conduit_choice,
+                shard_ids=list(range(CHAT_SHARD_COUNT)) if conduit_choice is True else None
             ) as bot:
                 BOTS_TWITCH_BOT = bot
                 await bot.add_token(BOT_OAUTH_TOKEN, REFRESH_TOKEN)
@@ -22830,7 +22863,10 @@ async def main() -> None:
             if chat_ready_once:
                 raise
             # Setup failed before the bot was ready (for example a Twitch API error). Keep trying.
-            bot_logger.error(f"[CHAT CONDUIT] Startup failed: {type(e).__name__}: {e}. Retrying in {backoff}s")
+            note = await chat_ws_failure_note() if "associate" in str(e) else ""
+            if "HTTP 429" in note:
+                backoff = max(backoff, CHAT_RATE_LIMIT_WAIT)
+            bot_logger.error(f"[CHAT CONDUIT] Startup failed: {type(e).__name__}: {e}{note}. Retrying in {backoff}s")
             await sleep(backoff)
             backoff = min(backoff * 2, CHAT_BACKOFF_MAX)
 
