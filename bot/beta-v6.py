@@ -16,7 +16,7 @@ from logging.handlers import WatchedFileHandler as LoggerFileHandler
 from logging import Formatter as loggingFormatter
 from logging import INFO as LoggingLevel
 from pathlib import Path
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from collections import defaultdict, deque
 
 # Third-party imports
@@ -80,9 +80,86 @@ try:
 except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 
+# ===== Per-channel state =====
+# One process serves every joined channel. Anything that belongs to a single channel lives on a ChannelState, and CH.<name> is the active channel's copy.
+# The host binds a channel before it runs that channel's code, and tasks started from there keep the binding.
+_state_var = ContextVar("v6_channel_state")
+_plain_create_task = create_task
+_socket_handlers = {"specterSocket": [], "streamelements_socket": []}
+
+class ChannelState:
+    def __init__(self):
+        self._tasks = set()
+
+    def make_context(self):
+        # A fresh copy of the current context with this channel active; hand it to create_task(context=...)
+        context = copy_context()
+        context.run(_state_var.set, self)
+        return context
+
+    def bind(self):
+        return _BoundChannel(self)
+
+class _BoundChannel:
+    def __init__(self, state):
+        self.state, self.token = state, None
+
+    def __enter__(self):
+        self.token = _state_var.set(self.state)
+        return self.state
+
+    def __exit__(self, *exc):
+        _state_var.reset(self.token)
+        return False
+
+class _ChannelProxy:
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        try:
+            state = _state_var.get()
+        except LookupError:
+            raise RuntimeError(f"no channel is active, so {name} has no value") from None
+        return getattr(state, name)
+
+    def __setattr__(self, name, value):
+        setattr(_state_var.get(), name, value)
+
+    def __delattr__(self, name):
+        delattr(_state_var.get(), name)
+
+CH = _ChannelProxy()
+
+def create_task(coro, **kwargs):
+    # Same as asyncio's, plus remembers the task on its channel so leaving a channel can cancel exactly its work
+    task = _plain_create_task(coro, **kwargs)
+    state = _state_var.get(None)
+    if state is not None:
+        state._tasks.add(task)
+        task.add_done_callback(state._tasks.discard)
+    return task
+
+class _SocketHandlers:
+    # Collects @socket.event / @socket.on handlers once; each channel's own socket gets them when the channel is set up
+    def __init__(self, socket_name):
+        self.socket_name = socket_name
+
+    def event(self, func):
+        _socket_handlers[self.socket_name].append((func.__name__, func))
+        return func
+
+    def on(self, event_name):
+        def register(func):
+            _socket_handlers[self.socket_name].append((event_name, func))
+            return func
+        return register
+
+specter_socket_handlers = _SocketHandlers("specterSocket")
+streamelements_socket_handlers = _SocketHandlers("streamelements_socket")
+
 # ===== V6 multi-channel host =====
-# Run with no channel flags this file is the host: one process, one Twitch chat conduit, one copy of the channel code per joined streamer.
-# A copy is this same file loaded again with HOST_CONFIG set, so every command, integration, self mode and custom bot name keeps working per channel.
+# This file is the whole bot: one process, one Twitch chat conduit, one shared copy of the code serving every joined streamer.
+# Each channel's own state lives on a ChannelState (CH.<name>), so every command, integration, self mode and custom bot name works per channel.
 SQL_HOST = os.getenv('SQL_HOST')
 SQL_USER = os.getenv('SQL_USER')
 SQL_PASSWORD = os.getenv('SQL_PASSWORD')
@@ -90,8 +167,7 @@ CLIENT_ID = os.getenv('CLIENT_ID')
 CLIENT_SECRET = os.getenv('CLIENT_SECRET')
 BOT_ID = os.getenv('BOT_ID')
 OWNER_ID = os.getenv('OWNER_ID')
-HOST_CONFIG = globals().get("HOST_CONFIG")
-HOST_MODE = bool(__name__ == "__main__" and not HOST_CONFIG and "-channel" not in sys.argv)
+HOST_MODE = __name__ == "__main__"
 HOST_FILE = os.path.abspath(__file__)
 HOST_POLL_SECONDS = int(os.getenv("V6_HOST_POLL_SECONDS", "15"))
 HOST_MOD_CHECK_SECONDS = int(os.getenv("V6_HOST_MOD_CHECK_SECONDS", "300"))
@@ -374,7 +450,7 @@ class V6Host:
         if runtime is None:
             return
         try:
-            await runtime.bot.event_message(payload)
+            await self.in_channel(runtime.state, runtime.bot.event_message(payload))
         except Exception as e:
             host_logger.error(f"Chat handler failed for {runtime.config['channel']}: {type(e).__name__}: {e}")
 
@@ -400,18 +476,16 @@ class V6Host:
                 host_logger.warning(f"Chat subscription failed: {err}")
 
     # ---- channel lifecycle ----
-    def load_channel_copy(self, config):
-        name = f"v6_channel_{config['channel']}"
-        spec = importlib.util.spec_from_file_location(name, HOST_FILE)
-        module = importlib.util.module_from_spec(spec)
-        module.__dict__["HOST_CONFIG"] = config
-        sys.modules[name] = module
-        try:
-            spec.loader.exec_module(module)
-        except BaseException:
-            sys.modules.pop(name, None)
-            raise
-        return name, module
+    def new_channel(self, config):
+        # One ChannelState per joined streamer, set up by the same code for everyone
+        state = ChannelState()
+        with state.bind():
+            init_channel_state(state, config)
+        return state
+
+    async def in_channel(self, state, coroutine):
+        # Run a coroutine as that channel: names like CH.stream_online resolve to this channel's values
+        return await asyncio.create_task(coroutine, context=state.make_context())
 
     async def join(self, row, announce):
         tid = str(row["twitch_user_id"])
@@ -427,15 +501,15 @@ class V6Host:
             return
         await self.write_status(tid, "joining")
         try:
-            name, module = self.load_channel_copy(config)
-            bot, sub_user_id = await module.hosted_prepare()
+            state = self.new_channel(config)
+            bot, sub_user_id = await self.in_channel(state, hosted_prepare())
         except Exception as e:
             host_logger.error(f"{config['channel']}: could not start channel code: {type(e).__name__}: {e}")
             await self.write_status(tid, "error")
             return
-        runtime = ChannelRuntime(config, name, module, bot, sub_user_id, config_fingerprint=host_settings_fingerprint(config))
+        runtime = ChannelRuntime(config, state, bot, sub_user_id, config_fingerprint=host_settings_fingerprint(config))
         self.channels[tid] = runtime
-        runtime.task = asyncio.create_task(self.run_channel(runtime))
+        runtime.task = asyncio.create_task(self.run_channel(runtime), context=state.make_context())
         await self.write_status(tid, "joined")
         host_logger.info(f"Joined {config['channel']}")
 
@@ -454,10 +528,9 @@ class V6Host:
         if runtime.task is not None:
             runtime.task.cancel()
         try:
-            await runtime.module.hosted_stop()
+            await self.in_channel(runtime.state, hosted_stop())
         except Exception as e:
             host_logger.error(f"{runtime.config['channel']}: error while stopping: {type(e).__name__}: {e}")
-        sys.modules.pop(runtime.module_name, None)
         host_logger.info(f"Left {runtime.config['channel']} ({reason})")
         if reason != "rejoin":
             await self.write_status(str(tid), reason)
@@ -507,10 +580,9 @@ class V6Host:
 
 
 class ChannelRuntime:
-    def __init__(self, config, module_name, module, bot, sub_user_id, config_fingerprint):
+    def __init__(self, config, state, bot, sub_user_id, config_fingerprint):
         self.config = config
-        self.module_name = module_name
-        self.module = module
+        self.state = state
         self.bot = bot
         self.sub_user_id = sub_user_id
         self.config_fingerprint = config_fingerprint
@@ -543,73 +615,28 @@ def run_host():
     return 0
 
 
-if HOST_MODE:
-    sys.exit(run_host())
 
 # Custom channel modules — imported only when -load-custom-module is set (this channel's .py only).
-_MODULE_CLASSES: list = []
-_channel_modules: list = []  # Active instances, populated on event_ready
-_loaded_custom_module = None  # importlib package for this channel, or None
-botofthespecter_module = None  # soft-loaded for bot-home AI only
 
-# Parse command-line arguments
-parser = argparse.ArgumentParser(description="BotOfTheSpecter Chat Bot")
-parser.add_argument("-channel", dest="target_channel", required=True, help="Target Twitch channel name")
-parser.add_argument("-channelid", dest="channel_id", required=True, help="Twitch user ID")
-parser.add_argument("-token", dest="channel_auth_token", required=True, help="Auth Token for authentication")
-parser.add_argument("-refresh", dest="refresh_token", required=True, help="Refresh Token for authentication")
-parser.add_argument("-apitoken", dest="api_token", required=False, help="API Token for Websocket Server")
-parser.add_argument("-custom", dest="custom_mode", action="store_true", help="Enable custom bot mode")
-parser.add_argument("-botusername", dest="bot_username", required=False, help="Bot's Twitch username (required when -custom is used)")
-parser.add_argument("-self", dest="self_mode", action="store_true", help="Enable self mode (use broadcaster account)")
-parser.add_argument(
-    "-load-custom-module",
-    dest="load_custom_module",
-    action="store_true",
-    help="Load custom_channel_modules/{channel}.py for this channel only (opt-in via dashboard)",
-)
-# Hosted copies get HOST_CONFIG from the host above; run by hand with the flags above it is still a single-channel bot
-if HOST_CONFIG:
-    args = argparse.Namespace(
-        target_channel=HOST_CONFIG["channel"],
-        channel_id=str(HOST_CONFIG["channel_id"]),
-        channel_auth_token=HOST_CONFIG["token"],
-        refresh_token=HOST_CONFIG["refresh"],
-        api_token=HOST_CONFIG.get("apitoken"),
-        custom_mode=bool(HOST_CONFIG.get("custom")),
-        bot_username=HOST_CONFIG.get("botusername"),
-        self_mode=bool(HOST_CONFIG.get("self_mode")),
-        load_custom_module=bool(HOST_CONFIG.get("load_custom_module")),
-    )
-else:
-    args = parser.parse_args()
+  # Active instances, populated on event_ready
+  # importlib package for this channel, or None
+  # soft-loaded for bot-home AI only
 
-# Hosted copies keep track of every task they start so leaving a channel cancels only that channel's work
-_hosted_tasks = set()
-if HOST_CONFIG:
-    _plain_create_task = create_task
-    def create_task(coro, **kwargs):
-        task = _plain_create_task(coro, **kwargs)
-        _hosted_tasks.add(task)
-        task.add_done_callback(_hosted_tasks.discard)
-        return task
+# This channel's settings from the host
+
+
 
 # Twitch bot settings
-CHANNEL_NAME = args.target_channel
-CHANNEL_ID = args.channel_id
-CHANNEL_AUTH = args.channel_auth_token
-REFRESH_TOKEN = args.refresh_token
-API_TOKEN = args.api_token
-SELF_MODE = args.self_mode
-CUSTOM_MODE = args.custom_mode or SELF_MODE
-LOAD_CUSTOM_MODULE = bool(args.load_custom_module)
-if args.custom_mode:
-    BOT_USERNAME = args.bot_username
-elif SELF_MODE:
-    BOT_USERNAME = args.target_channel
-else:
-    BOT_USERNAME = "botofthespecter"
-IGNORED_WELCOME_USERNAMES = {"botofthespecter", (BOT_USERNAME or "").lower()}
+
+
+
+
+
+
+
+
+
+
 
 
 def _discover_channel_module_classes(mod) -> list:
@@ -635,10 +662,10 @@ def _discover_channel_module_classes(mod) -> list:
 
 def _load_opt_in_custom_module(channel_name: str) -> None:
     # Import only custom_channel_modules/{channel}.py when -load-custom-module is set.
-    global _MODULE_CLASSES, _loaded_custom_module
-    _MODULE_CLASSES = []
-    _loaded_custom_module = None
-    if not LOAD_CUSTOM_MODULE:
+    pass
+    CH._MODULE_CLASSES = []
+    CH._loaded_custom_module = None
+    if not CH.LOAD_CUSTOM_MODULE:
         return
     ch = (channel_name or "").lower().strip()
     if not ch or not re.fullmatch(r"[a-z0-9_]+", ch):
@@ -647,32 +674,32 @@ def _load_opt_in_custom_module(channel_name: str) -> None:
     try:
         import importlib
         mod = importlib.import_module(f"custom_channel_modules.{ch}")
-        _loaded_custom_module = mod
-        _MODULE_CLASSES = _discover_channel_module_classes(mod)
-        if not _MODULE_CLASSES:
+        CH._loaded_custom_module = mod
+        CH._MODULE_CLASSES = _discover_channel_module_classes(mod)
+        if not CH._MODULE_CLASSES:
             print(f"[module] Loaded custom_channel_modules.{ch} but found no claims_channel classes")
         else:
-            print(f"[module] Opt-in load: custom_channel_modules.{ch} classes={[c.__name__ for c in _MODULE_CLASSES]}")
+            print(f"[module] Opt-in load: custom_channel_modules.{ch} classes={[c.__name__ for c in CH._MODULE_CLASSES]}")
     except Exception as exc:
         print(f"[module] Failed to import custom_channel_modules.{ch}: {exc}")
-        _loaded_custom_module = None
-        _MODULE_CLASSES = []
+        CH._loaded_custom_module = None
+        CH._MODULE_CLASSES = []
 
 
 def _get_botofthespecter_home_helpers():
     # Soft-import bot-home AI helpers only when needed (not a channel opt-in module).
-    global botofthespecter_module
-    if botofthespecter_module is not None:
-        return botofthespecter_module
+    pass
+    if CH.botofthespecter_module is not None:
+        return CH.botofthespecter_module
     try:
         from custom_channel_modules import botofthespecter as _bots
-        botofthespecter_module = _bots
-        return botofthespecter_module
+        CH.botofthespecter_module = _bots
+        return CH.botofthespecter_module
     except Exception:
         return None
 
 
-_load_opt_in_custom_module(CHANNEL_NAME)
+
 
 # TaskCursorWrapper to transparently route streamer's task queries to streamer_tasks table
 class TaskCursorWrapper:
@@ -690,10 +717,7 @@ class TaskCursorWrapper:
 
 VERSION = "6.0.0"
 # Use V6 (not BETA) so version-control files don't overwrite the beta track.
-if CUSTOM_MODE:
-    SYSTEM = "CUSTOM"
-else:
-    SYSTEM = "V6"
+
 SQL_HOST = os.getenv('SQL_HOST')
 SQL_USER = os.getenv('SQL_USER')
 SQL_PASSWORD = os.getenv('SQL_PASSWORD')
@@ -712,18 +736,14 @@ EXCHANGE_RATE_API_KEY = os.getenv('EXCHANGE_RATE_API')
 HYPERATE_API_KEY = os.getenv('HYPERATE_API_KEY')
 OPENAI_API_KEY = os.getenv('OPENAI_KEY')
 WEBSITE_TWITCH_CREDS_CACHE_TTL = 60
-_website_twitch_creds_cache = {
-    "loaded_at": 0.0,
-    "access_token": TWITCH_OAUTH_API_TOKEN,
-    "client_id": TWITCH_OAUTH_API_CLIENT_ID,
-}
+
 OPENAI_INSTRUCTIONS_ENDPOINT = 'https://api.botofthespecter.com/chat-instructions'
-_cached_instructions = None
-_cached_instructions_time = 0
-_cached_ad_instructions = None
-_cached_ad_instructions_time = 0
-_cached_home_instructions = None
-_cached_home_instructions_time = 0
+
+
+
+
+
+
 INSTRUCTIONS_CACHE_TTL = int('300') # seconds
 HISTORY_DIR = '/home/botofthespecter/ai/chat-history'
 # ContextVars track the current chat message author so send_chat_message can log bot replies to AI history
@@ -733,7 +753,7 @@ BOT_HOME_CHANNEL_NAME = 'botofthespecter'
 BOT_HOME_AI_HISTORY_DIR = '/home/botofthespecter/ai/bot-channel-chat-history'
 # Recent chat kept in memory for AI ad-break messages; cleared at stream start and after each AI ad message
 AD_BREAK_CHAT_MAX_LINES = 300
-ad_break_chat_history = deque(maxlen=AD_BREAK_CHAT_MAX_LINES)
+
 # Max allowed characters per chat message; reserve room for possible prefixes like @username
 MAX_CHAT_MESSAGE_LENGTH = 500
 # A long message is split into at most this many chat lines; anything beyond is cut so one oversized reply (API text, AI output) can't flood chat
@@ -751,46 +771,11 @@ SSH_HOSTS = {
     'WEB': os.getenv('WEB-HOST'),
     'BILLING': os.getenv('BILLING-HOST')
 }
-builtin_commands = {
-    "commands", "bot", "roadmap", "quote", "rps", "story", "roulette", "songrequest", "songqueue", "watchtime",
-    "version", "convert", "subathon", "todo", "todolist", "note", "notes", "kill", "points", "store", "slots", "game", "joke", "ping",
-    "weather", "time", "song", "translate", "cheerleader", "steam", "schedule", "mybits", "lurk", "unlurk", "lurking",
-    "lurklead", "userslurking", "clip", "subscription", "hug", "highfive", "kiss", "uptime", "typo", "typos", "followage",
-    "deaths", "heartrate", "gamble", "joinraffle", "leaveraffle", "puzzles",
-    "task", "done", "rename", "remove", "taskclear", "mytasks",
-    "now", "later", "soon", "backlog",
-    "project", "projects", "personaltimer", "checktimer", "stoptimer", "tasktimer", "taskhelp", "timerhelp",
-    "wordreplaceoff", "wordreplaceon",
-    "pet", "feed", "play", "sad", "sleep",
-    "mybirthday", "updatebirthday"
-}
+
 # Commands that must use a per-user cooldown bucket (not global 'default'). A global bucket lets one viewer's use lock the command for every other viewer.
-per_user_cooldown_commands = {
-    # Task list / personal timer
-    "task", "done", "rename", "remove", "mytasks",
-    "now", "later", "soon", "backlog",
-    "project", "projects", "personaltimer", "checktimer", "stoptimer",
-    # Social / self-targeted interactions
-    "hug", "highfive", "kiss",
-    "lurk", "unlurk", "lurking", "lurklead",
-    "points", "mybits", "typo", "typos",
-    "followage", "subscription", "watchtime",
-    "rps", "roulette", "gamble", "slots",
-    "pet", "feed", "play", "sad", "sleep",
-    "joinraffle", "leaveraffle",
-    "mybirthday", "updatebirthday", "addbirthday",
-    "note", "notes",
-}
-mod_commands = {
-    "addcommand", "removecommand", "disablecommand", "enablecommand", "editcommand", "removetypos", "addpoints", "removepoints", "permit", "removequote", "quoteadd",
-    "settitle", "setgame", "edittypos", "deathadd", "deathremove", "shoutout", "marker", "checkupdate", "startlotto", "drawlotto",
-    "skipsong", "wsstatus", "dbstatus", "obs", "createraffle", "startraffle", "stopraffle", "drawraffle", "forceoffline", "forceonline", "craft", "removesong",
-    "puzzledone", "warn", "addbirthday", "permitsong", "srreset"
-}
-builtin_aliases = {
-    "cmds", "back", "so", "typocount", "edittypo", "removetypo", "death+", "death-", "mysub", "sr", "lurkleader", "skip",
-    "rafflejoin", "raffle", "ttimer", "stimer", "ptimer", "mytimer", "timer", "focus", "ctimer", "thelp", "warning"
-}
+
+
+
 
 # Logs
 logs_root = os.getenv("BOT_LOGS_ROOT", "/home/botofthespecter/logs")
@@ -798,9 +783,7 @@ logs_directory = os.path.join(logs_root, "logs")
 log_types = ["bot", "chat", "twitch", "api", "chat_history", "event_log", "websocket", "system", "integrations"]
 
 # Ensure directories exist
-for log_type in log_types:
-    directory_path = os.path.join(logs_directory, log_type)
-    os.makedirs(directory_path, mode=0o755, exist_ok=True)
+
 
 # Create a function to setup individual loggers for clarity
 def setup_logger(name, log_file, level=LoggingLevel):
@@ -822,7 +805,7 @@ def setup_logger(name, log_file, level=LoggingLevel):
 
 # Current file is today. .1 is yesterday through .6 is six days ago.
 LOG_BACKUP_DAYS = 6
-_log_rotate_date = None
+
 
 def _shift_log_backups(path, keep=LOG_BACKUP_DAYS):
     oldest = f"{path}.{keep}"
@@ -854,44 +837,41 @@ def rotate_open_log(path, keep=LOG_BACKUP_DAYS):
         live.truncate(0)
 
 def maybe_rotate_daily_logs(tz):
-    global _log_rotate_date
+    pass
     today = time_right_now(tz).strftime("%Y-%m-%d")
-    if _log_rotate_date == today:
+    if CH._log_rotate_date == today:
         return
-    sample = os.path.join(logs_directory, "bot", f"{CHANNEL_NAME}.txt")
-    rotate = _log_rotate_date is not None
+    sample = os.path.join(logs_directory, "bot", f"{CH.CHANNEL_NAME}.txt")
+    rotate = CH._log_rotate_date is not None
     if not rotate and os.path.isfile(sample):
         mtime = datetime.fromtimestamp(os.path.getmtime(sample), time_right_now(tz).tzinfo)
         rotate = mtime.strftime("%Y-%m-%d") < today
-    _log_rotate_date = today
+    CH._log_rotate_date = today
     if not rotate:
         return
     for log_type in log_types:
-        rotate_log_file(os.path.join(logs_directory, log_type, f"{CHANNEL_NAME}.txt"))
-    rotate_open_log(os.path.join(logs_root, "crash", f"{CHANNEL_NAME}.log"))
-    bot_logger.info("Rotated daily logs")
+        rotate_log_file(os.path.join(logs_directory, log_type, f"{CH.CHANNEL_NAME}.txt"))
+    rotate_open_log(os.path.join(logs_root, "crash", f"{CH.CHANNEL_NAME}.log"))
+    CH.bot_logger.info("Rotated daily logs")
 
 # Setup loggers
-loggers = {}
-for log_type in log_types:
-    log_file = os.path.join(logs_directory, log_type, f"{CHANNEL_NAME}.txt")
-    loggers[log_type] = setup_logger(f"bot.{CHANNEL_NAME}.{log_type}", log_file)
+
+
 
 # Access individual loggers
-bot_logger = loggers['bot']
-chat_logger = loggers['chat']
-twitch_logger = loggers['twitch']
-api_logger = loggers['api']
-chat_history_logger = loggers['chat_history']
-event_logger = loggers['event_log']
-websocket_logger = loggers['websocket']
-system_logger = loggers['system']
-integrations_logger = loggers['integrations']
+
+
+
+
+
+
+
+
+
 
 # Log startup messages
-startup_msg = f"Logger initialized for channel: {CHANNEL_NAME} (Bot Version: {VERSION}{SYSTEM})"
-for logger in loggers.values():
-    logger.info(startup_msg)
+
+
 
 # Function to get the current time
 def time_right_now(tz=None):
@@ -900,92 +880,92 @@ def time_right_now(tz=None):
     return datetime.now()
 
 # Initialize instances for the translator, shoutout queue, websockets, and permitted users for protection
-scheduled_tasks = set()                                 # Set for scheduled tasks
-_background_tasks = set()                               # Strong references for fire-and-forget tasks to prevent GC warnings
-shoutout_queue = Queue()                                # Queue for shoutouts
-shoutout_queued_ids = set()                             # User IDs currently waiting in or being processed by the shoutout queue
-recent_shoutouts = {}                                   # Dictionary for recent shoutouts
-permitted_users = {}                                    # Dictionary for permitted users
-song_request_permits = {}                               # login -> one-use bypass of the same-song gap
-connected = set()                                       # Set for connected users
-pending_removals = {}                                   # Dictionary for pending removals
-pending_note_removals = {}                              # Dictionary for pending note deletions
-shoutout_tracker = {}                                   # Dictionary for tracking shoutouts
-shoutout_user = {}                                      # Dictionary for temporary shoutout user data
-command_usage = {}                                      # Dictionary for tracking command usage with timestamps
-last_poll_progress_update = 0                           # Variable for last poll progress update
-poll_half_message_routine = None                        # Active halfway poll reminder routine
-last_message_time = 0                                   # Variable for last message time
-chat_line_count = 0                                     # Tracks the number of chat messages
-chat_trigger_tasks = {}                                 # Maps message IDs to chat line counts
-song_requests = {}                                      # Tracks song request from users
-looped_tasks = {}                                       # Set for looped tasks
-active_timed_messages = {}                              # Dictionary to track active timed message IDs and their details
-message_tasks = {}                                      # Dictionary to track individual message tasks by ID
-timed_messages_paused_for_rerun = False                 # True while a Specter VOD rerun is live so timed messages stay quiet
-active_timer_routines = {}                              # Personal timer routines by user_id (key: pomo_{user_id})
-gift_sub_recipients = {}                                # Tracks users who received gift subs to prevent duplicate notifications
+                                 # Set for scheduled tasks
+                               # Strong references for fire-and-forget tasks to prevent GC warnings
+                                # Queue for shoutouts
+                             # User IDs currently waiting in or being processed by the shoutout queue
+                                   # Dictionary for recent shoutouts
+                                    # Dictionary for permitted users
+                               # login -> one-use bypass of the same-song gap
+                                       # Set for connected users
+                                   # Dictionary for pending removals
+                              # Dictionary for pending note deletions
+                                   # Dictionary for tracking shoutouts
+                                      # Dictionary for temporary shoutout user data
+                                      # Dictionary for tracking command usage with timestamps
+                           # Variable for last poll progress update
+                        # Active halfway poll reminder routine
+                                   # Variable for last message time
+                                     # Tracks the number of chat messages
+                                 # Maps message IDs to chat line counts
+                                      # Tracks song request from users
+                                       # Set for looped tasks
+                              # Dictionary to track active timed message IDs and their details
+                                      # Dictionary to track individual message tasks by ID
+                 # True while a Specter VOD rerun is live so timed messages stay quiet
+                              # Personal timer routines by user_id (key: pomo_{user_id})
+                                # Tracks users who received gift subs to prevent duplicate notifications
 GIFT_SUB_TRACKING_DURATION = 30                         # Seconds to track gift recipients
-_streak_schema_ready = False                            # Tracks highest_streak/total_streams_watched schema migrate
-_current_bingo_game_id = None                           # Internally tracked Stream Bingo game id
+                            # Tracks highest_streak/total_streams_watched schema migrate
+                           # Internally tracked Stream Bingo game id
 BINGO_EVENT_BATCH_WINDOW = 6                            # Seconds of quiet after the latest called bingo event before chat is sent
 BINGO_EVENT_BATCH_MAX_WAIT = 20                         # Max seconds from the first queued called event, so a steady stream still posts
 BINGO_EVENT_SEND_RETRIES = 2                            # Times a failed batch is requeued before its events are logged as dropped
-_bingo_pending_events = []                              # Queued called events: dicts of display_number, event_name, attempts
-_bingo_first_event_time = 0.0                           # Monotonic time the oldest queued called event arrived
-_bingo_last_event_time = 0.0                            # Monotonic time the newest queued called event arrived
-_bingo_flush_task = None                                # Timer task that sends the queued called events
-_bingo_flush_lock = asyncio.Lock()                      # Keeps batch sends from interleaving with other bingo chat messages
-_stream_bingo_no_creds_logged = False
-_tanggle_rejected_creds = None                           # (token, community uuid) last rejected with HTTP 401/403
+                              # Queued called events: dicts of display_number, event_name, attempts
+                           # Monotonic time the oldest queued called event arrived
+                            # Monotonic time the newest queued called event arrived
+                                # Timer task that sends the queued called events
+                      # Keeps batch sends from interleaving with other bingo chat messages
+
+                           # (token, community uuid) last rejected with HTTP 401/403
 
 # Initialize global variables
-specterSocket = AsyncClient(reconnection=False)         # Specter Socket Client instance
-_ws_reg_epoch = 0                                       # Bumps on each REGISTER; SUCCESS must match
-_ws_register_sent = False                               # True after REGISTER emit this transport (skip WELCOME double-fire)
-streamelements_socket = AsyncClient()                   # StreamElements Socket Client instance
-openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)     # OpenAI client for AI responses
+         # Specter Socket Client instance
+                                       # Bumps on each REGISTER; SUCCESS must match
+                               # True after REGISTER emit this transport (skip WELCOME double-fire)
+                   # StreamElements Socket Client instance
+     # OpenAI client for AI responses
 OPENAI_MODEL = "gpt-6-luna"                           # OpenAI chat model for all AI responses
-_shared_http_session = None                             # Shared aiohttp session (lazy-created)
-bot_started = time_right_now()                          # Time the bot started
-stream_online = False                                   # Whether the stream is currently online
-lotto_drawn_this_stream = False                         # Set once the lotto is drawn so no new round starts until the next stream or !startlotto
-rerun_notice_state = {"rerun_id": None, "checked_at": 0.0, "notified": set()}  # Live Specter rerun cache + chatters already told about it
-current_game = None                                    # Live Twitch category name
-current_game_id = None                                  # Live Twitch category id (Helix) 
+                             # Shared aiohttp session (lazy-created)
+                          # Time the bot started
+                                   # Whether the stream is currently online
+                         # Set once the lotto is drawn so no new round starts until the next stream or !startlotto
+  # Live Specter rerun cache + chatters already told about it
+                                    # Live Twitch category name
+                                  # Live Twitch category id (Helix) 
 next_spotify_refresh_time = None                        # Time for the next Spotify token refresh 
-HEARTRATE = None                                        # Current heart rate value 
-hyperate_task = None                                    # HypeRate WebSocket task
+                                        # Current heart rate value 
+                                    # HypeRate WebSocket task
 TWITCH_SHOUTOUT_GLOBAL_COOLDOWN = timedelta(minutes=2)  # Global cooldown for shoutouts
 TWITCH_SHOUTOUT_USER_COOLDOWN = timedelta(minutes=60)   # User-specific cooldown for shoutouts
-last_shoutout_time = datetime.min                       # Last time a shoutout was performed
-shoutout_in_flight = False                              # Whether the shoutout worker is currently processing an item
-websocket_connected = False                             # Whether the websocket is currently connected
-_pending_chat_overlay = []                              # CHAT_MESSAGE payloads sent before the overlay socket registered
-MEDIA_MIGRATED = False                                  # Loaded from website.users.new_media at startup; enables unified /var/www/media/ library
-_pronouns_list_cache = None                             # Cached dict of all pronoun definitions from alejo.io
-_pronouns_list_cache_time = 0                           # Timestamp of last pronouns list fetch
+                       # Last time a shoutout was performed
+                              # Whether the shoutout worker is currently processing an item
+                             # Whether the websocket is currently connected
+                              # CHAT_MESSAGE payloads sent before the overlay socket registered
+                                  # Loaded from website.users.new_media at startup; enables unified /var/www/media/ library
+                             # Cached dict of all pronoun definitions from alejo.io
+                           # Timestamp of last pronouns list fetch
 PRONOUNS_LIST_CACHE_TTL = 86400                         # Refresh pronouns list once per day
-_user_pronouns_cache: dict = {}                         # Per-user pronoun cache: {username: (pronoun_str, fetched_at)}
+                         # Per-user pronoun cache: {username: (pronoun_str, fetched_at)}
 USER_PRONOUNS_CACHE_TTL = 3600                          # Cache individual user pronouns for 1 hour
 bot_owner = "gfaundead"                                 # Bot owner's username
-streamelements_token = None                             # StreamElements OAuth2 access token
-streamlabs_token = None                                 # StreamLabs access token
-ad_settings_cache = None                                # Global cache for ad settings
-ad_settings_cache_time = 0                              # Last time the ad settings were cached
+                             # StreamElements OAuth2 access token
+                                 # StreamLabs access token
+                                # Global cache for ad settings
+                              # Last time the ad settings were cached
 CACHE_DURATION = 60                                     # 1 minute (matches ad check interval)
-ad_upcoming_notified = False                            # Flag to prevent duplicate ad upcoming notifications
-ad_upcoming_last_notified_next_ad_at = None             # Tracks which next_ad_at already triggered a notice
-ad_1min_last_notified_next_ad_at = None                 # Tracks which next_ad_at already triggered a 1-min notice
-ad_1min_last_notified_ts = 0.0                          # UTC timestamp of last 1-minute ad notice sent
+                            # Flag to prevent duplicate ad upcoming notifications
+             # Tracks which next_ad_at already triggered a notice
+                 # Tracks which next_ad_at already triggered a 1-min notice
+                          # UTC timestamp of last 1-minute ad notice sent
 AD_1MIN_NOTIFY_COOLDOWN_SECONDS = 90                    # Minimum seconds between 1-minute ad notices
 AD_DEDUPE_COOLDOWN_SECONDS = 45                         # Minimum seconds between ad messages per process
-last_ad_message_ts = 0.0                                # Timestamp of last ad message sent by this process
-ad_break_end_routine = None                             # One-shot routine that posts the ad-end chat notice
-stream_session_started_at = 0.0                         # UTC timestamp when the current stream session started
-bot_initiated_ad_snooze_until = 0.0                     # UTC epoch; suppress generic ad_snoozed chat after bot raid-snooze
-pending_outgoing_raid = None                            # Dictionary to hold pending outgoing raid data until stream goes offline for accurate viewer count persistence
-outgoing_raid_task = None                               # asyncio.Task that waits for stream end to persist outgoing raid
+                                # Timestamp of last ad message sent by this process
+                             # One-shot routine that posts the ad-end chat notice
+                         # UTC timestamp when the current stream session started
+                     # UTC epoch; suppress generic ad_snoozed chat after bot raid-snooze
+                            # Dictionary to hold pending outgoing raid data until stream goes offline for accurate viewer count persistence
+                               # asyncio.Task that waits for stream end to persist outgoing raid
 MYSQL_QUERY_TIMEOUT = float(os.getenv('MYSQL_QUERY_TIMEOUT', '5'))
 
 SPOTIFY_ERROR_MESSAGES = {
@@ -1006,25 +986,25 @@ allowed_ops = {
     '/': operator.floordiv
 }
 
-_store_purchase_locks = defaultdict(asyncio.Lock)       # Locks for store purchases to prevent race conditions per user
+       # Locks for store purchases to prevent race conditions per user
 
 def safe_create_task(coro):
     task = create_task(coro)
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    CH._background_tasks.add(task)
+    task.add_done_callback(CH._background_tasks.discard)
     return task
 
 def start_looped_task(name, coro_factory):
-    existing = looped_tasks.get(name)
+    existing = CH.looped_tasks.get(name)
     if existing and not existing.done():
         return existing
     task = create_task(coro_factory())
-    looped_tasks[name] = task
+    CH.looped_tasks[name] = task
     return task
 
 # Custom cooldown functions
 async def check_cooldown(command, user_id, bucket_type, rate, time_window, send_message=True):
-    global command_usage
+    pass
     try:
         rate = int(rate) if rate is not None else 0
     except (TypeError, ValueError):
@@ -1038,30 +1018,30 @@ async def check_cooldown(command, user_id, bucket_type, rate, time_window, send_
     current_time = time.time()
     # Create key based on bucket type to properly separate cooldowns
     key = (command, bucket_type, user_id)
-    if key not in command_usage:
-        command_usage[key] = []
+    if key not in CH.command_usage:
+        CH.command_usage[key] = []
     # Clean old timestamps outside the time window
-    command_usage[key] = [t for t in command_usage[key] if current_time - t < time_window]
+    CH.command_usage[key] = [t for t in CH.command_usage[key] if current_time - t < time_window]
     # Check if under the rate limit
-    if len(command_usage[key]) < rate:
+    if len(CH.command_usage[key]) < rate:
         return True  # Command can be used
     else:
         # Calculate remaining cooldown time
         if send_message:
-            oldest_usage = min(command_usage[key]) if command_usage[key] else current_time
+            oldest_usage = min(CH.command_usage[key]) if CH.command_usage[key] else current_time
             # Never announce "0 seconds" - if we're still on cooldown, show at least 1.
             remaining_time = max(1, math.ceil(time_window - (current_time - oldest_usage)))
             await send_chat_message(f"{command} is on cooldown. Please wait {remaining_time} seconds.")
         return False  # Command on cooldown
 
 def add_usage(command, user_id, bucket_type='default'):
-    global command_usage
+    pass
     current_time = time.time()
     # Create key based on bucket type to properly separate cooldowns
     key = (command, bucket_type, user_id)
-    if key not in command_usage:
-        command_usage[key] = []
-    command_usage[key].append(current_time)
+    if key not in CH.command_usage:
+        CH.command_usage[key] = []
+    CH.command_usage[key].append(current_time)
 
 
 def parse_builtin_cooldown_row(result):
@@ -1110,55 +1090,8 @@ async def load_builtin_command_settings(cursor, command_name):
     }
 
 
-# Function to handle termination signals
-def signal_handler(sig, frame):
-    bot_logger.info("Received termination signal. Shutting down gracefully...")
-    # Schedule the async cleanup tasks
-    loop = get_event_loop()
-    if loop.is_running():
-        loop.create_task(async_signal_cleanup())
-    else:
-        sys.exit(0)  # Exit the program
 
-# Async cleanup function
-async def async_signal_cleanup():
-    import asyncio
-    try:
-        await specterSocket.disconnect()     # Disconnect the SocketClient
-    except Exception:
-        pass
-    try:
-        await streamelements_socket.disconnect()
-    except Exception:
-        pass
-    ssh_manager.close_all_connections()  # Close all SSH connections
-    # Cancel all tracked tasks
-    tasks_to_cancel = list(scheduled_tasks) + list(looped_tasks.values())
-    for task in tasks_to_cancel:
-        if not task.done():
-            task.cancel()
-    # Cancel ALL remaining pending asyncio tasks (catches fire-and-forget create_task() calls)
-    current = asyncio.current_task()
-    all_tasks = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
-    for task in all_tasks:
-        task.cancel()
-    if all_tasks:
-        await asyncio.gather(*all_tasks, return_exceptions=True)
-    # Close shared HTTP session if created
-    try:
-        global _shared_http_session
-        if _shared_http_session is not None:
-            await _shared_http_session.close()
-            _shared_http_session = None
-    except Exception as e:
-        bot_logger.error(f"[SHUTDOWN] Error closing shared HTTP session: {e}")
-    sys.exit(0)  # Exit the program
 
-# Register the signal handler
-# A hosted copy shares its process with other channels, so the host owns the signals
-if not HOST_CONFIG:
-    signal.signal(signal.SIGTERM, signal_handler)
-    signal.signal(signal.SIGINT, signal_handler)  # Handle Ctrl+C as well
 
 # Direct MySQL connection wrapper (one connection per call, no pooling)
 class DirectConnection:
@@ -1183,7 +1116,7 @@ class DirectConnection:
             try:
                 self._connection.close()
             except Exception as e:
-                bot_logger.error(f"Error closing MySQL connection: {e}")
+                CH.bot_logger.error(f"Error closing MySQL connection: {e}")
 
     async def release(self):
         await self.close()
@@ -1206,17 +1139,17 @@ class _MySQLCompat:
     def get_connection_status(self):
         return {
             'connected': True,
-            'db_name': CHANNEL_NAME,
-            'connection_time': bot_started.timestamp() if hasattr(bot_started, 'timestamp') else time.time(),
+            'db_name': CH.CHANNEL_NAME,
+            'connection_time': CH.bot_started.timestamp() if hasattr(CH.bot_started, 'timestamp') else time.time(),
         }
 
 # Initialize global MySQL handler
-mysql_handler = _MySQLCompat()
+
 
 # Function to handle MySQL connections
 async def mysql_connection(db_name=None):
     if db_name is None:
-        db_name = CHANNEL_NAME
+        db_name = CH.CHANNEL_NAME
     conn = await sql_connect(
         host=SQL_HOST,
         user=SQL_USER,
@@ -1234,18 +1167,18 @@ def _first_present_key(row: dict, candidates):
     return None
 
 async def get_website_twitch_app_credentials(force_refresh=False):
-    global TWITCH_OAUTH_API_TOKEN, TWITCH_OAUTH_API_CLIENT_ID, _website_twitch_creds_cache
+    global TWITCH_OAUTH_API_TOKEN, TWITCH_OAUTH_API_CLIENT_ID
     now_ts = time.time()
-    cached_loaded_at = float(_website_twitch_creds_cache.get("loaded_at") or 0.0)
+    cached_loaded_at = float(CH._website_twitch_creds_cache.get("loaded_at") or 0.0)
     if not force_refresh and (now_ts - cached_loaded_at) < WEBSITE_TWITCH_CREDS_CACHE_TTL:
         return {
-            "access_token": _website_twitch_creds_cache.get("access_token") or TWITCH_OAUTH_API_TOKEN,
-            "client_id": _website_twitch_creds_cache.get("client_id") or TWITCH_OAUTH_API_CLIENT_ID,
+            "access_token": CH._website_twitch_creds_cache.get("access_token") or TWITCH_OAUTH_API_TOKEN,
+            "client_id": CH._website_twitch_creds_cache.get("client_id") or TWITCH_OAUTH_API_CLIENT_ID,
         }
     access_token = TWITCH_OAUTH_API_TOKEN
     client_id = TWITCH_OAUTH_API_CLIENT_ID
     try:
-        async with await mysql_handler.get_connection(db_name="website") as connection:
+        async with await CH.mysql_handler.get_connection(db_name="website") as connection:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT * FROM bot_chat_token ORDER BY id ASC LIMIT 1")
                 row = await cursor.fetchone()
@@ -1265,10 +1198,10 @@ async def get_website_twitch_app_credentials(force_refresh=False):
                     if db_client_id:
                         client_id = db_client_id
     except Exception as e:
-        system_logger.warning(f"Failed to fetch Twitch app credentials from website DB: {e}")
+        CH.system_logger.warning(f"Failed to fetch Twitch app credentials from website DB: {e}")
     TWITCH_OAUTH_API_TOKEN = access_token
     TWITCH_OAUTH_API_CLIENT_ID = client_id
-    _website_twitch_creds_cache = {
+    CH._website_twitch_creds_cache = {
         "loaded_at": now_ts,
         "access_token": access_token,
         "client_id": client_id,
@@ -1280,7 +1213,7 @@ async def get_website_twitch_app_credentials(force_refresh=False):
 
 async def dispatch_module_event(event: str, **kwargs):
     any_handled = False
-    for module in _channel_modules:
+    for module in CH._channel_modules:
         handler = getattr(module, f"handle_{event}", None)
         if callable(handler):
             try:
@@ -1288,11 +1221,11 @@ async def dispatch_module_event(event: str, **kwargs):
                 if result:
                     any_handled = True
             except Exception as e:
-                bot_logger.error(f"Module dispatch {event} -> {type(module).__name__}: {e}")
+                CH.bot_logger.error(f"Module dispatch {event} -> {type(module).__name__}: {e}")
     return any_handled
 
 async def dispatch_module_command(message: str, username: str, broadcaster_id: str) -> None:
-    for module in _channel_modules:
+    for module in CH._channel_modules:
         try:
             for is_name, handle_name in (
                 ('is_module_command', 'handle_module_command'),
@@ -1309,32 +1242,32 @@ async def dispatch_module_command(message: str, username: str, broadcaster_id: s
                     await handle_fn(command=message, username=username, send_message=_send)
                     break
         except Exception as e:
-            bot_logger.error(f"Module dispatch command -> {type(module).__name__}: {e}")
+            CH.bot_logger.error(f"Module dispatch command -> {type(module).__name__}: {e}")
 
 # Fetch and cache the full list of pronouns from alejo.io
 async def get_pronouns_list():
-    global _pronouns_list_cache, _pronouns_list_cache_time
+    pass
     now = time.time()
-    if _pronouns_list_cache is not None and (now - _pronouns_list_cache_time) < PRONOUNS_LIST_CACHE_TTL:
-        return _pronouns_list_cache
+    if CH._pronouns_list_cache is not None and (now - CH._pronouns_list_cache_time) < PRONOUNS_LIST_CACHE_TTL:
+        return CH._pronouns_list_cache
     try:
         async with httpClientSession() as session:
             async with session.get('https://api.pronouns.alejo.io/v1/pronouns', timeout=ClientTimeout(total=5)) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    _pronouns_list_cache = data
-                    _pronouns_list_cache_time = now
+                    CH._pronouns_list_cache = data
+                    CH._pronouns_list_cache_time = now
                     return data
     except Exception as e:
-        api_logger.error(f"Failed to fetch pronouns list: {e}")
-    return _pronouns_list_cache or {}
+        CH.api_logger.error(f"Failed to fetch pronouns list: {e}")
+    return CH._pronouns_list_cache or {}
 
 # Look up a user's pronouns; returns a human-readable string like "She/Her" or None if not set
 async def get_user_pronouns(username: str):
-    global _user_pronouns_cache
+    pass
     username_lower = username.lower()
     now = time.time()
-    cached = _user_pronouns_cache.get(username_lower)
+    cached = CH._user_pronouns_cache.get(username_lower)
     if cached is not None:
         pronoun_str, fetched_at = cached
         if (now - fetched_at) < USER_PRONOUNS_CACHE_TTL:
@@ -1343,14 +1276,14 @@ async def get_user_pronouns(username: str):
         async with httpClientSession() as session:
             async with session.get(f'https://api.pronouns.alejo.io/v1/users/{quote(username_lower, safe="")}', timeout=ClientTimeout(total=5)) as resp:
                 if resp.status == 404:
-                    _user_pronouns_cache[username_lower] = (None, now)
+                    CH._user_pronouns_cache[username_lower] = (None, now)
                     return None
                 if resp.status == 200:
                     data = await resp.json()
                     pronoun_id = data.get('pronoun_id')
                     alt_id = data.get('alt_pronoun_id')
                     if not pronoun_id:
-                        _user_pronouns_cache[username_lower] = (None, now)
+                        CH._user_pronouns_cache[username_lower] = (None, now)
                         return None
                     pronouns_list = await get_pronouns_list()
                     entry = pronouns_list.get(pronoun_id, {})
@@ -1362,10 +1295,10 @@ async def get_user_pronouns(username: str):
                         pronoun_str = f"{subject}/{obj}/{alt_subject}"
                     else:
                         pronoun_str = f"{subject}/{obj}"
-                    _user_pronouns_cache[username_lower] = (pronoun_str, now)
+                    CH._user_pronouns_cache[username_lower] = (pronoun_str, now)
                     return pronoun_str
     except Exception as e:
-        api_logger.error(f"Failed to fetch pronouns for {username}: {e}")
+        CH.api_logger.error(f"Failed to fetch pronouns for {username}: {e}")
     return None
 
 # Parse a pronoun string like "she/her" or "they/them" into a (subject, object) tuple
@@ -1379,7 +1312,7 @@ def _split_pronouns(pronoun_str):
 
 # Connect to database spam_pattern and fetch patterns
 async def get_spam_patterns():
-    async with await mysql_handler.get_connection(db_name="spam_pattern") as connection:
+    async with await CH.mysql_handler.get_connection(db_name="spam_pattern") as connection:
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT spam_pattern FROM spam_patterns")
             results = await cursor.fetchall()
@@ -1388,15 +1321,15 @@ async def get_spam_patterns():
 
 # Setup Token Refresh
 async def twitch_token_refresh():
-    global REFRESH_TOKEN
+    pass
     # Wait for 5 minutes before the first token refresh
     await sleep(300)
-    next_refresh_time = await refresh_twitch_token(REFRESH_TOKEN)
+    next_refresh_time = await refresh_twitch_token(CH.REFRESH_TOKEN)
     while True:
         current_time = time.time()
         time_until_expiration = next_refresh_time - current_time
         if current_time >= next_refresh_time:
-            next_refresh_time = await refresh_twitch_token(REFRESH_TOKEN)
+            next_refresh_time = await refresh_twitch_token(CH.REFRESH_TOKEN)
         else:
             # Adjust sleep intervals based on time remaining until next refresh
             if time_until_expiration > 3600:
@@ -1409,7 +1342,7 @@ async def twitch_token_refresh():
 
 # Function to refresh Twitch token
 async def refresh_twitch_token(current_refresh_token):
-    global CHANNEL_AUTH, OAUTH_TOKEN, CLIENT_ID, CLIENT_SECRET, REFRESH_TOKEN
+    global OAUTH_TOKEN, CLIENT_ID, CLIENT_SECRET
     url = 'https://id.twitch.tv/oauth2/token'
     body = {
         'grant_type': 'refresh_token',
@@ -1425,62 +1358,62 @@ async def refresh_twitch_token(current_refresh_token):
                     new_access_token = response_json.get('access_token')
                     # Twitch can hand back a new refresh token; keep using the newest one for the next refresh
                     if response_json.get('refresh_token'):
-                        REFRESH_TOKEN = response_json.get('refresh_token')
+                        CH.REFRESH_TOKEN = response_json.get('refresh_token')
                     expires_in = response_json.get('expires_in', 14400)  # Default to 4 hours if not provided
                     next_refresh_time = time.time() + expires_in - 300  # Refresh 5 minutes before expiration
                     if new_access_token:
                         # Update the global access token
-                        CHANNEL_AUTH = new_access_token
-                        twitch_logger.info(f"Refreshed token (expires in {expires_in}s). Access token: [REDACTED].")
+                        CH.CHANNEL_AUTH = new_access_token
+                        CH.twitch_logger.info(f"Refreshed token (expires in {expires_in}s). Access token: [REDACTED].")
                         connection = None
-                        connection = await mysql_handler.get_connection(db_name="website")
+                        connection = await CH.mysql_handler.get_connection(db_name="website")
                         try:
                             async with connection.cursor(DictCursor) as cursor:
                                 # Insert or update the access token for the given twitch_user_id
                                 query = "INSERT INTO twitch_bot_access (twitch_user_id, twitch_access_token) VALUES (%s, %s) ON DUPLICATE KEY UPDATE twitch_access_token = %s;"
-                                await cursor.execute(query, (CHANNEL_ID, CHANNEL_AUTH, CHANNEL_AUTH))
-                                if HOST_CONFIG:
+                                await cursor.execute(query, (CH.CHANNEL_ID, CH.CHANNEL_AUTH, CH.CHANNEL_AUTH))
+                                if True:
                                     # Twitch rotates refresh tokens and the host reloads them from users after a restart
-                                    await cursor.execute("UPDATE users SET access_token = %s, refresh_token = %s WHERE twitch_user_id = %s", (CHANNEL_AUTH, REFRESH_TOKEN, CHANNEL_ID))
+                                    await cursor.execute("UPDATE users SET access_token = %s, refresh_token = %s WHERE twitch_user_id = %s", (CH.CHANNEL_AUTH, CH.REFRESH_TOKEN, CH.CHANNEL_ID))
                                 await connection.commit()
                         except Exception as e:
-                            twitch_logger.error(f"Database update failed: {e}")
+                            CH.twitch_logger.error(f"Database update failed: {e}")
                         finally:
                             if connection:
                                 await connection.release()
                         return next_refresh_time
                     else:
-                        twitch_logger.error("Token refresh failed: 'access_token' not found in response.")
+                        CH.twitch_logger.error("Token refresh failed: 'access_token' not found in response.")
                 else:
                     error_response = await response.json()
-                    twitch_logger.error(f"Twitch token refresh failed: HTTP {response.status} - {error_response}")
+                    CH.twitch_logger.error(f"Twitch token refresh failed: HTTP {response.status} - {error_response}")
                     # Additional error logging for better insights
-                    twitch_logger.error(f"Error details: {error_response}")
+                    CH.twitch_logger.error(f"Error details: {error_response}")
     except Exception as e:
-        twitch_logger.error(f"Twitch token refresh error: {e}")
+        CH.twitch_logger.error(f"Twitch token refresh error: {e}")
     return time.time() + 3600  # Default retry time of 1 hour
 
 # Save EventSub session ID to database
 async def save_eventsub_session_id(session_id):
     try:
-        session_name = f"{SYSTEM} Bot"
-        async with await mysql_handler.get_connection() as conn:
+        session_name = f"{CH.SYSTEM} Bot"
+        async with await CH.mysql_handler.get_connection() as conn:
             async with conn.cursor() as cursor:
                 await cursor.execute(
                     "INSERT INTO eventsub_sessions (session_id, session_name) VALUES (%s, %s) "
                     "ON DUPLICATE KEY UPDATE session_name = %s, last_updated = CURRENT_TIMESTAMP",
                     (session_id, session_name, session_name)
                 )
-        event_logger.info(f"Saved EventSub session ID to database: {session_id} as '{session_name}'")
+        CH.event_logger.info(f"Saved EventSub session ID to database: {session_id} as '{session_name}'")
     except Exception as e:
-        event_logger.error(f"Failed to save EventSub session ID to database: {e}")
+        CH.event_logger.error(f"Failed to save EventSub session ID to database: {e}")
 
 # Raised inside twitch_receive_messages to signal a server-requested reconnect
 class EventSubReconnect(Exception):
     def __init__(self, reconnect_url):
         self.reconnect_url = reconnect_url
 
-_seen_eventsub_message_ids: dict = {}  # message_id -> received_timestamp
+  # message_id -> received_timestamp
 _EVENTSUB_DEDUP_TTL = 60  # seconds to remember a seen message_id
 
 # Twitch conduit and chat-in plumbing. Chat arrives through a TwitchIO AutoBot conduit.
@@ -1496,140 +1429,22 @@ CHAT_BACKOFF_MAX = 300
 CHAT_SHARD_COUNT = 1                    # one shard is plenty for a single channel and halves the websockets Twitch counts per IP
 CHAT_WS_URL = "https://eventsub.wss.twitch.tv/ws"
 CHAT_RATE_LIMIT_WAIT = 300              # seconds to hold off while Twitch answers 429 on the eventsub websocket
-_app_token_cache = {"token": None, "expires": 0.0}
+
 _app_token_lock = None
-chat_last_received = None               # monotonic seconds of the last chat message for this channel
-chat_ready_once = False                 # set once TwitchIO finished setup and event_ready ran
+               # monotonic seconds of the last chat message for this channel
+                 # set once TwitchIO finished setup and event_ready ran
 chat_last_forced_repair = 0.0
-CONDUIT_ID = None
-CHAT_SUB_USER_ID = None                 # chat user id this process subscribes as, set in main()
 
-async def get_twitch_app_token(force=False):
-    global _app_token_lock
-    if _app_token_lock is None:
-        _app_token_lock = asyncio.Lock()
-    async with _app_token_lock:
-        now = time.monotonic()
-        if not force and _app_token_cache["token"] and now < _app_token_cache["expires"]:
-            return _app_token_cache["token"]
-        payload = {"client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "grant_type": "client_credentials"}
-        async with httpClientSession(timeout=ClientTimeout(total=20)) as session:
-            async with session.post("https://id.twitch.tv/oauth2/token", data=payload) as response:
-                if response.status != 200:
-                    raise RuntimeError(f"App access token request failed: HTTP {response.status}")
-                data = await response.json()
-        _app_token_cache["token"] = data["access_token"]
-        _app_token_cache["expires"] = now + max(60, int(data.get("expires_in", 3600)) - 300)
-        return _app_token_cache["token"]
+                 # chat user id this process subscribes as, set in main()
 
-async def twitch_app_request(method, path, params=None):
-    # Helix call with an app access token. Retries once with a fresh token on 401.
-    url = f"https://api.twitch.tv/helix/{path}"
-    for attempt in range(2):
-        token = await get_twitch_app_token(force=(attempt == 1))
-        headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {token}"}
-        async with httpClientSession(timeout=ClientTimeout(total=20)) as session:
-            async with session.request(method, url, headers=headers, params=params) as response:
-                if response.status == 401 and attempt == 0:
-                    continue
-                if response.status == 204:
-                    return response.status, {}
-                try:
-                    body = await response.json(content_type=None)
-                except Exception:
-                    body = {}
-                return response.status, body
-    return 401, {}
 
-async def twitch_app_list(path, params=None):
-    # Follow Helix pagination for a GET list endpoint. Raises on any non-200 answer.
-    items = []
-    query = dict(params or {})
-    for _ in range(50):
-        status, body = await twitch_app_request("GET", path, query)
-        if status != 200:
-            raise RuntimeError(f"GET {path} failed: HTTP {status} {str(body.get('message', ''))[:120]}")
-        items.extend(body.get("data", []))
-        cursor = (body.get("pagination") or {}).get("cursor")
-        if not cursor:
-            break
-        query["after"] = cursor
-    return items
 
-async def fetch_chat_subscriptions():
-    # Every channel.chat.message subscription on conduits for this client id
-    subs = await twitch_app_list("eventsub/subscriptions", {"type": "channel.chat.message"})
-    return [s for s in subs if (s.get("transport") or {}).get("method") == "conduit"]
 
-async def chat_ws_status():
-    # Plain GET on the eventsub websocket host; Twitch answers 429 here while this IP is rate limited. None if unreachable.
-    try:
-        async with httpClientSession() as session:
-            async with session.get(CHAT_WS_URL, timeout=ClientTimeout(total=10)) as resp:
-                return resp.status
-    except Exception:
-        return None
 
-async def chat_ws_failure_note():
-    # Extra detail for association failures, since TwitchIO only logs the real connect error at debug level
-    status = await chat_ws_status()
-    if status == 429:
-        return " [Twitch is rate limiting websocket connections from this IP (HTTP 429)]"
-    if status is None:
-        return " [eventsub websocket host unreachable from this server]"
-    return ""
 
-async def resolve_chat_conduit():
-    # Pick the conduit this channel process should own.
-    # Returns a conduit id to adopt, or True to have TwitchIO create a new one.
-    conduits = await twitch_app_list("eventsub/conduits")
-    chat_subs = await fetch_chat_subscriptions()
-    by_conduit = {}
-    for sub in chat_subs:
-        by_conduit.setdefault(sub["transport"].get("conduit_id"), set()).add(str(sub["condition"].get("broadcaster_user_id")))
-    existing_ids = {c["id"] for c in conduits}
-    # Adopt a conduit that only carries this channel
-    for cid, broadcasters in by_conduit.items():
-        if cid in existing_ids and broadcasters == {str(CHANNEL_ID)}:
-            return cid
-    if len(conduits) < CHAT_CONDUIT_MAX:
-        return True
-    # At the conduit limit: reuse a conduit nobody has a chat subscription on
-    for conduit in conduits:
-        if conduit["id"] not in by_conduit:
-            return conduit["id"]
-    raise RuntimeError(f"All {CHAT_CONDUIT_MAX} Twitch conduits are in use by other channels")
 
-async def remove_foreign_chat_subscriptions(own_conduit_id):
-    # Drop this channel's chat subscriptions that sit on any other conduit, so a shared
-    # conduit left over from the old layout stops delivering this channel's chat elsewhere.
-    removed = 0
-    for sub in await fetch_chat_subscriptions():
-        if str(sub["condition"].get("broadcaster_user_id")) != str(CHANNEL_ID):
-            continue
-        if sub["transport"].get("conduit_id") == own_conduit_id:
-            # On our own conduit, only a subscription made as a different chat user is stale
-            if not CHAT_SUB_USER_ID or str(sub["condition"].get("user_id")) == str(CHAT_SUB_USER_ID):
-                continue
-        status, _ = await twitch_app_request("DELETE", "eventsub/subscriptions", {"id": sub["id"]})
-        if status in (200, 204):
-            removed += 1
-        else:
-            bot_logger.warning(f"[CHAT CONDUIT] Could not remove stray chat subscription (HTTP {status})")
-    if removed:
-        bot_logger.info(f"[CHAT CONDUIT] Removed {removed} stray chat subscription(s) for this channel")
-    return removed
 
-# Report the conduit TwitchIO owns for chat (kept for the existing startup call)
-async def get_or_create_conduit(bot=None):
-    global CONDUIT_ID
-    try:
-        target = bot if bot is not None else BOTS_TWITCH_BOT
-        CONDUIT_ID = target.conduit_info.id
-        event_logger.info(f"Chat conduit in use: {CONDUIT_ID}")
-    except Exception as e:
-        event_logger.error(f"Error reading chat conduit: {e}")
-    return CONDUIT_ID
+
 
 # Setup Twitch EventSub
 async def twitch_eventsub():
@@ -1642,65 +1457,65 @@ async def twitch_eventsub():
                 if eventsub_welcome_data.get('metadata', {}).get('message_type') == 'session_welcome':
                     session_id = eventsub_welcome_data['payload']['session']['id']
                     keepalive_timeout = eventsub_welcome_data['payload']['session']['keepalive_timeout_seconds']
-                    event_logger.info(f"Twitch WS Connected with session ID: {session_id}")
-                    event_logger.info(f"Twitch WS Keepalive timeout: {keepalive_timeout} seconds")
+                    CH.event_logger.info(f"Twitch WS Connected with session ID: {session_id}")
+                    CH.event_logger.info(f"Twitch WS Keepalive timeout: {keepalive_timeout} seconds")
                     await save_eventsub_session_id(session_id)
                     await subscribe_to_events(session_id)
                     await gather(twitch_receive_messages(twitch_websocket, keepalive_timeout))
         except EventSubReconnect as e:
-            event_logger.info(f"EventSub server-initiated reconnect to: {e.reconnect_url}")
+            CH.event_logger.info(f"EventSub server-initiated reconnect to: {e.reconnect_url}")
             twitch_websocket_uri = e.reconnect_url
             continue
         except WebSocketConnectionClosedError as e:
-            event_logger.error(f"WebSocket connection closed unexpectedly: {e}")
+            CH.event_logger.error(f"WebSocket connection closed unexpectedly: {e}")
             twitch_websocket_uri = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"
             await sleep(10)
         except Exception as e:
-            event_logger.error(f"An unexpected error occurred: {e}")
+            CH.event_logger.error(f"An unexpected error occurred: {e}")
             twitch_websocket_uri = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"
             await sleep(10)
 
 async def subscribe_to_events(session_id):
-    global CHANNEL_ID, CHANNEL_AUTH, CLIENT_ID
+    global CLIENT_ID
     url = "https://api.twitch.tv/helix/eventsub/subscriptions"
     user_headers = {
         "Client-Id": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}",
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}",
         "Content-Type": "application/json"
     }
     # Same as stable and beta: websocket EventSub uses the broadcaster user token,
     # and chat notification user_id is the broadcaster. An app token is rejected.
-    bot_user_id = CHANNEL_ID
-    twitch_logger.info("Chat notification subscriptions will use the broadcaster user token")
+    bot_user_id = CH.CHANNEL_ID
+    CH.twitch_logger.info("Chat notification subscriptions will use the broadcaster user token")
     broadcaster_topics = [
-        {"type": "stream.online", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "stream.offline", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.bits.use", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.raid", "version": "1", "condition": {"to_broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.raid", "version": "1", "condition": {"from_broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.ad_break.begin", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.charity_campaign.donate", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.channel_points_custom_reward_redemption.add", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.poll.begin", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.poll.progress", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.poll.end", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.suspicious_user.message", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID, "moderator_user_id": CHANNEL_ID}},
-        {"type": "channel.shoutout.create", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID, "moderator_user_id": CHANNEL_ID}},
-        {"type": "channel.shoutout.receive", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID, "moderator_user_id": CHANNEL_ID}},
-        {"type": "channel.channel_points_automatic_reward_redemption.add", "version": "2", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "automod.message.hold", "version": "2", "condition": {"broadcaster_user_id": CHANNEL_ID, "moderator_user_id": CHANNEL_ID}},
-        {"type": "channel.follow", "version": "2", "condition": {"broadcaster_user_id": CHANNEL_ID, "moderator_user_id": CHANNEL_ID}},
-        {"type": "channel.update", "version": "2", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.hype_train.begin", "version": "2", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.hype_train.end", "version": "2", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.moderate", "version": "2", "condition": {"broadcaster_user_id": CHANNEL_ID, "moderator_user_id": CHANNEL_ID}},
-        {"type": "channel.goal.begin", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.goal.progress", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
-        {"type": "channel.goal.end", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID}},
+        {"type": "stream.online", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "stream.offline", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.bits.use", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.raid", "version": "1", "condition": {"to_broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.raid", "version": "1", "condition": {"from_broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.ad_break.begin", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.charity_campaign.donate", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.channel_points_custom_reward_redemption.add", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.poll.begin", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.poll.progress", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.poll.end", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.suspicious_user.message", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "moderator_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.shoutout.create", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "moderator_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.shoutout.receive", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "moderator_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.channel_points_automatic_reward_redemption.add", "version": "2", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "automod.message.hold", "version": "2", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "moderator_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.follow", "version": "2", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "moderator_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.update", "version": "2", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.hype_train.begin", "version": "2", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.hype_train.end", "version": "2", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.moderate", "version": "2", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "moderator_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.goal.begin", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.goal.progress", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
+        {"type": "channel.goal.end", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID}},
     ]
     chat_topics = [
-        {"type": "channel.chat.notification", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID, "user_id": bot_user_id}},
-        {"type": "channel.chat.user_message_hold", "version": "1", "condition": {"broadcaster_user_id": CHANNEL_ID, "user_id": bot_user_id}},
+        {"type": "channel.chat.notification", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "user_id": bot_user_id}},
+        {"type": "channel.chat.user_message_hold", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "user_id": bot_user_id}},
     ]
     def build_payloads(topics, headers):
         result = []
@@ -1717,7 +1532,7 @@ async def subscribe_to_events(session_id):
         return result
     all_payloads = build_payloads(broadcaster_topics, user_headers) + build_payloads(chat_topics, user_headers)
     async with httpClientSession() as session:
-        twitch_logger.info("===== Subscribing to Twitch EventSub Events =====")
+        CH.twitch_logger.info("===== Subscribing to Twitch EventSub Events =====")
         tasks = [session.post(url, headers=hdrs, json=payload) for payload, hdrs in all_payloads]
         results = await gather(*tasks, return_exceptions=True)
         subscribed_events = 0
@@ -1727,7 +1542,7 @@ async def subscribe_to_events(session_id):
         for i, result in enumerate(results):
             payload, _ = all_payloads[i]
             if isinstance(result, Exception):
-                twitch_logger.error(f"Error subscribing to {payload['type']}: {result}")
+                CH.twitch_logger.error(f"Error subscribing to {payload['type']}: {result}")
                 failed_events += 1
                 events_failed_to_subscribe.append(payload['type'])
             else:
@@ -1736,13 +1551,13 @@ async def subscribe_to_events(session_id):
                     events_subscribed_to.append(payload['type'])
                 else:
                     error_text = await result.text()
-                    twitch_logger.error(f"Failed to subscribe to {payload['type']}: HTTP {result.status} - {error_text}")
+                    CH.twitch_logger.error(f"Failed to subscribe to {payload['type']}: HTTP {result.status} - {error_text}")
                     failed_events += 1
                     events_failed_to_subscribe.append(payload['type'])
-        twitch_logger.info(f"Subscribed to {subscribed_events} Twitch EventSub events. Events: {', '.join(events_subscribed_to)}")
+        CH.twitch_logger.info(f"Subscribed to {subscribed_events} Twitch EventSub events. Events: {', '.join(events_subscribed_to)}")
         if events_failed_to_subscribe:
-            twitch_logger.error(f"Failed to subscribe to {failed_events} events: {', '.join(events_failed_to_subscribe)}")
-    twitch_logger.info("===== Twitch EventSub Subscription Complete =====")
+            CH.twitch_logger.error(f"Failed to subscribe to {failed_events} events: {', '.join(events_failed_to_subscribe)}")
+    CH.twitch_logger.info("===== Twitch EventSub Subscription Complete =====")
 
 async def twitch_receive_messages(twitch_websocket, keepalive_timeout):
     while True:
@@ -1757,150 +1572,150 @@ async def twitch_receive_messages(twitch_websocket, keepalive_timeout):
                     if eventsub_msg_id:
                         now = time.time()
                         # Purge expired entries to keep the dict small
-                        expired_ids = [k for k, t in _seen_eventsub_message_ids.items() if now - t > _EVENTSUB_DEDUP_TTL]
+                        expired_ids = [k for k, t in CH._seen_eventsub_message_ids.items() if now - t > _EVENTSUB_DEDUP_TTL]
                         for k in expired_ids:
-                            del _seen_eventsub_message_ids[k]
-                        if eventsub_msg_id in _seen_eventsub_message_ids:
-                            event_logger.warning(f"Duplicate notification {eventsub_msg_id!r} ignored")
+                            del CH._seen_eventsub_message_ids[k]
+                        if eventsub_msg_id in CH._seen_eventsub_message_ids:
+                            CH.event_logger.warning(f"Duplicate notification {eventsub_msg_id!r} ignored")
                             continue
-                        _seen_eventsub_message_ids[eventsub_msg_id] = now
+                        CH._seen_eventsub_message_ids[eventsub_msg_id] = now
                 if message_type == 'session_keepalive':
-                    event_logger.info("Received session keepalive message from Twitch WebSocket")
+                    CH.event_logger.info("Received session keepalive message from Twitch WebSocket")
                 elif message_type == 'session_reconnect':
                     reconnect_url = (
                         message_data.get('payload', {})
                         .get('session', {})
                         .get('reconnect_url', '')
                     )
-                    event_logger.info(f"EventSub session_reconnect received. New URL: {reconnect_url}")
+                    CH.event_logger.info(f"EventSub session_reconnect received. New URL: {reconnect_url}")
                     raise EventSubReconnect(reconnect_url)
                 elif message_type == 'revocation':
                     sub = message_data.get('payload', {}).get('subscription', {})
                     sub_type = sub.get('type', 'unknown')
                     sub_status = sub.get('status', 'unknown')
                     sub_id = sub.get('id', 'unknown')
-                    event_logger.error(f"EventSub subscription revoked - type={sub_type}, status={sub_status}, id={sub_id}")
+                    CH.event_logger.error(f"EventSub subscription revoked - type={sub_type}, status={sub_status}, id={sub_id}")
                     if sub_status in ('chat_user_banned', 'user_removed') and sub_type.startswith('channel.chat'):
-                        event_logger.error(f"Bot removed from chat (status={sub_status}).")
+                        CH.event_logger.error(f"Bot removed from chat (status={sub_status}).")
                 else:
-                    event_logger.info(f"Info from Twitch EventSub: {message_data}")
+                    CH.event_logger.info(f"Info from Twitch EventSub: {message_data}")
                     await process_twitch_eventsub_message(message_data)
             else:
-                event_logger.error("Received unrecognized message format")
+                CH.event_logger.error("Received unrecognized message format")
         except EventSubReconnect:
             raise
         except asyncioTimeoutError:
-            event_logger.error("Keepalive timeout exceeded, reconnecting...")
+            CH.event_logger.error("Keepalive timeout exceeded, reconnecting...")
             await twitch_websocket.close()
             continue
         except WebSocketConnectionClosedError as e:
-            event_logger.error(f"WebSocket connection closed unexpectedly: {str(e)}")
+            CH.event_logger.error(f"WebSocket connection closed unexpectedly: {str(e)}")
             break
         except Exception as e:
-            event_logger.error(f"Error receiving message: {e}")
+            CH.event_logger.error(f"Error receiving message: {e}")
             break
 
 async def connect_to_integrations():
-    looped_tasks["stream_bingo_websocket"] = create_task(stream_bingo_websocket())
+    CH.looped_tasks["stream_bingo_websocket"] = create_task(stream_bingo_websocket())
     await sleep(2)
-    looped_tasks["tanggle_websocket"] = create_task(connect_to_tanggle())
+    CH.looped_tasks["tanggle_websocket"] = create_task(connect_to_tanggle())
     await sleep(2)
-    looped_tasks["connect_to_tipping_services"] = create_task(connect_to_tipping_services())
+    CH.looped_tasks["connect_to_tipping_services"] = create_task(connect_to_tipping_services())
 
 async def connect_to_tipping_services():
-    global CHANNEL_ID, streamelements_token, streamlabs_token
+    pass
     try:
-        async with await mysql_handler.get_connection(db_name="website") as connection:
+        async with await CH.mysql_handler.get_connection(db_name="website") as connection:
             async with connection.cursor(DictCursor) as cursor:
-                await cursor.execute("SELECT access_token FROM streamelements_tokens WHERE twitch_user_id = %s", (CHANNEL_ID,))
+                await cursor.execute("SELECT access_token FROM streamelements_tokens WHERE twitch_user_id = %s", (CH.CHANNEL_ID,))
                 se_result = await cursor.fetchone()
                 if se_result:
-                    streamelements_token = se_result.get('access_token')
-                    event_logger.info("StreamElements token retrieved from database")
+                    CH.streamelements_token = se_result.get('access_token')
+                    CH.event_logger.info("StreamElements token retrieved from database")
                 else:
-                    event_logger.info("No StreamElements token found for this channel")
-                await cursor.execute("SELECT socket_token, access_token FROM streamlabs_tokens WHERE twitch_user_id = %s", (CHANNEL_ID,))
+                    CH.event_logger.info("No StreamElements token found for this channel")
+                await cursor.execute("SELECT socket_token, access_token FROM streamlabs_tokens WHERE twitch_user_id = %s", (CH.CHANNEL_ID,))
                 sl_result = await cursor.fetchone()
                 if sl_result:
                     socket_tok = sl_result.get('socket_token')
                     access_tok = sl_result.get('access_token')
                     if socket_tok:
-                        streamlabs_token = socket_tok
-                        event_logger.info("StreamLabs socket token retrieved from database and will be used for websocket connection")
+                        CH.streamlabs_token = socket_tok
+                        CH.event_logger.info("StreamLabs socket token retrieved from database and will be used for websocket connection")
                     elif access_tok:
-                        streamlabs_token = access_tok
-                        event_logger.info("StreamLabs access token retrieved from database; using it as fallback for websocket connection")
+                        CH.streamlabs_token = access_tok
+                        CH.event_logger.info("StreamLabs access token retrieved from database; using it as fallback for websocket connection")
                     else:
-                        event_logger.info("StreamLabs entry found but no usable token (socket_token/access_token) present")
+                        CH.event_logger.info("StreamLabs entry found but no usable token (socket_token/access_token) present")
                 else:
-                    event_logger.info("No StreamLabs token record found for this channel")
-            if streamelements_token:
+                    CH.event_logger.info("No StreamLabs token record found for this channel")
+            if CH.streamelements_token:
                 create_task(streamelements_connection_manager())
                 await sleep(2)
-            if streamlabs_token:
+            if CH.streamlabs_token:
                 create_task(streamlabs_connection_manager())
-            if not streamelements_token and not streamlabs_token:
-                event_logger.error("No valid tokens found for either StreamElements or StreamLabs. Aborting tipping service connection.")
+            if not CH.streamelements_token and not CH.streamlabs_token:
+                CH.event_logger.error("No valid tokens found for either StreamElements or StreamLabs. Aborting tipping service connection.")
                 return
     except MySQLError as err:
-        event_logger.error(f"Database error while fetching tipping service tokens: {err}")
+        CH.event_logger.error(f"Database error while fetching tipping service tokens: {err}")
     finally:
         pass
 
 async def streamelements_connection_manager():
-    global streamelements_token
+    pass
     # Reconnect whenever the socket ends - including after an "unauthorized" disconnect - re-reading the token each time so a refreshed one is picked up. Backoff 5s doubling to 5 min, reset after a connection that lasted 5 min.
     delay = 5
-    while streamelements_token:
+    while CH.streamelements_token:
         connected_at = time.monotonic()
         try:
-            event_logger.info("Connecting to StreamElements")
+            CH.event_logger.info("Connecting to StreamElements")
             await connect_to_streamelements()
         except Exception as e:
-            event_logger.error(f"StreamElements connection failed: {e}")
+            CH.event_logger.error(f"StreamElements connection failed: {e}")
         if time.monotonic() - connected_at >= 300:
             delay = 5
-        event_logger.info(f"Reconnecting to StreamElements in {delay} seconds")
+        CH.event_logger.info(f"Reconnecting to StreamElements in {delay} seconds")
         await sleep(delay)
         delay = min(delay * 2, 300)
         try:
-            async with await mysql_handler.get_connection(db_name="website") as connection:
+            async with await CH.mysql_handler.get_connection(db_name="website") as connection:
                 async with connection.cursor(DictCursor) as cursor:
-                    await cursor.execute("SELECT access_token FROM streamelements_tokens WHERE twitch_user_id = %s", (CHANNEL_ID,))
+                    await cursor.execute("SELECT access_token FROM streamelements_tokens WHERE twitch_user_id = %s", (CH.CHANNEL_ID,))
                     se_result = await cursor.fetchone()
-            streamelements_token = se_result.get('access_token') if se_result else None
+            CH.streamelements_token = se_result.get('access_token') if se_result else None
         except Exception as e:
-            event_logger.error(f"Could not reload the StreamElements token, reusing the current one: {e}")
-    event_logger.info("No StreamElements token configured, StreamElements connection stopped")
+            CH.event_logger.error(f"Could not reload the StreamElements token, reusing the current one: {e}")
+    CH.event_logger.info("No StreamElements token configured, StreamElements connection stopped")
 
 async def connect_to_streamelements():
-    global streamelements_token
+    pass
     uri = "https://realtime.streamelements.com"
     # Check if we have a valid token
-    if not streamelements_token:
-        event_logger.warning("No StreamElements token available, skipping connection")
+    if not CH.streamelements_token:
+        CH.event_logger.warning("No StreamElements token available, skipping connection")
         return
     try:
-        @streamelements_socket.event
+        @streamelements_socket_handlers.event
         async def connect():
-            event_logger.info("Successfully connected to StreamElements websocket")
+            CH.event_logger.info("Successfully connected to StreamElements websocket")
             # Authenticate using OAuth2 token (following StreamElements example)
-            await streamelements_socket.emit('authenticate', {'method': 'oauth2', 'token': streamelements_token})
-        @streamelements_socket.event
+            await CH.streamelements_socket.emit('authenticate', {'method': 'oauth2', 'token': CH.streamelements_token})
+        @streamelements_socket_handlers.event
         async def disconnect():
-            event_logger.warning("Disconnected from StreamElements websocket - will attempt reconnection with fresh token")
+            CH.event_logger.warning("Disconnected from StreamElements websocket - will attempt reconnection with fresh token")
             # Disconnect detected - the connection manager will handle reconnection with token refresh
-        @streamelements_socket.event
+        @streamelements_socket_handlers.event
         async def authenticated(data):
             channel_id = data.get('channelId')
-            event_logger.info(f"Successfully authenticated to StreamElements channel {channel_id}")
-        @streamelements_socket.event
+            CH.event_logger.info(f"Successfully authenticated to StreamElements channel {channel_id}")
+        @streamelements_socket_handlers.event
         async def unauthorized(data):
-            event_logger.error(f"StreamElements authentication failed: {redact_for_log(data)}")
+            CH.event_logger.error(f"StreamElements authentication failed: {redact_for_log(data)}")
             # Token might be expired or invalid - trigger disconnection so reconnection manager can refresh token
-            event_logger.warning("Authentication failed, disconnecting to trigger token refresh and reconnection")
-            await streamelements_socket.disconnect()
-        @streamelements_socket.event
+            CH.event_logger.warning("Authentication failed, disconnecting to trigger token refresh and reconnection")
+            await CH.streamelements_socket.disconnect()
+        @streamelements_socket_handlers.event
         async def event(*args):
             if args:
                 data = args[0]
@@ -1908,69 +1723,69 @@ async def connect_to_streamelements():
                 try:
                     # Only process tip events from StreamElements
                     if data.get('type') == 'tip':
-                        sanitized_data = json.dumps(data).replace(streamelements_token, "[REDACTED]")
-                        event_logger.info(f"StreamElements Tip Event: {sanitized_data}")
+                        sanitized_data = json.dumps(data).replace(CH.streamelements_token, "[REDACTED]")
+                        CH.event_logger.info(f"StreamElements Tip Event: {sanitized_data}")
                         await process_tipping_message(data, "StreamElements")
                     else:
                         # Log other events for debugging but don't process them
                         event_type = data.get('type', 'unknown')
-                        event_logger.debug(f"StreamElements event ignored (type: {event_type})")
+                        CH.event_logger.debug(f"StreamElements event ignored (type: {event_type})")
                 except Exception as e:
-                    event_logger.error(f"Error processing StreamElements event: {e}")
-        @streamelements_socket.event
+                    CH.event_logger.error(f"Error processing StreamElements event: {e}")
+        @streamelements_socket_handlers.event
         async def event_test(*args):
             if args:
                 data = args[0]
                 # Test event handler - only process tip tests
                 try:
                     if data.get('type') == 'tip':
-                        sanitized_data = json.dumps(data).replace(streamelements_token, "[REDACTED]")
-                        event_logger.info(f"StreamElements Test Tip Event: {sanitized_data}")
+                        sanitized_data = json.dumps(data).replace(CH.streamelements_token, "[REDACTED]")
+                        CH.event_logger.info(f"StreamElements Test Tip Event: {sanitized_data}")
                         # Note: Usually test events shouldn't trigger actual processing
                     else:
                         event_type = data.get('type', 'unknown')
-                        event_logger.debug(f"StreamElements test event ignored (type: {event_type})")
+                        CH.event_logger.debug(f"StreamElements test event ignored (type: {event_type})")
                 except Exception as e:
-                    event_logger.error(f"Error processing StreamElements test event: {e}")
-        @streamelements_socket.event
+                    CH.event_logger.error(f"Error processing StreamElements test event: {e}")
+        @streamelements_socket_handlers.event
         async def event_update(*args):
             if args:
                 data = args[0]
                 # Session update events - not processing these since we only care about tips
                 try:
-                    event_logger.debug("StreamElements session update event received (ignored)")
+                    CH.event_logger.debug("StreamElements session update event received (ignored)")
                 except Exception as e:
-                    event_logger.error(f"Error handling StreamElements update event: {e}")
+                    CH.event_logger.error(f"Error handling StreamElements update event: {e}")
                 
-        @streamelements_socket.event
+        @streamelements_socket_handlers.event
         async def event_reset(*args):
             if args:
                 data = args[0]
                 # Session reset events - not processing these since we only care about tips
                 try:
-                    event_logger.debug("StreamElements session reset event received (ignored)")
+                    CH.event_logger.debug("StreamElements session reset event received (ignored)")
                 except Exception as e:
-                    event_logger.error(f"Error handling StreamElements reset event: {e}")
+                    CH.event_logger.error(f"Error handling StreamElements reset event: {e}")
         # Connect to StreamElements with websocket transport only (as per example)
-        await streamelements_socket.connect(uri, transports=['websocket'])
-        await streamelements_socket.wait()
+        await CH.streamelements_socket.connect(uri, transports=['websocket'])
+        await CH.streamelements_socket.wait()
     except ConnectionExecptionError as e:
-        event_logger.error(f"StreamElements WebSocket connection error: {e}")
+        CH.event_logger.error(f"StreamElements WebSocket connection error: {e}")
         # Should attempt reconnection with backoff
         raise
     except Exception as e:
-        event_logger.error(f"StreamElements WebSocket error: {e}")
+        CH.event_logger.error(f"StreamElements WebSocket error: {e}")
         raise
 
 async def streamlabs_connection_manager():
     # StreamLabs gives no reconnect signal, so keep reconnecting with backoff (5s doubling to 5 min) while a token is configured
     delay = 5
-    while streamlabs_token:
+    while CH.streamlabs_token:
         connected_at = time.monotonic()
         await connect_to_streamlabs()
         if time.monotonic() - connected_at >= 300:
             delay = 5
-        event_logger.info(f"Reconnecting to StreamLabs in {delay} seconds")
+        CH.event_logger.info(f"Reconnecting to StreamLabs in {delay} seconds")
         await sleep(delay)
         delay = min(delay * 2, 300)
 
@@ -1984,12 +1799,12 @@ async def streamlabs_heartbeat(streamlabs_websocket, interval):
         return
 
 async def connect_to_streamlabs():
-    global streamlabs_token
-    uri = f"wss://sockets.streamlabs.com/socket.io/?token={streamlabs_token}&EIO=3&transport=websocket"
+    pass
+    uri = f"wss://sockets.streamlabs.com/socket.io/?token={CH.streamlabs_token}&EIO=3&transport=websocket"
     heartbeat_task = None
     try:
         async with WebSocketConnect(uri, ping_interval=None) as streamlabs_websocket:
-            event_logger.info(f"Connected to StreamLabs WebSocket")
+            CH.event_logger.info(f"Connected to StreamLabs WebSocket")
             while True:
                 message = str(await streamlabs_websocket.recv())
                 # The open packet ("0{...}") carries the heartbeat timing
@@ -2000,7 +1815,7 @@ async def connect_to_streamlabs():
                         ping_interval = 25
                     if heartbeat_task is None:
                         heartbeat_task = create_task(streamlabs_heartbeat(streamlabs_websocket, ping_interval))
-                    event_logger.debug(f"StreamLabs handshake received, pinging every {ping_interval}s")
+                    CH.event_logger.debug(f"StreamLabs handshake received, pinging every {ping_interval}s")
                     continue
                 # Pongs and Socket.IO connect/disconnect frames carry no data
                 if message in ('3', '40', '41'):
@@ -2008,19 +1823,19 @@ async def connect_to_streamlabs():
                 if message == '2':
                     await streamlabs_websocket.send('3')
                     continue
-                sanitized_message = message.replace(streamlabs_token, "[REDACTED]")
-                event_logger.info(f"StreamLabs Message: {sanitized_message}")
+                sanitized_message = message.replace(CH.streamlabs_token, "[REDACTED]")
+                CH.event_logger.info(f"StreamLabs Message: {sanitized_message}")
                 await process_message(message, "StreamLabs")
     except WebSocketConnectionClosed as e:
-        event_logger.error(f"StreamLabs WebSocket connection closed: {e}")
+        CH.event_logger.error(f"StreamLabs WebSocket connection closed: {e}")
     except Exception as e:
-        event_logger.error(f"StreamLabs WebSocket error: {e}")
+        CH.event_logger.error(f"StreamLabs WebSocket error: {e}")
     finally:
         if heartbeat_task:
             heartbeat_task.cancel()
 
 async def process_message(message, source):
-    global streamelements_token, streamlabs_token
+    pass
     try:
         # For StreamLabs, strip Socket.IO frame type prefix (e.g., "0", "40", "42")
         if source == "StreamLabs":
@@ -2034,12 +1849,12 @@ async def process_message(message, source):
                     break
             # If the entire message is just digits (like "40"), skip processing
             if json_start == 0 and message_str.isdigit():
-                event_logger.debug(f"StreamLabs Socket.IO control frame: {message_str}")
+                CH.event_logger.debug(f"StreamLabs Socket.IO control frame: {message_str}")
                 return
             # Extract JSON part
             json_message = message_str[json_start:]
             if not json_message:
-                event_logger.debug(f"StreamLabs message has no JSON content: {message_str}")
+                CH.event_logger.debug(f"StreamLabs message has no JSON content: {message_str}")
                 return
             message = json_message
         data = json.loads(message)
@@ -2047,25 +1862,25 @@ async def process_message(message, source):
             if data.get('type') == 'response':
                 # Handle the subscription response
                 if 'error' in data:
-                    sanitized_message = data['data']['message'].replace(streamelements_token, "[REDACTED]") if 'message' in data['data'] else None
+                    sanitized_message = data['data']['message'].replace(CH.streamelements_token, "[REDACTED]") if 'message' in data['data'] else None
                     handle_streamelements_error(data['error'], sanitized_message)
                 else:
-                    sanitized_message = data['data']['message'].replace(streamelements_token, "[REDACTED]") if 'message' in data['data'] else None
-                    event_logger.info(f"StreamElements subscription success: {sanitized_message}")
+                    sanitized_message = data['data']['message'].replace(CH.streamelements_token, "[REDACTED]") if 'message' in data['data'] else None
+                    CH.event_logger.info(f"StreamElements subscription success: {sanitized_message}")
             else:
-                sanitized_message = json.dumps(data).replace(streamelements_token, "[REDACTED]")
+                sanitized_message = json.dumps(data).replace(CH.streamelements_token, "[REDACTED]")
                 await process_tipping_message(json.loads(sanitized_message), source)
         elif source == "StreamLabs":
-            sanitized_message = message.replace(streamlabs_token, "[REDACTED]")
+            sanitized_message = message.replace(CH.streamlabs_token, "[REDACTED]")
             event = json.loads(sanitized_message)
             # Socket.IO event frames decode to ["event", payload]
             if isinstance(event, list) and len(event) >= 2 and event[0] == 'event' and isinstance(event[1], dict):
                 await process_tipping_message(event[1], source)
     except Exception as e:
-        event_logger.error(f"Error processing message from {source}: {e}")
+        CH.event_logger.error(f"Error processing message from {source}: {e}")
 
 def handle_streamelements_error(error, message):
-    global streamelements_token
+    pass
     error_messages = {
         "err_internal_error": "An internal error occurred.",
         "err_bad_request": "The request was malformed or invalid.",
@@ -2073,9 +1888,9 @@ def handle_streamelements_error(error, message):
         "rate_limit_exceeded": "The rate limit for the API has been exceeded.",
         "invalid_message": "The message was invalid or could not be processed."
     }
-    sanitized_message = message.replace(streamelements_token, "[REDACTED]") if message else "N/A"
+    sanitized_message = message.replace(CH.streamelements_token, "[REDACTED]") if message else "N/A"
     error_message = error_messages.get(error, "Unknown error occurred.")
-    event_logger.error(f"StreamElements error: {error_message} - {sanitized_message}")
+    CH.event_logger.error(f"StreamElements error: {error_message} - {sanitized_message}")
 
 async def process_tipping_message(data, source):
     try:
@@ -2093,7 +1908,7 @@ async def process_tipping_message(data, source):
             amount_text = f"{currency}{amount}" if currency else str(amount)
             message_part = f" Message: {tip_message}" if tip_message else ""
             send_message = f"{user} just tipped {amount_text}!{message_part}"
-            event_logger.info(f"StreamElements Tip: {send_message} (ID: {tip_id})")
+            CH.event_logger.info(f"StreamElements Tip: {send_message} (ID: {tip_id})")
             tips.append((user, amount, tip_message, tip_id, currency, created_at, send_message))
         elif source == "StreamLabs" and data.get('type') == 'donation':
             # StreamLabs sends {"type": "donation", "message": [{name, amount, formatted_amount, message, currency, id}, ...]}
@@ -2108,7 +1923,7 @@ async def process_tipping_message(data, source):
                 amount_text = donation.get('formatted_amount') or f"{amount} {currency}".strip()
                 message_part = f" Message: {tip_message}" if tip_message else ""
                 send_message = f"{user} just tipped {amount_text}!{message_part}"
-                event_logger.info(f"StreamLabs Tip: {send_message} (ID: {tip_id})")
+                CH.event_logger.info(f"StreamLabs Tip: {send_message} (ID: {tip_id})")
                 tips.append((user, amount, tip_message, str(tip_id) if tip_id is not None else None, currency, None, send_message))
         for user, amount, tip_message, tip_id, currency, created_at, send_message in tips:
             if not user or amount is None:
@@ -2116,7 +1931,7 @@ async def process_tipping_message(data, source):
             await send_chat_message(send_message)
             # Save tipping data to database
             connection = None
-            connection = await mysql_handler.get_connection()
+            connection = await CH.mysql_handler.get_connection()
             try:
                 async with connection.cursor(DictCursor) as cursor:
                     await cursor.execute(
@@ -2125,15 +1940,15 @@ async def process_tipping_message(data, source):
                     )
                     await connection.commit()
             except MySQLError as err:
-                event_logger.error(f"Database error saving tip: {err}")
+                CH.event_logger.error(f"Database error saving tip: {err}")
             finally:
                 if connection:
                     await connection.release()
     except Exception as e:
-        event_logger.error(f"Error processing tipping message: {e}")
+        CH.event_logger.error(f"Error processing tipping message: {e}")
 
 async def record_watch_streak(display_name, streak_value, source="eventsub"):
-    global _streak_schema_ready
+    pass
     display_name = (display_name or "").strip()
     try:
         streak_value = int(streak_value or 0)
@@ -2142,13 +1957,13 @@ async def record_watch_streak(display_name, streak_value, source="eventsub"):
     if not display_name or streak_value <= 0:
         return
     try:
-        async with await mysql_handler.get_connection() as connection:
+        async with await CH.mysql_handler.get_connection() as connection:
             async with connection.cursor(DictCursor) as cursor:
-                event_logger.info(f"Watch streak: {display_name} has watched {streak_value} consecutive streams ({source})")
+                CH.event_logger.info(f"Watch streak: {display_name} has watched {streak_value} consecutive streams ({source})")
                 ws_streak_lost = False
                 ws_old_streak = 0
                 ws_new_total = streak_value
-                if not _streak_schema_ready:
+                if not CH._streak_schema_ready:
                     await cursor.execute(
                         "SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS "
                         "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'analytic_stream_watch_streak' AND COLUMN_NAME = 'highest_streak'"
@@ -2160,8 +1975,8 @@ async def record_watch_streak(display_name, streak_value, source="eventsub"):
                             "ADD COLUMN highest_streak INT NOT NULL DEFAULT 0, "
                             "ADD COLUMN total_streams_watched INT NOT NULL DEFAULT 0"
                         )
-                        event_logger.info("analytic_stream_watch_streak: added highest_streak and total_streams_watched columns")
-                    _streak_schema_ready = True
+                        CH.event_logger.info("analytic_stream_watch_streak: added highest_streak and total_streams_watched columns")
+                    CH._streak_schema_ready = True
                 await cursor.execute(
                     "SELECT streak_value, highest_streak, total_streams_watched FROM analytic_stream_watch_streak WHERE user_name = %s",
                     (display_name,)
@@ -2219,13 +2034,13 @@ async def record_watch_streak(display_name, streak_value, source="eventsub"):
                         additional_data={"streak": streak_value, "username": display_name},
                     ))
     except Exception as streak_err:
-        event_logger.error(f"Watch streak failed for {display_name} ({streak_value}) from {source}: {streak_err}")
+        CH.event_logger.error(f"Watch streak failed for {display_name} ({streak_value}) from {source}: {streak_err}")
 
 async def process_twitch_eventsub_message(message):
-    global pending_outgoing_raid, outgoing_raid_task, gift_sub_recipients, _streak_schema_ready, last_poll_progress_update
+    pass
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             event_type = message.get("payload", {}).get("subscription", {}).get("type")
             event_data = message.get("payload", {}).get("event")
@@ -2252,11 +2067,11 @@ async def process_twitch_eventsub_message(message):
                         user_id = event_data["chatter_user_id"]
                         current_time = time.time()
                         should_skip = False
-                        if user_id in gift_sub_recipients:
-                            if current_time - gift_sub_recipients[user_id] < GIFT_SUB_TRACKING_DURATION:
-                                event_logger.info(f"Skipping duplicate sub notification for {event_data['chatter_user_name']} - already announced via gift event")
+                        if user_id in CH.gift_sub_recipients:
+                            if current_time - CH.gift_sub_recipients[user_id] < GIFT_SUB_TRACKING_DURATION:
+                                CH.event_logger.info(f"Skipping duplicate sub notification for {event_data['chatter_user_name']} - already announced via gift event")
                                 should_skip = True
-                            del gift_sub_recipients[user_id]
+                            del CH.gift_sub_recipients[user_id]
                         if not should_skip:
                             create_task(process_subscription_event(
                                 user_id,
@@ -2290,7 +2105,7 @@ async def process_twitch_eventsub_message(message):
                         tier_name = tier_mapping.get(tier, tier)
                         recipient_user_id = sub_gift_data.get("recipient_user_id")
                         if recipient_user_id:
-                            gift_sub_recipients[recipient_user_id] = time.time()
+                            CH.gift_sub_recipients[recipient_user_id] = time.time()
                         # Community batch is handled by community_sub_gift aggregate notice
                         is_community_gift = bool(sub_gift_data.get("community_gift_id"))
                         if not is_community_gift:
@@ -2345,7 +2160,7 @@ async def process_twitch_eventsub_message(message):
                             None,
                             skip_alert=True  # Skip duplicate alert
                         ))
-                        event_logger.info(f"Pay it forward: {event_data['chatter_user_name']} paid forward a {tier_name} subscription (received from {gifter_user_name})")
+                        CH.event_logger.info(f"Pay it forward: {event_data['chatter_user_name']} paid forward a {tier_name} subscription (received from {gifter_user_name})")
                     elif notice_type == "gift_paid_upgrade":
                         gift_paid_upgrade_data = event_data.get("gift_paid_upgrade", {})
                         # Twitch sends no sub_tier for a gifted sub upgraded to paid, so processing falls back to Tier 1 (the default chat line doesn't name a tier)
@@ -2370,7 +2185,7 @@ async def process_twitch_eventsub_message(message):
                             1,  # Gift paid upgrade starts their own subscription at month 1
                             is_upgrade=True  # Skip sending duplicate subscription alert
                         ))
-                        event_logger.info(f"Gift paid upgrade: {event_data['chatter_user_name']} upgraded from Gifted Sub to paid {tier_name} subscription")
+                        CH.event_logger.info(f"Gift paid upgrade: {event_data['chatter_user_name']} upgraded from Gifted Sub to paid {tier_name} subscription")
                     elif notice_type == "prime_paid_upgrade":
                         prime_paid_upgrade_data = event_data.get("prime_paid_upgrade", {})
                         tier = prime_paid_upgrade_data.get("sub_tier")
@@ -2394,21 +2209,21 @@ async def process_twitch_eventsub_message(message):
                             1,  # Prime paid upgrade starts their own subscription at month 1
                             is_upgrade=True  # Skip sending duplicate subscription alert
                         ))
-                        event_logger.info(f"Prime paid upgrade: {event_data['chatter_user_name']} upgraded from Prime Gaming to paid {tier_name} subscription")
+                        CH.event_logger.info(f"Prime paid upgrade: {event_data['chatter_user_name']} upgraded from Prime Gaming to paid {tier_name} subscription")
                     elif notice_type == "raid":
-                        event_logger.info("Ignoring chat notification raid notice; using channel.raid EventSub event as source of truth.")
+                        CH.event_logger.info("Ignoring chat notification raid notice; using channel.raid EventSub event as source of truth.")
                     elif notice_type == "unraid":
                         # If broadcaster canceled outgoing raid
                         chatter_user_id = event_data.get("chatter_user_id")
-                        if chatter_user_id == CHANNEL_ID:
-                            pending_outgoing_raid = None
-                            if outgoing_raid_task and not outgoing_raid_task.done():
+                        if chatter_user_id == CH.CHANNEL_ID:
+                            CH.pending_outgoing_raid = None
+                            if CH.outgoing_raid_task and not CH.outgoing_raid_task.done():
                                 try:
-                                    outgoing_raid_task.cancel()
+                                    CH.outgoing_raid_task.cancel()
                                 except Exception:
                                     pass
-                                outgoing_raid_task = None
-                            event_logger.info("Outgoing raid canceled (unraid)")
+                                CH.outgoing_raid_task = None
+                            CH.event_logger.info("Outgoing raid canceled (unraid)")
                     elif notice_type == "watch_streak":
                         ws_data = event_data.get("watch_streak", {}) or {}
                         ws_value = int(ws_data.get("streak_count", 0) or 0)
@@ -2429,42 +2244,42 @@ async def process_twitch_eventsub_message(message):
                     to_broadcaster_user_id = event_data.get("to_broadcaster_user_id")
                     to_broadcaster_user_name = event_data.get("to_broadcaster_user_name")
                     viewers = int(event_data.get("viewers", 0) or 0)
-                    channel_name_normalized = (CHANNEL_NAME or "").strip().lower()
+                    channel_name_normalized = (CH.CHANNEL_NAME or "").strip().lower()
                     from_name_normalized = (from_broadcaster_user_name or "").strip().lower()
-                    if to_broadcaster_user_id == CHANNEL_ID:
+                    if to_broadcaster_user_id == CH.CHANNEL_ID:
                         create_task(process_raid_event(
                             from_broadcaster_user_id,
                             from_broadcaster_user_name,
                             viewers
                         ))
-                    elif from_broadcaster_user_id == CHANNEL_ID and (
+                    elif from_broadcaster_user_id == CH.CHANNEL_ID and (
                         from_broadcaster_user_login == channel_name_normalized or
                         from_name_normalized == channel_name_normalized
                     ):
-                        pending_outgoing_raid = {
+                        CH.pending_outgoing_raid = {
                             'target': to_broadcaster_user_name or event_data.get("to_broadcaster_user_login") or "<unknown>",
                             'viewers': viewers,
                             'timestamp': time.time()
                         }
-                        event_logger.info(
-                            f"Held outgoing raid to {pending_outgoing_raid['target']} with {viewers} viewers until stream offline."
+                        CH.event_logger.info(
+                            f"Held outgoing raid to {CH.pending_outgoing_raid['target']} with {viewers} viewers until stream offline."
                         )
                         try:
-                            if outgoing_raid_task and not outgoing_raid_task.done():
+                            if CH.outgoing_raid_task and not CH.outgoing_raid_task.done():
                                 try:
-                                    outgoing_raid_task.cancel()
+                                    CH.outgoing_raid_task.cancel()
                                 except Exception:
                                     pass
-                            outgoing_raid_task = create_task(wait_and_persist_outgoing_raid())
+                            CH.outgoing_raid_task = create_task(wait_and_persist_outgoing_raid())
                         except Exception as e:
-                            event_logger.error(f"Failed to start outgoing raid persistence task: {e}")
+                            CH.event_logger.error(f"Failed to start outgoing raid persistence task: {e}")
                     else:
-                        event_logger.info(
+                        CH.event_logger.info(
                             f"Ignoring channel.raid event not matching channel context: from={from_broadcaster_user_id}/{from_broadcaster_user_login} to={to_broadcaster_user_id}"
                         )
                 # Hype Train Begin Event
                 elif event_type == "channel.hype_train.begin":
-                    event_logger.info(f"Hype Train Start Event Data: {event_data}")
+                    CH.event_logger.info(f"Hype Train Start Event Data: {event_data}")
                     level = event_data["level"]
                     await cursor.execute("SELECT alert_message FROM twitch_chat_alerts WHERE alert_type = %s", ("hype_train_start",))
                     result = await cursor.fetchone()
@@ -2477,7 +2292,7 @@ async def process_twitch_eventsub_message(message):
                     await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Hype Train Start",))
                     result = await cursor.fetchone()
                     if result and result.get("sound_mapping"):
-                        sound_file = result.get("sound_mapping") if MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                        sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
                         safe_create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
                     # Specter Alerts overlay - variant matcher picks tier by level
                     safe_create_task(websocket_notice(event="TWITCH_HYPE_TRAIN", additional_data={
@@ -2486,7 +2301,7 @@ async def process_twitch_eventsub_message(message):
                     }))
                 # Hype Train End Event
                 elif event_type == "channel.hype_train.end":
-                    event_logger.info(f"Hype Train End Event Data: {event_data}")
+                    CH.event_logger.info(f"Hype Train End Event Data: {event_data}")
                     level = event_data["level"]
                     await cursor.execute("SELECT alert_message FROM twitch_chat_alerts WHERE alert_type = %s", ("hype_train_end",))
                     result = await cursor.fetchone()
@@ -2499,7 +2314,7 @@ async def process_twitch_eventsub_message(message):
                     await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Hype Train End",))
                     result = await cursor.fetchone()
                     if result and result.get("sound_mapping"):
-                        sound_file = result.get("sound_mapping") if MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                        sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
                         safe_create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
                     safe_create_task(websocket_notice(event="TWITCH_HYPE_TRAIN", additional_data={
                         "twitch-hype-level": int(level),
@@ -2507,15 +2322,15 @@ async def process_twitch_eventsub_message(message):
                     }))
                 # Channel Update Event
                 elif event_type == 'channel.update':
-                    global current_game, current_game_id, stream_title, stream_online
+                    pass
                     title = event_data["title"]
                     category_name = event_data.get("category_name")
                     category_id = event_data.get("category_id")
-                    stream_title = title
-                    current_game = (category_name or "").strip() or None
-                    current_game_id = str(category_id).strip() if category_id else None
-                    event_logger.info(f"Channel Updated with the following data: Title: {stream_title}. Category: {category_name}.")
-                    safe_create_task(tracked_game_sync(current_game_id, current_game, stream_online))
+                    CH.stream_title = title
+                    CH.current_game = (category_name or "").strip() or None
+                    CH.current_game_id = str(category_id).strip() if category_id else None
+                    CH.event_logger.info(f"Channel Updated with the following data: Title: {CH.stream_title}. Category: {category_name}.")
+                    safe_create_task(tracked_game_sync(CH.current_game_id, CH.current_game, CH.stream_online))
                 # Ad Break Begin Event
                 elif event_type == 'channel.ad_break.begin':
                     create_task(handle_ad_break_start(event_data.get("duration_seconds"), event_data.get("started_at")))
@@ -2547,7 +2362,7 @@ async def process_twitch_eventsub_message(message):
                     if action == "raid":
                         return
                     # Log the moderation action
-                    event_logger.info(f"Moderation action '{action}' performed by {moderator_user_name}")
+                    CH.event_logger.info(f"Moderation action '{action}' performed by {moderator_user_name}")
                     # Handle different moderation actions
                     if action == "timeout":
                         timeout_info = event_data.get("timeout", {})
@@ -2557,68 +2372,68 @@ async def process_twitch_eventsub_message(message):
                         # Twitch timestamps may carry fractional seconds, which a fixed strptime format rejects
                         expires_at = parse_twitch_schedule_time(expires_at_str)
                         expires_at_formatted = expires_at.strftime("%Y-%m-%d %H:%M:%S UTC") if expires_at else "No expiration time provided"
-                        event_logger.info(f"User {user_name} timed out by {moderator_user_name} for: {reason}. Expires at: {expires_at_formatted}")
+                        CH.event_logger.info(f"User {user_name} timed out by {moderator_user_name} for: {reason}. Expires at: {expires_at_formatted}")
                     elif action == "untimeout":
                         untimeout_info = event_data.get("untimeout", {})
                         user_name = untimeout_info.get("user_name", "Unknown User")
-                        event_logger.info(f"User {user_name} untimed out by {moderator_user_name}")
+                        CH.event_logger.info(f"User {user_name} untimed out by {moderator_user_name}")
                     elif action == "ban":
                         ban_info = event_data.get("ban", {})
                         user_name = ban_info.get("user_name", "Unknown User")
                         reason = ban_info.get("reason", "No reason provided")
-                        event_logger.info(f"User {user_name} banned by {moderator_user_name} for: {reason}")
+                        CH.event_logger.info(f"User {user_name} banned by {moderator_user_name} for: {reason}")
                     elif action == "unban":
                         unban_info = event_data.get("unban", {})
                         user_name = unban_info.get("user_name", "Unknown User")
-                        event_logger.info(f"User {user_name} unbanned by {moderator_user_name}")
+                        CH.event_logger.info(f"User {user_name} unbanned by {moderator_user_name}")
                     elif action == "warn":
                         warn_info = event_data.get("warn", {})
                         user_name = warn_info.get("user_name", "Unknown User")
                         reason = warn_info.get("reason", "No reason provided")
                         chat_rules_cited = warn_info.get("chat_rules_cited")
                         rules_text = f" (Chat rules cited: {chat_rules_cited})" if chat_rules_cited else ""
-                        event_logger.info(f"User {user_name} warned by {moderator_user_name} for: {reason}{rules_text}")
+                        CH.event_logger.info(f"User {user_name} warned by {moderator_user_name} for: {reason}{rules_text}")
                     elif action == "mod":
                         mod_info = event_data.get("mod", {})
                         user_name = mod_info.get("user_name", "Unknown User")
-                        event_logger.info(f"User {user_name} added as moderator by {moderator_user_name}")
+                        CH.event_logger.info(f"User {user_name} added as moderator by {moderator_user_name}")
                         safe_create_task(websocket_notice(event="MOD_GRANTED", user=user_name))
                     elif action == "unmod":
                         unmod_info = event_data.get("unmod", {})
                         user_name = unmod_info.get("user_name", "Unknown User")
-                        event_logger.info(f"User {user_name} removed as moderator by {moderator_user_name}")
+                        CH.event_logger.info(f"User {user_name} removed as moderator by {moderator_user_name}")
                     elif action == "vip":
                         vip_info = event_data.get("vip", {})
                         user_name = vip_info.get("user_name", "Unknown User")
-                        event_logger.info(f"User {user_name} added as VIP by {moderator_user_name}")
+                        CH.event_logger.info(f"User {user_name} added as VIP by {moderator_user_name}")
                         safe_create_task(websocket_notice(event="VIP_GRANTED", user=user_name))
                     elif action == "unvip":
                         unvip_info = event_data.get("unvip", {})
                         user_name = unvip_info.get("user_name", "Unknown User")
-                        event_logger.info(f"User {user_name} removed as VIP by {moderator_user_name}")
+                        CH.event_logger.info(f"User {user_name} removed as VIP by {moderator_user_name}")
                     elif action == "delete":
                         delete_info = event_data.get("delete", {})
                         user_name = delete_info.get("user_name", "Unknown User")
                         message_id = delete_info.get("message_id", "Unknown")
-                        event_logger.info(f"Message deleted from user {user_name} by {moderator_user_name} (Message ID: {message_id})")
+                        CH.event_logger.info(f"Message deleted from user {user_name} by {moderator_user_name} (Message ID: {message_id})")
                     elif action == "automod_terms":
                         automod_info = event_data.get("automod_terms", {})
                         terms = automod_info.get("terms", [])
-                        event_logger.info(f"AutoMod terms updated by {moderator_user_name}: {terms}")
+                        CH.event_logger.info(f"AutoMod terms updated by {moderator_user_name}: {terms}")
                     elif action == "unban_request":
                         unban_request_info = event_data.get("unban_request", {})
-                        event_logger.info(f"Unban request handled by {moderator_user_name}")
+                        CH.event_logger.info(f"Unban request handled by {moderator_user_name}")
                     elif action == "shared_chat_ban":
                         shared_ban_info = event_data.get("shared_chat_ban", {})
                         user_name = shared_ban_info.get("user_name", "Unknown User")
                         reason = shared_ban_info.get("reason", "No reason provided")
                         source_broadcaster = event_data.get("source_broadcaster_user_name", "Unknown Channel")
-                        event_logger.info(f"User {user_name} banned in shared chat by {moderator_user_name} from {source_broadcaster} for: {reason}")
+                        CH.event_logger.info(f"User {user_name} banned in shared chat by {moderator_user_name} from {source_broadcaster} for: {reason}")
                     elif action == "shared_chat_unban":
                         shared_unban_info = event_data.get("shared_chat_unban", {})
                         user_name = shared_unban_info.get("user_name", "Unknown User")
                         source_broadcaster = event_data.get("source_broadcaster_user_name", "Unknown Channel")
-                        event_logger.info(f"User {user_name} unbanned in shared chat by {moderator_user_name} from {source_broadcaster}")
+                        CH.event_logger.info(f"User {user_name} unbanned in shared chat by {moderator_user_name} from {source_broadcaster}")
                     elif action == "shared_chat_timeout":
                         shared_timeout_info = event_data.get("shared_chat_timeout", {})
                         user_name = shared_timeout_info.get("user_name", "Unknown User")
@@ -2628,24 +2443,24 @@ async def process_twitch_eventsub_message(message):
                         expires_at = parse_twitch_schedule_time(expires_at_str)
                         expires_at_formatted = expires_at.strftime("%Y-%m-%d %H:%M:%S UTC") if expires_at else "No expiration time provided"
                         source_broadcaster = event_data.get("source_broadcaster_user_name", "Unknown Channel")
-                        event_logger.info(f"User {user_name} timed out in shared chat by {moderator_user_name} from {source_broadcaster} for: {reason}. Expires at: {expires_at_formatted}")
+                        CH.event_logger.info(f"User {user_name} timed out in shared chat by {moderator_user_name} from {source_broadcaster} for: {reason}. Expires at: {expires_at_formatted}")
                     elif action == "shared_chat_untimeout":
                         shared_untimeout_info = event_data.get("shared_chat_untimeout", {})
                         user_name = shared_untimeout_info.get("user_name", "Unknown User")
                         source_broadcaster = event_data.get("source_broadcaster_user_name", "Unknown Channel")
-                        event_logger.info(f"User {user_name} untimed out in shared chat by {moderator_user_name} from {source_broadcaster}")
+                        CH.event_logger.info(f"User {user_name} untimed out in shared chat by {moderator_user_name} from {source_broadcaster}")
                     elif action == "shared_chat_delete":
                         shared_delete_info = event_data.get("shared_chat_delete", {})
                         user_name = shared_delete_info.get("user_name", "Unknown User")
                         message_id = shared_delete_info.get("message_id", "Unknown")
                         source_broadcaster = event_data.get("source_broadcaster_user_name", "Unknown Channel")
-                        event_logger.info(f"Message deleted from user {user_name} in shared chat by {moderator_user_name} from {source_broadcaster} (Message ID: {message_id})")
+                        CH.event_logger.info(f"Message deleted from user {user_name} in shared chat by {moderator_user_name} from {source_broadcaster} (Message ID: {message_id})")
                     # Handle mode changes (actions without specific user data)
                     elif action in ["emoteonly", "emoteonlyoff", "followers", "followersoff", "slow", "slowoff", "subscribers", "subscribersoff", "uniquechat", "uniquechatoff"]:
-                        event_logger.info(f"Chat mode '{action}' activated by {moderator_user_name}")
+                        CH.event_logger.info(f"Chat mode '{action}' activated by {moderator_user_name}")
                     else:
                         # Log unknown actions for debugging
-                        event_logger.warning(f"Unknown moderation action '{action}' received: {event_data}")
+                        CH.event_logger.warning(f"Unknown moderation action '{action}' received: {event_data}")
                     # Send moderation event to websocket for Discord logging
                     create_task(websocket_notice(event="MODERATION", additional_data=event_data))
                 # Channel Point Rewards Event
@@ -2660,7 +2475,7 @@ async def process_twitch_eventsub_message(message):
                     poll_id, poll_title, choices = parse_twitch_poll_event(event_data)
                     ranked = sorted(choices, key=lambda x: x["total_votes"], reverse=True)
                     if event_type == "channel.poll.begin":
-                        last_poll_progress_update = time.time()
+                        CH.last_poll_progress_update = time.time()
                         poll_ends_at = parse_twitch_poll_time(event_data.get("ends_at"))
                         time_until_end = 0
                         if poll_ends_at:
@@ -2669,26 +2484,26 @@ async def process_twitch_eventsub_message(message):
                         option_titles = [c["title"] for c in choices if c.get("title")]
                         options_text = f" Options: {', '.join(option_titles)}." if option_titles else ""
                         message = f"Poll '{poll_title}' has started!{options_text} Poll ending in {format_poll_duration(time_until_end)}."
-                        event_logger.info(f"Poll begin: {poll_title!r} ends in {int(time_until_end)}s")
+                        CH.event_logger.info(f"Poll begin: {poll_title!r} ends in {int(time_until_end)}s")
                         create_task(handel_twitch_poll(event="poll.begin", poll_title=poll_title, half_time=half_time, message=message))
                         try:
                             await save_poll_results(cursor, connection, poll_id, poll_title, choices, started_at=event_data.get("started_at"))
                         except Exception as e:
-                            event_logger.error(f"Failed to store poll results: {e}")
+                            CH.event_logger.error(f"Failed to store poll results: {e}")
                     elif event_type == "channel.poll.progress":
                         standings = format_poll_standings(ranked)
-                        event_logger.info(f"Poll progress: {poll_title!r} {standings}")
+                        CH.event_logger.info(f"Poll progress: {poll_title!r} {standings}")
                         now = time.time()
-                        if standings and (now - last_poll_progress_update) >= 30:
-                            last_poll_progress_update = now
+                        if standings and (now - CH.last_poll_progress_update) >= 30:
+                            CH.last_poll_progress_update = now
                             message = f"Poll '{poll_title}' update: {standings}"
                             create_task(handel_twitch_poll(event="poll.progress", poll_title=poll_title, message=message))
                         try:
                             await save_poll_results(cursor, connection, poll_id, poll_title, choices, started_at=event_data.get("started_at"))
                         except Exception as e:
-                            event_logger.error(f"Failed to store poll results: {e}")
+                            CH.event_logger.error(f"Failed to store poll results: {e}")
                     elif event_type == "channel.poll.end":
-                        last_poll_progress_update = 0
+                        CH.last_poll_progress_update = 0
                         status = (event_data.get("status") or "completed").lower()
                         if ranked and ranked[0].get("title") is not None:
                             winner = ranked[0]
@@ -2702,7 +2517,7 @@ async def process_twitch_eventsub_message(message):
                             message = f"The poll '{poll_title}' was ended early."
                         else:
                             message = f"The poll '{poll_title}' has ended!"
-                        event_logger.info(f"Poll end: {poll_title!r} status={status} choices={len(ranked)}")
+                        CH.event_logger.info(f"Poll end: {poll_title!r} status={status} choices={len(ranked)}")
                         create_task(handel_twitch_poll(event="poll.end", poll_title=poll_title, message=message))
                         try:
                             await save_poll_results(
@@ -2711,24 +2526,24 @@ async def process_twitch_eventsub_message(message):
                                 ended_at=event_data.get("ended_at"),
                             )
                         except Exception as e:
-                            event_logger.error(f"Failed to store poll results: {e}")
+                            CH.event_logger.error(f"Failed to store poll results: {e}")
                 # Stream Online/Offline Event
                 elif event_type in ["stream.online", "stream.offline"]:
                     try:
                         await cursor.execute("INSERT INTO stream_session_stats (id, ad_break_count) VALUES (1, 0) ON DUPLICATE KEY UPDATE ad_break_count = 0")
                         await connection.commit()
-                        event_logger.info(f"Reset ad break count for {event_type}")
+                        CH.event_logger.info(f"Reset ad break count for {event_type}")
                     except Exception as e:
-                        event_logger.error(f"Error resetting ad break count: {e}")
+                        CH.event_logger.error(f"Error resetting ad break count: {e}")
                     if event_type == "stream.online":
-                        bot_logger.info(f"Stream is now online!")
+                        CH.bot_logger.info(f"Stream is now online!")
                         safe_create_task(websocket_notice(event="STREAM_ONLINE"))
                     else:
-                        bot_logger.info(f"Stream is now offline.")
+                        CH.bot_logger.info(f"Stream is now offline.")
                         safe_create_task(websocket_notice(event="STREAM_OFFLINE"))
                 # AutoMod Message Hold Event
                 elif event_type == "automod.message.hold":
-                    event_logger.info(f"Got an AutoMod Message Hold: {event_data}")
+                    CH.event_logger.info(f"Got an AutoMod Message Hold: {event_data}")
                     messageContent = event_data["message"]["text"]
                     messageAuthor = event_data["user_name"]
                     messageAuthorID = event_data["user_id"]
@@ -2736,13 +2551,13 @@ async def process_twitch_eventsub_message(message):
                     spam_pattern = await get_spam_patterns()
                     for pattern in spam_pattern:
                         if pattern.search(messageContent):
-                            twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
+                            CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
                             create_task(deny_automod_message(messageHoldID))
                             create_task(ban_user(messageAuthor, messageAuthorID))
                             break
                 # User Message Hold Event
                 elif event_type == "channel.chat.user_message_hold":
-                    event_logger.info(f"Got a User Message Hold in Chat: {event_data}")
+                    CH.event_logger.info(f"Got a User Message Hold in Chat: {event_data}")
                     messageContent = event_data["message"]["text"]
                     messageAuthor = event_data["user_name"]
                     messageAuthorID = event_data["user_id"]
@@ -2750,14 +2565,14 @@ async def process_twitch_eventsub_message(message):
                     spam_pattern = await get_spam_patterns()
                     for pattern in spam_pattern:
                         if pattern.search(messageContent):
-                            twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
+                            CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
                             create_task(deny_automod_message(messageHoldID))
                             create_task(ban_user(messageAuthor, messageAuthorID))
                             break
                 # Suspicious User Message Event
                 elif event_type == "channel.suspicious_user.message":
                     spam_pattern = await get_spam_patterns()
-                    event_logger.info(f"Got a Suspicious User Message: {event_data}")
+                    CH.event_logger.info(f"Got a Suspicious User Message: {event_data}")
                     messageContent = event_data["message"]["text"]
                     messageAuthor = event_data["user_name"]
                     messageAuthorID = event_data["user_id"]
@@ -2765,51 +2580,51 @@ async def process_twitch_eventsub_message(message):
                     banEvasionTypes = event_data["types"]
                     banEvasionEvaluation = event_data["ban_evasion_evaluation"]
                     if banEvasionEvaluation:
-                        twitch_logger.info(f"Suspicious user {messageAuthor} has ban evasion evaluation: {banEvasionEvaluation}")
+                        CH.twitch_logger.info(f"Suspicious user {messageAuthor} has ban evasion evaluation: {banEvasionEvaluation}")
                         if banEvasionEvaluation == "likely":
-                            bot_logger.info(f"Banning suspicious user {messageAuthor} with ID {messageAuthorID} due to likely ban evasion.")
+                            CH.bot_logger.info(f"Banning suspicious user {messageAuthor} with ID {messageAuthorID} due to likely ban evasion.")
                             create_task(ban_user(messageAuthor, messageAuthorID))
                     if banEvasionTypes:
-                        twitch_logger.info(f"Suspicious user {messageAuthor} has the following types: {banEvasionTypes}")
+                        CH.twitch_logger.info(f"Suspicious user {messageAuthor} has the following types: {banEvasionTypes}")
                     if lowTrustStatus == "active_monitoring":
                         # "Monitor" is usually a mod's choice not to ban, so the auto-ban is an opt-in protection setting (off by default)
                         if await protection_setting_enabled("ban_monitored_users"):
-                            bot_logger.info(f"Banning suspicious user {messageAuthor} with ID {messageAuthorID} due to active monitoring status.")
+                            CH.bot_logger.info(f"Banning suspicious user {messageAuthor} with ID {messageAuthorID} due to active monitoring status.")
                             create_task(ban_user(messageAuthor, messageAuthorID))
                         else:
-                            twitch_logger.info(f"Suspicious user {messageAuthor} is being monitored; not banned because auto-ban for monitored users is off.")
+                            CH.twitch_logger.info(f"Suspicious user {messageAuthor} is being monitored; not banned because auto-ban for monitored users is off.")
                     for pattern in spam_pattern:
                         if pattern.search(messageContent):
-                            twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
+                            CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
                             create_task(ban_user(messageAuthor, messageAuthorID))
                             break
                 elif event_type == "channel.shoutout.create" or event_type == "channel.shoutout.receive":
                     if event_type == "channel.shoutout.create":
-                        global shoutout_user
+                        pass
                         user_id = event_data['to_broadcaster_user_id']
                         user_to_shoutout = event_data['to_broadcaster_user_name']
                         # Command-triggered shoutouts set shoutout_user[login] before API fires EventSub
                         shoutout_user_key = (event_data.get('to_broadcaster_user_login') or user_to_shoutout or "").lower()
-                        if shoutout_user_key and isinstance(shoutout_user, dict) and shoutout_user_key in shoutout_user:
-                            twitch_logger.info(f"Skipping EventSub shoutout message for {user_to_shoutout} - command-triggered shoutout already sent message.")
+                        if shoutout_user_key and isinstance(CH.shoutout_user, dict) and shoutout_user_key in CH.shoutout_user:
+                            CH.twitch_logger.info(f"Skipping EventSub shoutout message for {user_to_shoutout} - command-triggered shoutout already sent message.")
                             return
-                        twitch_logger.info(f"Processing manual/UI-triggered shoutout for {user_to_shoutout}")
+                        CH.twitch_logger.info(f"Processing manual/UI-triggered shoutout for {user_to_shoutout}")
                         if is_shoutout_queued(user_id):
-                            twitch_logger.info(f"Skipping EventSub shoutout message for {user_to_shoutout} - already in the shoutout queue.")
+                            CH.twitch_logger.info(f"Skipping EventSub shoutout message for {user_to_shoutout} - already in the shoutout queue.")
                             return
                         shoutout_message = await get_shoutout_message(user_id, user_to_shoutout, "eventsub")
                         await add_shoutout(user_to_shoutout, user_id, is_automated=False, shoutout_message=shoutout_message, source="eventsub_create", trigger_api=False)
-                        twitch_logger.info(f"Queued EventSub manual shoutout for {user_to_shoutout}.")
+                        CH.twitch_logger.info(f"Queued EventSub manual shoutout for {user_to_shoutout}.")
                     elif event_type == "channel.shoutout.receive":
                         user_to_shoutout = event_data.get('from_broadcaster_user_name')
                         user_id = event_data.get('from_broadcaster_user_id') or user_to_shoutout
-                        shoutout_message = f"@{event_data['from_broadcaster_user_name']} has given @{CHANNEL_NAME} a shoutout."
+                        shoutout_message = f"@{event_data['from_broadcaster_user_name']} has given @{CH.CHANNEL_NAME} a shoutout."
                         await add_shoutout(user_to_shoutout, user_id, is_automated=False, skip_if_queued=False, shoutout_message=shoutout_message, source="eventsub_receive", trigger_api=False)
-                        twitch_logger.info(f"Queued EventSub received shoutout message for {user_to_shoutout}.")
+                        CH.twitch_logger.info(f"Queued EventSub received shoutout message for {user_to_shoutout}.")
                     else:
-                        shoutout_message = f"Sorry, @{CHANNEL_NAME}, I see a shoutout, however I was unable to get the correct information from twitch to process the request."
+                        shoutout_message = f"Sorry, @{CH.CHANNEL_NAME}, I see a shoutout, however I was unable to get the correct information from twitch to process the request."
                         await send_chat_message(shoutout_message)
-                        twitch_logger.info(f"Shoutout message sent: {shoutout_message}")
+                        CH.twitch_logger.info(f"Shoutout message sent: {shoutout_message}")
                 # channel.chat.message not subscribed (TwitchIO ChatMessage owns chat); keep ad-break log only if ever wired
                 # Goal Events
                 elif event_type == "channel.goal.begin":
@@ -2817,7 +2632,7 @@ async def process_twitch_eventsub_message(message):
                     description = event_data.get("description", "")
                     current_amount = event_data.get("current_amount", 0)
                     target_amount = event_data.get("target_amount", 0)
-                    event_logger.info(f"Goal begun: type={goal_type}, description={description!r}, progress={current_amount}/{target_amount}")
+                    CH.event_logger.info(f"Goal begun: type={goal_type}, description={description!r}, progress={current_amount}/{target_amount}")
                     create_task(websocket_notice(event="TWITCH_GOAL_BEGIN", additional_data={
                         "goal_type": goal_type,
                         "description": description,
@@ -2830,7 +2645,7 @@ async def process_twitch_eventsub_message(message):
                     description = event_data.get("description", "")
                     current_amount = event_data.get("current_amount", 0)
                     target_amount = event_data.get("target_amount", 0)
-                    event_logger.info(f"Goal progress: type={goal_type}, description={description!r}, progress={current_amount}/{target_amount}")
+                    CH.event_logger.info(f"Goal progress: type={goal_type}, description={description!r}, progress={current_amount}/{target_amount}")
                     create_task(websocket_notice(event="TWITCH_GOAL_PROGRESS", additional_data={
                         "goal_type": goal_type,
                         "description": description,
@@ -2844,7 +2659,7 @@ async def process_twitch_eventsub_message(message):
                     current_amount = event_data.get("current_amount", 0)
                     target_amount = event_data.get("target_amount", 0)
                     is_achieved = event_data.get("is_achieved", False)
-                    event_logger.info(f"Goal ended: type={goal_type}, description={description!r}, progress={current_amount}/{target_amount}, achieved={is_achieved}")
+                    CH.event_logger.info(f"Goal ended: type={goal_type}, description={description!r}, progress={current_amount}/{target_amount}, achieved={is_achieved}")
                     create_task(websocket_notice(event="TWITCH_GOAL_END", additional_data={
                         "goal_type": goal_type,
                         "description": description,
@@ -2856,9 +2671,9 @@ async def process_twitch_eventsub_message(message):
                     }))
                 else:
                     # Logging for unknown event types
-                    twitch_logger.error(f"Received message with unknown event type: {event_type}")
+                    CH.twitch_logger.error(f"Received message with unknown event type: {event_type}")
     except Exception as e:
-        event_logger.error(f"Error processing EventSub message: {e}")
+        CH.event_logger.error(f"Error processing EventSub message: {e}")
     finally:
         if connection:
             await connection.release()
@@ -2916,27 +2731,27 @@ async def twitch_irc_presence(override_nick=None, override_token=None):
             if override_nick and override_token:
                 irc_token = override_token
                 irc_nick = override_nick
-            elif SELF_MODE and not use_specter:
-                irc_token = CHANNEL_AUTH
-                irc_nick = BOT_USERNAME.lower()
-            elif CUSTOM_MODE and not use_specter:
+            elif CH.SELF_MODE and not use_specter:
+                irc_token = CH.CHANNEL_AUTH
+                irc_nick = CH.BOT_USERNAME.lower()
+            elif CH.CUSTOM_MODE and not use_specter:
                 creds = await get_current_custom_credentials()
                 if not creds:
-                    bot_logger.error("IRC Presence: Could not get custom bot credentials, retrying in 60s")
+                    CH.bot_logger.error("IRC Presence: Could not get custom bot credentials, retrying in 60s")
                     await sleep(60)
                     continue
                 irc_token = creds['access_token']
-                irc_nick = BOT_USERNAME.lower()
+                irc_nick = CH.BOT_USERNAME.lower()
             else:
                 website_creds = await get_website_twitch_app_credentials(force_refresh=force_refresh)
                 irc_token = website_creds.get("access_token") or TWITCH_OAUTH_API_TOKEN
                 irc_nick = "botofthespecter"
             if not irc_token:
-                bot_logger.error("IRC Presence: No token available, retrying in 60s")
+                CH.bot_logger.error("IRC Presence: No token available, retrying in 60s")
                 await sleep(60)
                 continue
             ssl_ctx = ssl.create_default_context()
-            bot_logger.info(f"IRC Presence: Connecting to {IRC_HOST}:{IRC_PORT} as {irc_nick} in #{CHANNEL_NAME}")
+            CH.bot_logger.info(f"IRC Presence: Connecting to {IRC_HOST}:{IRC_PORT} as {irc_nick} in #{CH.CHANNEL_NAME}")
             reader, writer = await open_connection(IRC_HOST, IRC_PORT, ssl=ssl_ctx)
             writer.write(b"CAP REQ :twitch.tv/membership twitch.tv/tags twitch.tv/commands\r\n")
             writer.write(f"PASS oauth:{irc_token}\r\n".encode())
@@ -2948,41 +2763,41 @@ async def twitch_irc_presence(override_nick=None, override_token=None):
             while not authenticated:
                 remaining = auth_deadline - time.monotonic()
                 if remaining <= 0:
-                    bot_logger.error("IRC Presence: Timed out waiting for auth response, reconnecting...")
+                    CH.bot_logger.error("IRC Presence: Timed out waiting for auth response, reconnecting...")
                     break
                 line_bytes = await asyncio_wait_for(reader.readline(), timeout=remaining)
                 if not line_bytes:
                     break
                 line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
                 if "NOTICE * :Login authentication failed" in line or "NOTICE * :Improperly formatted auth" in line:
-                    bot_logger.error(f"IRC Presence: Auth failed - {line}. Will refresh token on next attempt.")
+                    CH.bot_logger.error(f"IRC Presence: Auth failed - {line}. Will refresh token on next attempt.")
                     auth_failed = True
                     break
                 if "CAP * NAK" in line:
-                    bot_logger.warning(f"IRC Presence: Capability request denied by server: {line}")
+                    CH.bot_logger.warning(f"IRC Presence: Capability request denied by server: {line}")
                 if " 001 " in line:
                     authenticated = True
                 elif "GLOBALUSERSTATE" in line:
                     gs_tags = _parse_irc_tags(line)
                     gs_user_id = gs_tags.get("user-id", "unknown")
                     gs_display = gs_tags.get("display-name", irc_nick)
-                    bot_logger.info(
+                    CH.bot_logger.info(
                         f"IRC Presence: Authenticated as '{gs_display}' (user-id={gs_user_id})"
                     )
                     authenticated = True
             if not authenticated:
                 # Fall through to the backoff below. A bare continue here skipped it and reconnected every second.
                 raise _IrcNotAuthenticated()
-            writer.write(f"JOIN #{CHANNEL_NAME}\r\n".encode())
+            writer.write(f"JOIN #{CH.CHANNEL_NAME}\r\n".encode())
             await writer.drain()
-            bot_logger.info(f"IRC Presence: Joined #{CHANNEL_NAME}")
+            CH.bot_logger.info(f"IRC Presence: Joined #{CH.CHANNEL_NAME}")
             reconnect_delay = 30
             force_refresh = False
             server_reconnect = False
             while True:
                 line_bytes = await asyncio_wait_for(reader.readline(), timeout=300)
                 if not line_bytes:
-                    bot_logger.warning("IRC Presence: Connection closed by server")
+                    CH.bot_logger.warning("IRC Presence: Connection closed by server")
                     break
                 line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line.startswith("PING"):
@@ -2990,34 +2805,34 @@ async def twitch_irc_presence(override_nick=None, override_token=None):
                     writer.write(f"PONG {pong_target}\r\n".encode())
                     await writer.drain()
                 elif ":tmi.twitch.tv RECONNECT" in line:
-                    bot_logger.info("IRC Presence: Server sent RECONNECT, reconnecting immediately...")
+                    CH.bot_logger.info("IRC Presence: Server sent RECONNECT, reconnecting immediately...")
                     server_reconnect = True
                     break
-                elif "USERNOTICE" in line and ("#" + CHANNEL_NAME) in line and irc_nick == "botofthespecter":
+                elif "USERNOTICE" in line and ("#" + CH.CHANNEL_NAME) in line and irc_nick == "botofthespecter":
                     un_tags = _parse_irc_tags(line)
                     un_msg_id = un_tags.get("msg-id", "")
                     if un_msg_id == "viewermilestone":
                         un_category = un_tags.get("msg-param-category", "")
                         if un_category == "watch-streak":
-                            event_logger.info("Ignoring IRC watch-streak notice; using channel.chat.notification EventSub event as source of truth.")
+                            CH.event_logger.info("Ignoring IRC watch-streak notice; using channel.chat.notification EventSub event as source of truth.")
                         else:
-                            bot_logger.info(f"IRC Presence USERNOTICE viewermilestone (category={un_category}): {line}")
+                            CH.bot_logger.info(f"IRC Presence USERNOTICE viewermilestone (category={un_category}): {line}")
                     else:
-                        bot_logger.info(f"IRC Presence USERNOTICE (msg-id={un_msg_id}): {line}")
-                elif " NOTICE " in line and ("#" + CHANNEL_NAME) in line:
+                        CH.bot_logger.info(f"IRC Presence USERNOTICE (msg-id={un_msg_id}): {line}")
+                elif " NOTICE " in line and ("#" + CH.CHANNEL_NAME) in line:
                     tags = _parse_irc_tags(line)
                     msg_id = tags.get("msg-id", "")
                     if msg_id in _BLOCKING_NOTICE_IDS:
-                        bot_logger.error(
-                            f"IRC Presence: Permanently blocked from #{CHANNEL_NAME} "
+                        CH.bot_logger.error(
+                            f"IRC Presence: Permanently blocked from #{CH.CHANNEL_NAME} "
                             f"(msg-id={msg_id}). Backing off 10 min. Line: {line}"
                         )
                         channel_blocked = True
                         break
                     elif msg_id in _ACCOUNT_ACTION_NOTICE_IDS:
-                        bot_logger.error(
+                        CH.bot_logger.error(
                             f"IRC Presence: Bot account needs action before joining "
-                            f"#{CHANNEL_NAME} (msg-id={msg_id}). Backing off 10 min. Line: {line}"
+                            f"#{CH.CHANNEL_NAME} (msg-id={msg_id}). Backing off 10 min. Line: {line}"
                         )
                         channel_blocked = True
                         break
@@ -3025,16 +2840,16 @@ async def twitch_irc_presence(override_nick=None, override_token=None):
                         import re as _re
                         m = _re.search(r'(\d+)\s+more\s+second', line)
                         timeout_seconds = int(m.group(1)) + 5 if m else 60
-                        bot_logger.warning(
-                            f"IRC Presence: Timed out in #{CHANNEL_NAME} for "
+                        CH.bot_logger.warning(
+                            f"IRC Presence: Timed out in #{CH.CHANNEL_NAME} for "
                             f"{timeout_seconds}s. Will wait and rejoin."
                         )
                         break
                     elif msg_id in _ROOM_MODE_NOTICE_IDS:
-                        bot_logger.info(f"IRC Presence room mode change (msg-id={msg_id}): {line}")
+                        CH.bot_logger.info(f"IRC Presence room mode change (msg-id={msg_id}): {line}")
                     else:
-                        bot_logger.warning(f"IRC Presence NOTICE (msg-id={msg_id or 'none'}): {line}")
-                elif "USERSTATE" in line and ("#" + CHANNEL_NAME) in line:
+                        CH.bot_logger.warning(f"IRC Presence NOTICE (msg-id={msg_id or 'none'}): {line}")
+                elif "USERSTATE" in line and ("#" + CH.CHANNEL_NAME) in line:
                     us_tags = _parse_irc_tags(line)
                     is_mod = us_tags.get("mod", "0") == "1"
                     badges = us_tags.get("badges", "")
@@ -3049,18 +2864,18 @@ async def twitch_irc_presence(override_nick=None, override_token=None):
                     else:
                         role = "regular user"
                     rate_bucket = "100 msgs/30s" if (is_broadcaster or is_mod or is_vip) else "20 msgs/30s"
-                    bot_logger.info(
-                        f"IRC Presence: Bot joined #{CHANNEL_NAME} as {role} "
+                    CH.bot_logger.info(
+                        f"IRC Presence: Bot joined #{CH.CHANNEL_NAME} as {role} "
                         f"(IRC rate limit: {rate_bucket})"
                     )
         except _IrcNotAuthenticated:
             pass
         except asyncioTimeoutError:
-            bot_logger.warning("IRC Presence: Read timeout (no data in 5 min), reconnecting...")
+            CH.bot_logger.warning("IRC Presence: Read timeout (no data in 5 min), reconnecting...")
         except asyncioCancelledError:
             raise
         except Exception as e:
-            bot_logger.error(f"IRC Presence: Error: {e}")
+            CH.bot_logger.error(f"IRC Presence: Error: {e}")
         finally:
             if writer:
                 try:
@@ -3070,21 +2885,21 @@ async def twitch_irc_presence(override_nick=None, override_token=None):
                     pass
         force_refresh = True
         if auth_failed:
-            bot_logger.info("IRC Presence: Auth failure - waiting 120s before retry...")
+            CH.bot_logger.info("IRC Presence: Auth failure - waiting 120s before retry...")
             await sleep(120)
             reconnect_delay = 30
         elif channel_blocked:
-            bot_logger.info("IRC Presence: Channel blocked - waiting 600s before retry...")
+            CH.bot_logger.info("IRC Presence: Channel blocked - waiting 600s before retry...")
             await sleep(600)
             reconnect_delay = 30
         elif timeout_seconds > 0:
-            bot_logger.info(f"IRC Presence: Waiting {timeout_seconds}s for timeout to expire...")
+            CH.bot_logger.info(f"IRC Presence: Waiting {timeout_seconds}s for timeout to expire...")
             await sleep(timeout_seconds)
             reconnect_delay = 30
         elif server_reconnect:
             pass
         else:
-            bot_logger.info(f"IRC Presence: Reconnecting in {reconnect_delay}s...")
+            CH.bot_logger.info(f"IRC Presence: Reconnecting in {reconnect_delay}s...")
             await sleep(reconnect_delay)
             reconnect_delay = min(reconnect_delay * 2, 300)
 
@@ -3093,26 +2908,26 @@ _WS_BACKOFF = (0, 2, 5, 10, 20, 40, 60)
 def _specter_ns_ready():
     # python-socketio can deliver WELCOME before namespace '/' is marked connected
     try:
-        ns = getattr(specterSocket, 'namespaces', None) or {}
+        ns = getattr(CH.specterSocket, 'namespaces', None) or {}
         return '/' in ns
     except Exception:
         return False
 
 async def _force_specter_ws_reset():
     # disconnect() can fail mid-send and leave python-socketio.connected=True → "Already connected" forever
-    global websocket_connected, _ws_register_sent
-    websocket_connected = False
-    _ws_register_sent = False
+    pass
+    CH.websocket_connected = False
+    CH._ws_register_sent = False
     try:
-        await specterSocket.disconnect()
+        await CH.specterSocket.disconnect()
     except Exception:
         pass
     try:
-        specterSocket.connected = False
-        specterSocket.namespaces = {}
-        if getattr(specterSocket, 'eio', None) is not None:
+        CH.specterSocket.connected = False
+        CH.specterSocket.namespaces = {}
+        if getattr(CH.specterSocket, 'eio', None) is not None:
             try:
-                specterSocket.eio.state = 'disconnected'
+                CH.specterSocket.eio.state = 'disconnected'
             except Exception:
                 pass
     except Exception:
@@ -3122,235 +2937,235 @@ async def _emit_specter_register(force=False):
     # Send REGISTER once per transport unless force=True; ready only after SUCCESS.
     # Never force-reset on emit failure — that tears down an in-progress handshake
     # (WELCOME often arrives before namespace '/' is ready → BadNamespaceError).
-    global websocket_connected, _ws_reg_epoch, _ws_register_sent
-    if not force and _ws_register_sent:
-        websocket_logger.info("[SPECTER WEBSOCKET] REGISTER already sent this transport — skip")
+    pass
+    if not force and CH._ws_register_sent:
+        CH.websocket_logger.info("[SPECTER WEBSOCKET] REGISTER already sent this transport — skip")
         return
     if not _specter_ns_ready():
-        websocket_logger.info("[SPECTER WEBSOCKET] REGISTER deferred — namespace not connected yet")
+        CH.websocket_logger.info("[SPECTER WEBSOCKET] REGISTER deferred — namespace not connected yet")
         return
-    _ws_register_sent = True  # claim before await so connect+WELCOME cannot double-fire
-    _ws_reg_epoch += 1
-    epoch = _ws_reg_epoch
-    websocket_connected = False
+    CH._ws_register_sent = True  # claim before await so connect+WELCOME cannot double-fire
+    CH._ws_reg_epoch += 1
+    epoch = CH._ws_reg_epoch
+    CH.websocket_connected = False
     registration_data = {
-        'code': API_TOKEN,
-        'channel': CHANNEL_NAME,
-        'name': f'Twitch Bot {SYSTEM} V{VERSION}',
+        'code': CH.API_TOKEN,
+        'channel': CH.CHANNEL_NAME,
+        'name': f'Twitch Bot {CH.SYSTEM} V{VERSION}',
     }
     try:
-        await specterSocket.emit('REGISTER', registration_data)
-        websocket_logger.info(f"[SPECTER WEBSOCKET] REGISTER sent (epoch={epoch}, sid={getattr(specterSocket, 'sid', None)}) — waiting for SUCCESS")
+        await CH.specterSocket.emit('REGISTER', registration_data)
+        CH.websocket_logger.info(f"[SPECTER WEBSOCKET] REGISTER sent (epoch={epoch}, sid={getattr(CH.specterSocket, 'sid', None)}) — waiting for SUCCESS")
     except Exception as e:
-        _ws_register_sent = False  # allow connect handler / retry to re-emit
-        websocket_logger.error(f"[SPECTER WEBSOCKET] REGISTER emit failed (epoch={epoch}): {e}")
+        CH._ws_register_sent = False  # allow connect handler / retry to re-emit
+        CH.websocket_logger.error(f"[SPECTER WEBSOCKET] REGISTER emit failed (epoch={epoch}): {e}")
 
 # Connect and manage reconnection for Internal Socket Server
 async def relay_chat_overlay(payload):
-    if websocket_connected and specterSocket and getattr(specterSocket, "connected", False):
-        await specterSocket.emit("CHAT_MESSAGE", payload)
+    if CH.websocket_connected and CH.specterSocket and getattr(CH.specterSocket, "connected", False):
+        await CH.specterSocket.emit("CHAT_MESSAGE", payload)
         return
-    _pending_chat_overlay.append(payload)
-    if len(_pending_chat_overlay) > 100:
-        del _pending_chat_overlay[:-100]
+    CH._pending_chat_overlay.append(payload)
+    if len(CH._pending_chat_overlay) > 100:
+        del CH._pending_chat_overlay[:-100]
 
 async def flush_pending_chat_overlay():
-    if not (websocket_connected and specterSocket and getattr(specterSocket, "connected", False)):
+    if not (CH.websocket_connected and CH.specterSocket and getattr(CH.specterSocket, "connected", False)):
         return
-    pending = list(_pending_chat_overlay)
-    _pending_chat_overlay.clear()
+    pending = list(CH._pending_chat_overlay)
+    CH._pending_chat_overlay.clear()
     for payload in pending:
         try:
-            await specterSocket.emit("CHAT_MESSAGE", payload)
+            await CH.specterSocket.emit("CHAT_MESSAGE", payload)
         except Exception as err:
-            websocket_logger.error(f"[CHAT OVERLAY] queued CHAT_MESSAGE failed: {err}")
+            CH.websocket_logger.error(f"[CHAT OVERLAY] queued CHAT_MESSAGE failed: {err}")
 
 async def specter_websocket():
-    global websocket_connected
+    pass
     specter_websocket_uri = "https://websocket.botofthespecter.com"
     consecutive_failures = 0
     while True:
         try:
-            websocket_connected = False
+            CH.websocket_connected = False
             await _force_specter_ws_reset()
             await sleep(0.5)
             if consecutive_failures > 0:
                 delay = _WS_BACKOFF[min(consecutive_failures, len(_WS_BACKOFF) - 1)]
                 jitter = random.uniform(0, min(3.0, max(0.5, delay * 0.1 + 0.5)))
                 total_delay = delay + jitter
-                websocket_logger.info(f"[SPECTER WEBSOCKET] Reconnect attempt {consecutive_failures + 1}, waiting {total_delay:.1f}s")
+                CH.websocket_logger.info(f"[SPECTER WEBSOCKET] Reconnect attempt {consecutive_failures + 1}, waiting {total_delay:.1f}s")
                 await sleep(total_delay)
-            bot_logger.info(f"[SPECTER WEBSOCKET] Attempting to connect (attempt {consecutive_failures + 1})")
-            if getattr(specterSocket, 'connected', False):
-                websocket_logger.warning("[SPECTER WEBSOCKET] client.connected still True before connect — force reset")
+            CH.bot_logger.info(f"[SPECTER WEBSOCKET] Attempting to connect (attempt {consecutive_failures + 1})")
+            if getattr(CH.specterSocket, 'connected', False):
+                CH.websocket_logger.warning("[SPECTER WEBSOCKET] client.connected still True before connect — force reset")
                 await _force_specter_ws_reset()
                 await sleep(0.25)
             await asyncio_wait_for(
-                specterSocket.connect(specter_websocket_uri, transports=['websocket'], wait_timeout=10),
+                CH.specterSocket.connect(specter_websocket_uri, transports=['websocket'], wait_timeout=10),
                 timeout=30
             )
             # connect() returned → namespace is ready; ensure REGISTER was sent
-            if not _ws_register_sent and not websocket_connected:
+            if not CH._ws_register_sent and not CH.websocket_connected:
                 await _emit_specter_register(force=True)
             start_time = time_right_now()
             while not is_websocket_connected():
                 if (time_right_now() - start_time).total_seconds() > 30:
                     raise asyncioTimeoutError("Registration confirmation timeout (no SUCCESS received)")
-                if not _ws_register_sent:
+                if not CH._ws_register_sent:
                     await _emit_specter_register(force=True)
                 await sleep(0.25)
             consecutive_failures = 0
-            websocket_logger.info(f"[SPECTER WEBSOCKET] Connected and registered (sid={specterSocket.sid}, transport={specterSocket.transport()})")
-            await specterSocket.wait()
+            CH.websocket_logger.info(f"[SPECTER WEBSOCKET] Connected and registered (sid={CH.specterSocket.sid}, transport={CH.specterSocket.transport()})")
+            await CH.specterSocket.wait()
             consecutive_failures = max(1, consecutive_failures)
-            websocket_logger.warning(f"[SPECTER WEBSOCKET] Connection ended; scheduling reconnect (failures={consecutive_failures})")
+            CH.websocket_logger.warning(f"[SPECTER WEBSOCKET] Connection ended; scheduling reconnect (failures={consecutive_failures})")
         except ConnectionExecptionError as e:
             consecutive_failures += 1
-            websocket_connected = False
+            CH.websocket_connected = False
             err = str(e)
-            websocket_logger.error(f"[SPECTER WEBSOCKET] Connection failed (attempt {consecutive_failures}): {e}")
+            CH.websocket_logger.error(f"[SPECTER WEBSOCKET] Connection failed (attempt {consecutive_failures}): {e}")
             await _force_specter_ws_reset()
             if 'already connected' in err.lower():
                 await sleep(1.0)
         except asyncioTimeoutError as e:
             consecutive_failures += 1
-            websocket_connected = False
-            websocket_logger.error(f"[SPECTER WEBSOCKET] Connect/register timeout (attempt {consecutive_failures}): {e}")
+            CH.websocket_connected = False
+            CH.websocket_logger.error(f"[SPECTER WEBSOCKET] Connect/register timeout (attempt {consecutive_failures}): {e}")
             await _force_specter_ws_reset()
         except Exception as e:
             consecutive_failures += 1
-            websocket_connected = False
-            websocket_logger.error(f"[SPECTER WEBSOCKET] Unexpected error (attempt {consecutive_failures}): {e}", exc_info=True)
+            CH.websocket_connected = False
+            CH.websocket_logger.error(f"[SPECTER WEBSOCKET] Unexpected error (attempt {consecutive_failures}): {e}", exc_info=True)
             await _force_specter_ws_reset()
-        websocket_connected = False
+        CH.websocket_connected = False
         await sleep(0.5)
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def connect():
-    websocket_logger.info(f"[SPECTER WEBSOCKET] Connected (sid={specterSocket.sid}, transport={specterSocket.transport()}), sending REGISTER…")
+    CH.websocket_logger.info(f"[SPECTER WEBSOCKET] Connected (sid={CH.specterSocket.sid}, transport={CH.specterSocket.transport()}), sending REGISTER…")
     await _emit_specter_register()
 
-@specterSocket.on('WELCOME')
+@specter_socket_handlers.on('WELCOME')
 async def WELCOME(data=None):
     # Do NOT REGISTER here. WELCOME often arrives before namespace '/' is connected;
     # emit then raises BadNamespaceError and any force-reset kills the handshake.
     # connect() + post-connect fallback own REGISTER.
-    websocket_logger.info(f"[SPECTER WEBSOCKET] WELCOME received ({data!r})")
+    CH.websocket_logger.info(f"[SPECTER WEBSOCKET] WELCOME received ({data!r})")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def SUCCESS(data):
-    global websocket_connected
-    websocket_connected = True
+    pass
+    CH.websocket_connected = True
     msg = data.get('message', data) if isinstance(data, dict) else data
-    websocket_logger.info(f"[SPECTER WEBSOCKET] Registration confirmed (epoch={_ws_reg_epoch}): {msg}")
+    CH.websocket_logger.info(f"[SPECTER WEBSOCKET] Registration confirmed (epoch={CH._ws_reg_epoch}): {msg}")
     await flush_pending_chat_overlay()
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def ERROR(data):
-    global websocket_connected
+    pass
     msg = data.get('message', data) if isinstance(data, dict) else data
-    websocket_logger.error(f"[SPECTER WEBSOCKET] Server ERROR: {msg}")
+    CH.websocket_logger.error(f"[SPECTER WEBSOCKET] Server ERROR: {msg}")
     text = str(msg or '').lower()
     if 'duplicate' in text:
-        if not getattr(specterSocket, 'connected', False):
-            websocket_connected = False
+        if not getattr(CH.specterSocket, 'connected', False):
+            CH.websocket_connected = False
         return
-    websocket_connected = False
+    CH.websocket_connected = False
     await _force_specter_ws_reset()
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def connect_error(data):
-    global websocket_connected
-    websocket_connected = False
-    websocket_logger.error(f"[SPECTER WEBSOCKET] Connection error: {redact_for_log(data)}")
+    pass
+    CH.websocket_connected = False
+    CH.websocket_logger.error(f"[SPECTER WEBSOCKET] Connection error: {redact_for_log(data)}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def disconnect():
     # python-socketio still has connected=True while running disconnect handlers — never ignore real drops
-    global websocket_connected, _ws_register_sent
-    websocket_connected = False
-    _ws_register_sent = False
-    websocket_logger.warning("[SPECTER WEBSOCKET] Disconnected from internal websocket server")
+    pass
+    CH.websocket_connected = False
+    CH._ws_register_sent = False
+    CH.websocket_logger.warning("[SPECTER WEBSOCKET] Disconnected from internal websocket server")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def message(data):
-    websocket_logger.info(f"Message received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"Message received: {redact_for_log(data)}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def STREAM_ONLINE(data):
-    websocket_logger.info(f"Stream online event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"Stream online event received: {redact_for_log(data)}")
     try:
         await process_stream_online_websocket()
     except Exception as e:
-        websocket_logger.error(f"Failed to process stream online event: {e}")
+        CH.websocket_logger.error(f"Failed to process stream online event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def STREAM_OFFLINE(data):
-    websocket_logger.info(f"Stream offline event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"Stream offline event received: {redact_for_log(data)}")
     try:
         await process_stream_offline_websocket()
     except Exception as e:
-        websocket_logger.error(f"Failed to process stream offline event: {e}")
+        CH.websocket_logger.error(f"Failed to process stream offline event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def PET_SETTINGS_UPDATE(data):
-    websocket_logger.info(f"[PET SETTINGS] Pet settings update received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"[PET SETTINGS] Pet settings update received: {redact_for_log(data)}")
     try:
         pet_invalidate_cache()
     except Exception as e:
-        websocket_logger.error(f"[PET SETTINGS] Failed to process pet settings update: {e}")
+        CH.websocket_logger.error(f"[PET SETTINGS] Failed to process pet settings update: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def WEATHER_DATA(data):
-    websocket_logger.info(f"Weather data received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"Weather data received: {redact_for_log(data)}")
     try:
         await process_weather_websocket(data)
     except Exception as e:
-        websocket_logger.error(f"Failed to process weather data: {e}")
+        CH.websocket_logger.error(f"Failed to process weather data: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def FOURTHWALL(data):
-    websocket_logger.info(f"FourthWall event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"FourthWall event received: {redact_for_log(data)}")
     try:
         await process_fourthwall_event(data)
     except Exception as e:
-        websocket_logger.error(f"Failed to process FourthWall event: {e}")
+        CH.websocket_logger.error(f"Failed to process FourthWall event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def KOFI(data):
-    websocket_logger.info(f"Ko-fi event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"Ko-fi event received: {redact_for_log(data)}")
     try:
         await process_kofi_event(data)
     except Exception as e:
-        websocket_logger.error(f"Failed to process Ko-fi event: {e}")
+        CH.websocket_logger.error(f"Failed to process Ko-fi event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def PATREON(data):
-    websocket_logger.info(f"Patreon event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"Patreon event received: {redact_for_log(data)}")
     try:
         await process_patreon_event(data)
     except Exception as e:
-        websocket_logger.error(f"Failed to process Patreon event: {e}")
+        CH.websocket_logger.error(f"Failed to process Patreon event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def RAFFLE_WINNER(data):
-    websocket_logger.info(f"Raffle winner event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"Raffle winner event received: {redact_for_log(data)}")
     try:
         raffle_name = data.get('raffle_name') or data.get('raffle')
         winner = data.get('winner')
         if not raffle_name or not winner:
-            websocket_logger.error(f"Missing raffle_name or winner in RAFFLE_WINNER event: {redact_for_log(data)}")
+            CH.websocket_logger.error(f"Missing raffle_name or winner in RAFFLE_WINNER event: {redact_for_log(data)}")
             return
         try:
             await send_chat_message(f"🎉 Congratulations @{winner}! You won the raffle: {raffle_name} 🎉")
         except Exception as e:
-            websocket_logger.error(f"Failed to send raffle winner chat message: {e}")
+            CH.websocket_logger.error(f"Failed to send raffle winner chat message: {e}")
     except Exception as e:
-        websocket_logger.error(f"Failed to process RAFFLE_WINNER event: {e}")
+        CH.websocket_logger.error(f"Failed to process RAFFLE_WINNER event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def STORE(data):
-    websocket_logger.info(f"[STORE] STORE event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"[STORE] STORE event received: {redact_for_log(data)}")
     try:
         source = (data.get("source") or "").lower()
         if source == "chat":
@@ -3370,33 +3185,33 @@ async def STORE(data):
                 msg += f" (balance: {balance_after})"
             await send_chat_message(msg)
         except Exception as e:
-            websocket_logger.error(f"[STORE] Failed to announce purchase: {e}")
+            CH.websocket_logger.error(f"[STORE] Failed to announce purchase: {e}")
         # Optional chat_message fulfillment text (members path may not fire a separate event)
         if item_type == "chat_message" and text:
             try:
                 await send_chat_message(str(text))
             except Exception as e:
-                websocket_logger.error(f"[STORE] Failed to send chat_message fulfillment: {e}")
+                CH.websocket_logger.error(f"[STORE] Failed to send chat_message fulfillment: {e}")
     except Exception as e:
-        websocket_logger.error(f"[STORE] Failed to process STORE event: {e}")
+        CH.websocket_logger.error(f"[STORE] Failed to process STORE event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def CUSTOM_COMMAND(data):
-    websocket_logger.info(f"Custom command event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"Custom command event received: {redact_for_log(data)}")
     try:
         command = data.get('command')
         response = data.get('response')
         if not command or not response:
-            websocket_logger.error(f"Missing command or response in custom command event: {redact_for_log(data)}")
+            CH.websocket_logger.error(f"Missing command or response in custom command event: {redact_for_log(data)}")
             return
         await process_dynamic_variables(command, response, user="API", send_to_chat=True)
-        websocket_logger.info(f"Custom command '{command}' executed successfully via API")
+        CH.websocket_logger.info(f"Custom command '{command}' executed successfully via API")
     except Exception as e:
-        websocket_logger.error(f"Failed to process custom command event: {e}")
+        CH.websocket_logger.error(f"Failed to process custom command event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def TASK_REWARD_TRIGGER(data):
-    websocket_logger.info(f"TASK_REWARD_TRIGGER received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"TASK_REWARD_TRIGGER received: {redact_for_log(data)}")
     try:
         user_id = data.get("user_id")
         user_name = data.get("user_name")
@@ -3405,19 +3220,19 @@ async def TASK_REWARD_TRIGGER(data):
         task_title = data.get("task_title", "a task")
         channel_code = data.get("channel_code", "")
         if not user_id or not user_name:
-            websocket_logger.error(f"TASK_REWARD_TRIGGER: missing user_id or user_name in payload: {redact_for_log(data)}")
+            CH.websocket_logger.error(f"TASK_REWARD_TRIGGER: missing user_id or user_name in payload: {redact_for_log(data)}")
             return
         if points <= 0:
-            websocket_logger.warning(f"TASK_REWARD_TRIGGER: points={points} for user {user_name}, skipping reward")
+            CH.websocket_logger.warning(f"TASK_REWARD_TRIGGER: points={points} for user {user_name}, skipping reward")
             return
         # The dashboard already paid this reward (it is the single payer), so only read the balance for the announcement
         result = await manage_user_points(user_id, user_name, "get")
         if result["success"]:
-            websocket_logger.info(f"TASK_REWARD_TRIGGER: announcing {points} points reward for {user_name} (task: {task_id})")
+            CH.websocket_logger.info(f"TASK_REWARD_TRIGGER: announcing {points} points reward for {user_name} (task: {task_id})")
             connection = None
             point_name = "points"
             try:
-                connection = await mysql_handler.get_connection()
+                connection = await CH.mysql_handler.get_connection()
                 async with connection.cursor(DictCursor) as cursor:
                     await cursor.execute("SELECT point_name FROM bot_settings LIMIT 1")
                     row = await cursor.fetchone()
@@ -3440,16 +3255,16 @@ async def TASK_REWARD_TRIGGER(data):
                 "points_awarded": points,
                 "new_total": result["points"],
             }
-            await specterSocket.emit("TASK_REWARD_CONFIRM", confirm_payload)
-            websocket_logger.info(f"TASK_REWARD_CONFIRM emitted for task {task_id}, user {user_name}")
+            await CH.specterSocket.emit("TASK_REWARD_CONFIRM", confirm_payload)
+            CH.websocket_logger.info(f"TASK_REWARD_CONFIRM emitted for task {task_id}, user {user_name}")
         else:
-            websocket_logger.error(f"TASK_REWARD_TRIGGER: manage_user_points failed for {user_name}: {result.get('error')}")
+            CH.websocket_logger.error(f"TASK_REWARD_TRIGGER: manage_user_points failed for {user_name}: {result.get('error')}")
     except Exception as e:
-        websocket_logger.error(f"TASK_REWARD_TRIGGER: unexpected error: {e}", exc_info=True)
+        CH.websocket_logger.error(f"TASK_REWARD_TRIGGER: unexpected error: {e}", exc_info=True)
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def SYSTEM_UPDATE(data):
-    websocket_logger.info(f"System update event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"System update event received: {redact_for_log(data)}")
     try:
         # Fetch version information from API
         async with httpClientSession() as session:
@@ -3457,31 +3272,31 @@ async def SYSTEM_UPDATE(data):
                 if response.status == 200:
                     version_data = await response.json()
                     # Select appropriate version based on SYSTEM variable
-                    if SYSTEM == "BETA":
+                    if CH.SYSTEM == "BETA":
                         latest_version = version_data.get("beta_version")
                     # Custom-mode bots run this same v6 code
-                    elif SYSTEM in ("V6", "CUSTOM"):
+                    elif CH.SYSTEM in ("V6", "CUSTOM"):
                         latest_version = version_data.get("v6_version") or version_data.get("beta_version")
-                    elif SYSTEM == "STABLE":
+                    elif CH.SYSTEM == "STABLE":
                         latest_version = version_data.get("stable_version")
                     else:
-                        websocket_logger.error(f"Unknown SYSTEM value: {SYSTEM}")
+                        CH.websocket_logger.error(f"Unknown SYSTEM value: {CH.SYSTEM}")
                         return
                     # Only send message if versions differ
                     if latest_version and latest_version != VERSION:
                         message = f"I have a new update ready ({latest_version}), please restart me from the dashboard when you are ready."
                         await send_chat_message(message)
-                        websocket_logger.info(f"Update notification sent for version {latest_version}")
+                        CH.websocket_logger.info(f"Update notification sent for version {latest_version}")
                     else:
-                        websocket_logger.info(f"No update needed. Current version: {VERSION}, Latest version: {latest_version}")
+                        CH.websocket_logger.info(f"No update needed. Current version: {VERSION}, Latest version: {latest_version}")
                 else:
-                    websocket_logger.error(f"Failed to fetch version data from API: HTTP {response.status}")
+                    CH.websocket_logger.error(f"Failed to fetch version data from API: HTTP {response.status}")
     except Exception as e:
-        websocket_logger.error(f"Failed to process system update event: {e}")
+        CH.websocket_logger.error(f"Failed to process system update event: {e}")
 
-@specterSocket.event
+@specter_socket_handlers.event
 async def OBS_EVENT_RECEIVED(data):
-    websocket_logger.info(f"OBS event received: {redact_for_log(data)}")
+    CH.websocket_logger.info(f"OBS event received: {redact_for_log(data)}")
     try:
         # Extract action and scene information from the data
         action = data.get('action')
@@ -3489,29 +3304,29 @@ async def OBS_EVENT_RECEIVED(data):
         # Handle set_current_program_scene action
         if action == 'set_current_program_scene':
             if scene:
-                websocket_logger.info(f"OBS scene successfully changed to: {scene}")
+                CH.websocket_logger.info(f"OBS scene successfully changed to: {scene}")
                 await send_chat_message(f"OBS scene changed to {scene}!")
             else:
-                websocket_logger.warning("Scene change action received but no scene name provided")
+                CH.websocket_logger.warning("Scene change action received but no scene name provided")
         # Handle other OBS actions as needed
         elif action:
-            websocket_logger.info(f"OBS action executed: {action}")
+            CH.websocket_logger.info(f"OBS action executed: {action}")
             await send_chat_message(f"OBS action executed: {action}")
         else:
-            websocket_logger.warning(f"OBS event received but no action specified: {redact_for_log(data)}")
+            CH.websocket_logger.warning(f"OBS event received but no action specified: {redact_for_log(data)}")
     except Exception as e:
-        websocket_logger.error(f"Error processing OBS event: {e}", exc_info=True)
+        CH.websocket_logger.error(f"Error processing OBS event: {e}", exc_info=True)
 
 # Helper function for manual websocket reconnection (can be called from commands)
 async def force_websocket_reconnect():
-    global websocket_connected
+    pass
     try:
-        websocket_logger.info("[SPECTER WEBSOCKET] Forcing disconnect for reconnect")
+        CH.websocket_logger.info("[SPECTER WEBSOCKET] Forcing disconnect for reconnect")
         await _force_specter_ws_reset()
         return True
     except Exception as e:
-        websocket_logger.error(f"Error during forced reconnection: {e}")
-        websocket_connected = False
+        CH.websocket_logger.error(f"Error during forced reconnection: {e}")
+        CH.websocket_connected = False
         return False
 
 # Helper function to check websocket connection status (SUCCESS flag + live socket)
@@ -3519,10 +3334,10 @@ def is_websocket_connected():
     # Do not auto-clear the SUCCESS flag here — SUCCESS can land before
     # python-socketio sets connected=True; clearing would lose a valid registration.
     try:
-        sock_up = bool(specterSocket and getattr(specterSocket, 'connected', False))
+        sock_up = bool(CH.specterSocket and getattr(CH.specterSocket, 'connected', False))
     except Exception:
         sock_up = False
-    return bool(websocket_connected and sock_up)
+    return bool(CH.websocket_connected and sock_up)
 
 # Helper to safely redact sensitive values
 def redact(s: str) -> str:
@@ -3530,13 +3345,13 @@ def redact(s: str) -> str:
 
 # Persistent WebSocket connection that stays open as long as heart rate data is received
 async def hyperate_websocket_persistent():
-    global HEARTRATE
+    pass
     while True:
         try:
             # Check DB for heartrate code before attempting any websocket connection
             connection = None
             try:
-                connection = await mysql_handler.get_connection()
+                connection = await CH.mysql_handler.get_connection()
                 async with connection.cursor(DictCursor) as cursor:
                     await cursor.execute('SELECT heartrate_code FROM profile')
                     heartrate_code_data = await cursor.fetchone()
@@ -3544,14 +3359,14 @@ async def hyperate_websocket_persistent():
                 if connection:
                     await connection.release()
             if not heartrate_code_data or not heartrate_code_data.get('heartrate_code'):
-                bot_logger.info("HypeRate info: No Heart Rate Code found in database. Stopping websocket connection.")
-                HEARTRATE = None
+                CH.bot_logger.info("HypeRate info: No Heart Rate Code found in database. Stopping websocket connection.")
+                CH.HEARTRATE = None
                 return
             heartrate_code = heartrate_code_data['heartrate_code']
-            bot_logger.info("HypeRate info: Attempting to connect to HypeRate Heart Rate WebSocket Server")
+            CH.bot_logger.info("HypeRate info: Attempting to connect to HypeRate Heart Rate WebSocket Server")
             hyperate_websocket_uri = f"wss://app.hyperate.io/socket/websocket?token={HYPERATE_API_KEY}"
             async with WebSocketConnect(hyperate_websocket_uri) as hyperate_websocket:
-                bot_logger.info("HypeRate info: Successfully connected to the WebSocket.")
+                CH.bot_logger.info("HypeRate info: Successfully connected to the WebSocket.")
                 # Send 'phx_join' message to join the appropriate channel using the DB-provided code
                 await join_channel(hyperate_websocket, heartrate_code)
                 # Send the heartbeat every 10 seconds and keep a handle to cancel it later
@@ -3561,13 +3376,13 @@ async def hyperate_websocket_persistent():
                         try:
                             raw = await hyperate_websocket.recv()
                         except WebSocketConnectionClosed:
-                            bot_logger.warning("HypeRate WebSocket connection closed, reconnecting...")
+                            CH.bot_logger.warning("HypeRate WebSocket connection closed, reconnecting...")
                             break
                         raw_sanitized = redact(raw)
                         try:
                             data = json.loads(raw)
                         except Exception as e:
-                            bot_logger.warning(
+                            CH.bot_logger.warning(
                                 f"HypeRate warning: failed to parse incoming message: {redact(e)} - raw: {raw_sanitized[:200]}"
                             )
                             # Skip malformed messages without tearing down the connection
@@ -3578,13 +3393,13 @@ async def hyperate_websocket_persistent():
                         if event == "hr_update" and isinstance(payload, dict):
                             hr = payload.get("hr")
                             if hr is None:
-                                bot_logger.info("HypeRate info: Received None heart rate in hr_update event, closing persistent connection")
-                                HEARTRATE = None
+                                CH.bot_logger.info("HypeRate info: Received None heart rate in hr_update event, closing persistent connection")
+                                CH.HEARTRATE = None
                                 return  # Exit the function entirely, stopping the persistent connection
                             else:
                                 # Update global with valid heart rate data
-                                HEARTRATE = hr
-                                bot_logger.debug(f"HypeRate info: Updated heart rate to {hr}")
+                                CH.HEARTRATE = hr
+                                CH.bot_logger.debug(f"HypeRate info: Updated heart rate to {hr}")
                         # Ignore other message types (phx_reply, etc.) - they don't contain heart rate data
                 finally:
                     try:
@@ -3600,7 +3415,7 @@ async def hyperate_websocket_persistent():
             # A clean close (or a server that drops us straight away) waits before reconnecting instead of spinning
             await sleep(5)
         except Exception as e:
-            bot_logger.error(f"HypeRate error: An unexpected error occurred with HypeRate Heart Rate WebSocket: {redact(e)}")
+            CH.bot_logger.error(f"HypeRate error: An unexpected error occurred with HypeRate Heart Rate WebSocket: {redact(e)}")
             await sleep(10)  # Retry connection after a brief wait
 
 # Heartbeat sender for HypeRate Websocket
@@ -3616,14 +3431,14 @@ async def send_heartbeat(hyperate_websocket):
         try:
             await hyperate_websocket.send(json.dumps(heartbeat_payload))
         except Exception as e:
-            bot_logger.error(f"Error sending heartbeat: {redact(e)}")
+            CH.bot_logger.error(f"Error sending heartbeat: {redact(e)}")
             break
 
 # Join HypeRate WebSocket channel
 async def join_channel(hyperate_websocket, heartrate_code):
     try:
         if not heartrate_code:
-            bot_logger.error("HypeRate error: No Heart Rate Code provided to join_channel, aborting join.")
+            CH.bot_logger.error("HypeRate error: No Heart Rate Code provided to join_channel, aborting join.")
             return
         # Construct the 'phx_join' event payload
         phx_join = {
@@ -3635,73 +3450,73 @@ async def join_channel(hyperate_websocket, heartrate_code):
         # Send the 'phx_join' event to join the channel
         await hyperate_websocket.send(json.dumps(phx_join))
     except Exception as e:
-        bot_logger.error(f"HypeRate error: Error during 'join_channel' operation: {redact(e)}")
+        CH.bot_logger.error(f"HypeRate error: Error during 'join_channel' operation: {redact(e)}")
 
 # Stream Bingo WebSocket integration
 async def stream_bingo_websocket():
-    global CHANNEL_ID, _stream_bingo_no_creds_logged, _current_bingo_game_id
-    integrations_logger.info("[STREAM BINGO] ===== Stream Bingo =====")
+    pass
+    CH.integrations_logger.info("[STREAM BINGO] ===== Stream Bingo =====")
     while True:
         try:
             stream_bingo_api_key = None
             try:
-                async with await mysql_handler.get_connection() as connection:
+                async with await CH.mysql_handler.get_connection() as connection:
                     async with connection.cursor(DictCursor) as cursor:
                         await cursor.execute("SELECT stream_bounty_api_key FROM profile")
                         result = await cursor.fetchone()
                         if result:
                             stream_bingo_api_key = result.get('stream_bounty_api_key')
             except Exception as sb_db_err:
-                integrations_logger.error(f"[STREAM BINGO] DB error retrieving API key: {sb_db_err}")
+                CH.integrations_logger.error(f"[STREAM BINGO] DB error retrieving API key: {sb_db_err}")
             if not stream_bingo_api_key:
-                if not _stream_bingo_no_creds_logged:
-                    integrations_logger.info("[STREAM BINGO] No Stream Bingo credentials found, skipping connection")
-                    _stream_bingo_no_creds_logged = True
+                if not CH._stream_bingo_no_creds_logged:
+                    CH.integrations_logger.info("[STREAM BINGO] No Stream Bingo credentials found, skipping connection")
+                    CH._stream_bingo_no_creds_logged = True
                 await sleep(300)
                 continue
-            _stream_bingo_no_creds_logged = False
-            if _current_bingo_game_id is None:
+            CH._stream_bingo_no_creds_logged = False
+            if CH._current_bingo_game_id is None:
                 try:
-                    async with await mysql_handler.get_connection() as connection:
+                    async with await CH.mysql_handler.get_connection() as connection:
                         async with connection.cursor(DictCursor) as cursor:
                             await cursor.execute(
                                 "SELECT game_id FROM bingo_games WHERE status = 'active' ORDER BY start_time DESC LIMIT 1"
                             )
                             active_game = await cursor.fetchone()
                             if active_game:
-                                _current_bingo_game_id = active_game['game_id']
-                                integrations_logger.info(
-                                    f"[STREAM BINGO] Recovered active game ID from DB: {_current_bingo_game_id}"
+                                CH._current_bingo_game_id = active_game['game_id']
+                                CH.integrations_logger.info(
+                                    f"[STREAM BINGO] Recovered active game ID from DB: {CH._current_bingo_game_id}"
                                 )
                 except Exception as recover_err:
-                    integrations_logger.error(f"[STREAM BINGO] Error recovering active game ID: {recover_err}")
-            websocket_url = f"wss://api.stream-bingo.com/games/{CHANNEL_ID}/{stream_bingo_api_key}/notifications"
-            integrations_logger.info("[STREAM BINGO] Attempting to connect to Stream Bingo WebSocket")
+                    CH.integrations_logger.error(f"[STREAM BINGO] Error recovering active game ID: {recover_err}")
+            websocket_url = f"wss://api.stream-bingo.com/games/{CH.CHANNEL_ID}/{stream_bingo_api_key}/notifications"
+            CH.integrations_logger.info("[STREAM BINGO] Attempting to connect to Stream Bingo WebSocket")
             async with WebSocketConnect(websocket_url) as stream_bingo_ws:
-                integrations_logger.info("[STREAM BINGO] Successfully connected to Stream Bingo WebSocket")
+                CH.integrations_logger.info("[STREAM BINGO] Successfully connected to Stream Bingo WebSocket")
                 while True:
                     try:
                         message = await stream_bingo_ws.recv()
-                        integrations_logger.info(f"[STREAM BINGO] Received message: {message}")
+                        CH.integrations_logger.info(f"[STREAM BINGO] Received message: {message}")
                         try:
                             data = json.loads(message)
                             # API may send PascalCase; normalize keys like beta
                             data = {k.lower(): v for k, v in data.items()}
                             await process_stream_bingo_message(data)
                         except json.JSONDecodeError as e:
-                            integrations_logger.error(f"[STREAM BINGO] Failed to parse JSON message: {e}")
+                            CH.integrations_logger.error(f"[STREAM BINGO] Failed to parse JSON message: {e}")
                         except Exception as e:
-                            integrations_logger.error(f"[STREAM BINGO] Error processing message: {e}")
+                            CH.integrations_logger.error(f"[STREAM BINGO] Error processing message: {e}")
                     except WebSocketConnectionClosed:
-                        integrations_logger.warning("[STREAM BINGO] WebSocket connection closed, reconnecting...")
+                        CH.integrations_logger.warning("[STREAM BINGO] WebSocket connection closed, reconnecting...")
                         break
                     except Exception as e:
-                        integrations_logger.error(f"[STREAM BINGO] Error receiving message: {e}")
+                        CH.integrations_logger.error(f"[STREAM BINGO] Error receiving message: {e}")
                         break
             # A clean close (or a server that drops us straight away) waits before reconnecting instead of spinning
             await sleep(5)
         except Exception as e:
-            integrations_logger.error(f"[STREAM BINGO] WebSocket connection error: {e}")
+            CH.integrations_logger.error(f"[STREAM BINGO] WebSocket connection error: {e}")
             await sleep(10)
 
 def tanggle_http_status(exc):
@@ -3719,14 +3534,14 @@ def tanggle_http_status(exc):
     return None
 
 async def connect_to_tanggle():
-    global CHANNEL_NAME, _tanggle_rejected_creds
-    integrations_logger.info("===== Tanggle =====")
+    pass
+    CH.integrations_logger.info("===== Tanggle =====")
     while True:
         connection = None
         tanggle_api_token = None
         tanggle_community_uuid = None
         try:
-            connection = await mysql_handler.get_connection(db_name=CHANNEL_NAME)
+            connection = await CH.mysql_handler.get_connection(db_name=CH.CHANNEL_NAME)
             try:
                 async with connection.cursor(DictCursor) as cursor:
                     await cursor.execute("SELECT tanggle_api_token, tanggle_community_uuid FROM profile LIMIT 1")
@@ -3737,10 +3552,10 @@ async def connect_to_tanggle():
             finally:
                 pass
             if not tanggle_api_token or not tanggle_community_uuid:
-                integrations_logger.info("No Tanggle credentials found, skipping connection")
+                CH.integrations_logger.info("No Tanggle credentials found, skipping connection")
                 await sleep(300)
                 continue
-            if _tanggle_rejected_creds == (tanggle_api_token, tanggle_community_uuid):
+            if CH._tanggle_rejected_creds == (tanggle_api_token, tanggle_community_uuid):
                 if connection:
                     await connection.release()
                     connection = None
@@ -3748,30 +3563,30 @@ async def connect_to_tanggle():
                 continue
             websocket_url = f"wss://api.tanggle.io/ws/communities/{tanggle_community_uuid}?events=queue+rooms"
             headers = {"Authorization": f"Bearer {tanggle_api_token}"}
-            integrations_logger.info("Attempting to connect to Tanggle WebSocket")
+            CH.integrations_logger.info("Attempting to connect to Tanggle WebSocket")
             async with WebSocketConnect(websocket_url, additional_headers=headers) as tanggle_ws:
-                _tanggle_rejected_creds = None
-                integrations_logger.info("Successfully connected to Tanggle WebSocket")
+                CH._tanggle_rejected_creds = None
+                CH.integrations_logger.info("Successfully connected to Tanggle WebSocket")
                 while True:
                     try:
                         message = await tanggle_ws.recv()
-                        integrations_logger.info(f"Tanggle: Received message: {message}")
+                        CH.integrations_logger.info(f"Tanggle: Received message: {message}")
                         try:
                             data = json.loads(message)
                             event_type = data.get('type', 'unknown')
                             if event_type == 'room.complete':
                                 await process_tanggle_room_complete(data)
                                 continue
-                            integrations_logger.info(f"Tanggle Event Type: {event_type}, Data: {data}")
+                            CH.integrations_logger.info(f"Tanggle Event Type: {event_type}, Data: {data}")
                         except json.JSONDecodeError as e:
-                            integrations_logger.error(f"Tanggle: Failed to parse JSON message: {e}")
+                            CH.integrations_logger.error(f"Tanggle: Failed to parse JSON message: {e}")
                         except Exception as e:
-                            integrations_logger.error(f"Tanggle: Error processing message: {e}")
+                            CH.integrations_logger.error(f"Tanggle: Error processing message: {e}")
                     except WebSocketConnectionClosed:
-                        integrations_logger.error("Tanggle: WebSocket connection closed, reconnecting...")
+                        CH.integrations_logger.error("Tanggle: WebSocket connection closed, reconnecting...")
                         break
                     except Exception as e:
-                        integrations_logger.error(f"Tanggle: Error receiving message: {e}")
+                        CH.integrations_logger.error(f"Tanggle: Error receiving message: {e}")
                         break
             # A clean close (or a server that drops us straight away) waits before reconnecting instead of spinning
             await sleep(5)
@@ -3779,14 +3594,14 @@ async def connect_to_tanggle():
             status = tanggle_http_status(e)
             if status in (401, 403):
                 rejected = (tanggle_api_token, tanggle_community_uuid)
-                if _tanggle_rejected_creds != rejected:
-                    integrations_logger.error(
+                if CH._tanggle_rejected_creds != rejected:
+                    CH.integrations_logger.error(
                         f"Tanggle rejected the saved token (HTTP {status}). "
                         "Paused until the token or community id changes. Checking every 5 minutes."
                     )
-                    _tanggle_rejected_creds = rejected
+                    CH._tanggle_rejected_creds = rejected
                 continue
-            integrations_logger.error(f"Tanggle: WebSocket connection error: {e}")
+            CH.integrations_logger.error(f"Tanggle: WebSocket connection error: {e}")
             await sleep(10)
         finally:
             if connection:
@@ -3807,13 +3622,13 @@ def parse_tanggle_datetime(value):
 
 async def get_tanggle_completed_count():
     try:
-        async with await mysql_handler.get_connection() as connection:
+        async with await CH.mysql_handler.get_connection() as connection:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT completed_count FROM tanggle_puzzle_stats WHERE id = 1")
                 row = await cursor.fetchone()
                 return int((row or {}).get('completed_count', 0) or 0)
     except Exception as e:
-        integrations_logger.error(f"Tanggle: Failed to fetch completed puzzle count: {e}")
+        CH.integrations_logger.error(f"Tanggle: Failed to fetch completed puzzle count: {e}")
         return 0
 
 async def process_tanggle_room_complete(data):
@@ -3823,7 +3638,7 @@ async def process_tanggle_room_complete(data):
         participants = payload.get('participants', []) if isinstance(payload, dict) else []
         room_uuid = room.get('uuid')
         if not room_uuid:
-            integrations_logger.error(f"Tanggle: room.complete payload missing room UUID: {data}")
+            CH.integrations_logger.error(f"Tanggle: room.complete payload missing room UUID: {data}")
             return
         winner_name = None
         winner_twitch_name = None
@@ -3849,7 +3664,7 @@ async def process_tanggle_room_complete(data):
         created_at = parse_tanggle_datetime(room.get('createdAt'))
         is_new_completion = False
         completed_count = 0
-        async with await mysql_handler.get_connection() as connection:
+        async with await CH.mysql_handler.get_connection() as connection:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
                     """
@@ -3909,7 +3724,7 @@ async def process_tanggle_room_complete(data):
                 completed_count = int((stats_row or {}).get('completed_count', 0) or 0)
                 await connection.commit()
         if is_new_completion:
-            integrations_logger.info(f"Tanggle: Recorded new room completion {room_uuid}. Total completed puzzles: {completed_count}")
+            CH.integrations_logger.info(f"Tanggle: Recorded new room completion {room_uuid}. Total completed puzzles: {completed_count}")
             await send_chat_message(f"We've completed another puzzle! That's {completed_count} puzzles completed.")
             safe_create_task(websocket_notice(
                 event="TANNGLE_COMPLETE",
@@ -3926,9 +3741,9 @@ async def process_tanggle_room_complete(data):
                 }
             ))
         else:
-            integrations_logger.info(f"Tanggle: Duplicate room.complete event ignored for room {room_uuid}. Total remains: {completed_count}")
+            CH.integrations_logger.info(f"Tanggle: Duplicate room.complete event ignored for room {room_uuid}. Total remains: {completed_count}")
     except Exception as e:
-        integrations_logger.error(f"Tanggle: Failed to process room completion: {e}")
+        CH.integrations_logger.error(f"Tanggle: Failed to process room completion: {e}")
 
 # Function to group called bingo events into as few chat lines as fit the message limit
 def build_bingo_called_batches(events):
@@ -3945,21 +3760,21 @@ def build_bingo_called_batches(events):
 
 # Function to queue a called bingo event and start the batch timer if needed
 def queue_bingo_called_event(display_number, event_name):
-    global _bingo_first_event_time, _bingo_last_event_time, _bingo_flush_task
+    pass
     now = time.monotonic()
-    if not _bingo_pending_events:
-        _bingo_first_event_time = now
-    _bingo_last_event_time = now
-    _bingo_pending_events.append({"display_number": display_number, "event_name": event_name, "attempts": 0})
-    if _bingo_flush_task is None or _bingo_flush_task.done():
-        _bingo_flush_task = safe_create_task(bingo_called_events_timer())
+    if not CH._bingo_pending_events:
+        CH._bingo_first_event_time = now
+    CH._bingo_last_event_time = now
+    CH._bingo_pending_events.append({"display_number": display_number, "event_name": event_name, "attempts": 0})
+    if CH._bingo_flush_task is None or CH._bingo_flush_task.done():
+        CH._bingo_flush_task = safe_create_task(bingo_called_events_timer())
 
 # Function to wait for a quiet window (or the max wait) and then send the queued called events
 async def bingo_called_events_timer():
     try:
-        while _bingo_pending_events:
+        while CH._bingo_pending_events:
             now = time.monotonic()
-            deadline = min(_bingo_last_event_time + BINGO_EVENT_BATCH_WINDOW, _bingo_first_event_time + BINGO_EVENT_BATCH_MAX_WAIT)
+            deadline = min(CH._bingo_last_event_time + BINGO_EVENT_BATCH_WINDOW, CH._bingo_first_event_time + BINGO_EVENT_BATCH_MAX_WAIT)
             if now < deadline:
                 await sleep(deadline - now)
                 continue
@@ -3967,17 +3782,17 @@ async def bingo_called_events_timer():
     except asyncioCancelledError:
         raise
     except Exception as e:
-        integrations_logger.error(f"[STREAM BINGO] Batch timer error: {e}")
+        CH.integrations_logger.error(f"[STREAM BINGO] Batch timer error: {e}")
 
 # Function to send every queued called event now, requeueing any that fail to send
 async def flush_bingo_called_events():
-    global _bingo_first_event_time, _bingo_last_event_time, _bingo_flush_task
-    async with _bingo_flush_lock:
-        if not _bingo_pending_events:
+    pass
+    async with CH._bingo_flush_lock:
+        if not CH._bingo_pending_events:
             return
-        events = list(_bingo_pending_events)
-        _bingo_pending_events.clear()
-        integrations_logger.info(f"[STREAM BINGO] Sending {len(events)} called event(s) to chat")
+        events = list(CH._bingo_pending_events)
+        CH._bingo_pending_events.clear()
+        CH.integrations_logger.info(f"[STREAM BINGO] Sending {len(events)} called event(s) to chat")
         unsent = []
         for index, (line, group) in enumerate(build_bingo_called_batches(events)):
             if unsent:
@@ -3988,7 +3803,7 @@ async def flush_bingo_called_events():
             try:
                 sent = await send_chat_message(line)
             except Exception as e:
-                integrations_logger.error(f"[STREAM BINGO] Error sending called events: {e}")
+                CH.integrations_logger.error(f"[STREAM BINGO] Error sending called events: {e}")
                 sent = False
             if not sent:
                 unsent.extend(group)
@@ -3997,30 +3812,30 @@ async def flush_bingo_called_events():
         retry = [dict(event, attempts=event["attempts"] + 1) for event in unsent if event["attempts"] < BINGO_EVENT_SEND_RETRIES]
         dropped = [(event["display_number"], event["event_name"]) for event in unsent if event["attempts"] >= BINGO_EVENT_SEND_RETRIES]
         if dropped:
-            integrations_logger.error(f"[STREAM BINGO] Dropping called event(s) after {BINGO_EVENT_SEND_RETRIES} retries: {dropped}")
+            CH.integrations_logger.error(f"[STREAM BINGO] Dropping called event(s) after {BINGO_EVENT_SEND_RETRIES} retries: {dropped}")
         if retry:
-            integrations_logger.warning(f"[STREAM BINGO] Requeueing {len(retry)} called event(s) after a failed send")
+            CH.integrations_logger.warning(f"[STREAM BINGO] Requeueing {len(retry)} called event(s) after a failed send")
             now = time.monotonic()
-            if not _bingo_pending_events:
-                _bingo_first_event_time = now
-            _bingo_last_event_time = now
-            _bingo_pending_events[:0] = retry
+            if not CH._bingo_pending_events:
+                CH._bingo_first_event_time = now
+            CH._bingo_last_event_time = now
+            CH._bingo_pending_events[:0] = retry
             # An early flush from another bingo message may have no timer running to retry these
-            if _bingo_flush_task is None or _bingo_flush_task.done():
-                _bingo_flush_task = safe_create_task(bingo_called_events_timer())
+            if CH._bingo_flush_task is None or CH._bingo_flush_task.done():
+                CH._bingo_flush_task = safe_create_task(bingo_called_events_timer())
 
 async def process_stream_bingo_message(data):
     # Parity with beta: chat notices + websocket_notice (modules get STREAM_BINGO_* via dispatch).
-    global _current_bingo_game_id
+    pass
     try:
         event_type = data.get('type', 'unknown')
-        integrations_logger.info(f"[STREAM BINGO] Processing event type: {event_type}")
+        CH.integrations_logger.info(f"[STREAM BINGO] Processing event type: {event_type}")
         # Send queued called events first so chat order matches the bingo feed
         if event_type not in ['number_called', 'EVENT_CALLED', 'PLAYER_JOINED']:
             await flush_bingo_called_events()
-        async with await mysql_handler.get_connection() as user_db:
+        async with await CH.mysql_handler.get_connection() as user_db:
             if event_type in ['bingo_started', 'GAME_STARTED']:
-                _current_bingo_game_id = str(uuid.uuid4())
+                CH._current_bingo_game_id = str(uuid.uuid4())
                 events = data.get('events', [])
                 is_sub_only = data.get('issubonly', False)
                 random_call_only = data.get('randomcallonly', True)
@@ -4028,35 +3843,35 @@ async def process_stream_bingo_message(data):
                     await cursor.execute("""
                         INSERT INTO bingo_games (game_id, events_count, is_sub_only, random_call_only, status)
                         VALUES (%s, %s, %s, %s, 'active')
-                    """, (_current_bingo_game_id, len(events), is_sub_only, random_call_only))
-                integrations_logger.info(
-                    f"[STREAM BINGO] Game started - ID: {_current_bingo_game_id}, Events: {len(events)}"
+                    """, (CH._current_bingo_game_id, len(events), is_sub_only, random_call_only))
+                CH.integrations_logger.info(
+                    f"[STREAM BINGO] Game started - ID: {CH._current_bingo_game_id}, Events: {len(events)}"
                 )
                 sub_notice = " (Sub-only)" if is_sub_only else ""
                 await send_chat_message(f"A new Stream Bingo game has started{sub_notice}! Get your cards ready chat!")
                 safe_create_task(websocket_notice(
                     event="STREAM_BINGO_STARTED",
-                    additional_data={"is_sub_only": is_sub_only, "events_count": len(events), "game_id": _current_bingo_game_id}
+                    additional_data={"is_sub_only": is_sub_only, "events_count": len(events), "game_id": CH._current_bingo_game_id}
                 ))
             elif event_type in ['bingo_ended', 'GAME_ENDED']:
-                if _current_bingo_game_id:
+                if CH._current_bingo_game_id:
                     async with user_db.cursor() as cursor:
                         await cursor.execute("""
                             UPDATE bingo_games
                             SET end_time = CURRENT_TIMESTAMP, status = 'completed'
                             WHERE game_id = %s
-                        """, (_current_bingo_game_id,))
-                    integrations_logger.info(f"[STREAM BINGO] Game ended - ID: {_current_bingo_game_id}")
-                    _current_bingo_game_id = None
+                        """, (CH._current_bingo_game_id,))
+                    CH.integrations_logger.info(f"[STREAM BINGO] Game ended - ID: {CH._current_bingo_game_id}")
+                    CH._current_bingo_game_id = None
                 else:
-                    integrations_logger.warning("[STREAM BINGO] GAME_ENDED with no active game tracked")
+                    CH.integrations_logger.warning("[STREAM BINGO] GAME_ENDED with no active game tracked")
                 await send_chat_message("The Stream Bingo game has ended! Thanks for playing!")
                 safe_create_task(websocket_notice(event="STREAM_BINGO_ENDED"))
             elif event_type in ['number_called', 'EVENT_CALLED']:
                 display_number = data.get('displaynumber')
                 event_id = data.get('eventid')
                 event_name = data.get('eventname')
-                integrations_logger.info(
+                CH.integrations_logger.info(
                     f"[STREAM BINGO] Event called - {event_name} (#{display_number}, ID: {event_id})"
                 )
                 queue_bingo_called_event(display_number, event_name)
@@ -4067,13 +3882,13 @@ async def process_stream_bingo_message(data):
             elif event_type == 'PLAYER_JOINED':
                 player_name = data.get('playername')
                 player_id = data.get('playerid')
-                integrations_logger.info(f"[STREAM BINGO] Player joined - {player_name} (ID: {player_id})")
-                if _current_bingo_game_id:
+                CH.integrations_logger.info(f"[STREAM BINGO] Player joined - {player_name} (ID: {player_id})")
+                if CH._current_bingo_game_id:
                     async with user_db.cursor() as cursor:
                         await cursor.execute("""
                             INSERT IGNORE INTO bingo_players (game_id, player_name, player_id)
                             VALUES (%s, %s, %s)
-                        """, (_current_bingo_game_id, player_name, player_id))
+                        """, (CH._current_bingo_game_id, player_name, player_id))
             elif event_type == 'BINGO_REGISTERED':
                 player_name = data.get('playername')
                 player_id = data.get('playerid')
@@ -4085,17 +3900,17 @@ async def process_stream_bingo_message(data):
                     rank_text = f"{rank_num}{suffix}"
                 except (TypeError, ValueError):
                     rank_text = str(rank)
-                if _current_bingo_game_id:
+                if CH._current_bingo_game_id:
                     async with user_db.cursor() as cursor:
                         await cursor.execute("""
                             INSERT INTO bingo_winners (game_id, player_name, player_id, `rank`)
                             VALUES (%s, %s, %s, %s)
-                        """, (_current_bingo_game_id, player_name, player_id, rank))
-                    integrations_logger.info(
-                        f"[STREAM BINGO] Bingo registered - {player_name} rank {rank}, game {_current_bingo_game_id}"
+                        """, (CH._current_bingo_game_id, player_name, player_id, rank))
+                    CH.integrations_logger.info(
+                        f"[STREAM BINGO] Bingo registered - {player_name} rank {rank}, game {CH._current_bingo_game_id}"
                     )
                 else:
-                    integrations_logger.warning(
+                    CH.integrations_logger.warning(
                         f"[STREAM BINGO] BINGO_REGISTERED for {player_name} with no active game"
                     )
                 await send_chat_message(f"BINGO! @{player_name} got {rank_text} place! Congratulations!")
@@ -4107,7 +3922,7 @@ async def process_stream_bingo_message(data):
                 player_name = data.get('playername')
                 player_id = data.get('playerid')
                 bits = data.get('bits')
-                integrations_logger.info(
+                CH.integrations_logger.info(
                     f"[STREAM BINGO] Extra card - {player_name} for {bits} bits"
                 )
                 if player_id and bits:
@@ -4141,14 +3956,14 @@ async def process_stream_bingo_message(data):
                 if player_name and bits:
                     safe_create_task(websocket_notice(event="TWITCH_CHEER", user=player_name, cheer_amount=bits))
             elif event_type == 'VOTE_STARTED':
-                integrations_logger.info("[STREAM BINGO] Voting has started")
+                CH.integrations_logger.info("[STREAM BINGO] Voting has started")
                 await send_chat_message("Bingo voting has started! Cast your vote now!")
                 safe_create_task(websocket_notice(event="STREAM_BINGO_VOTE_STARTED"))
             elif event_type == 'EXTRA_VOTE_WITH_BITS':
                 player_name = data.get('playername')
                 player_id = data.get('playerid')
                 bits = data.get('bits')
-                integrations_logger.info(
+                CH.integrations_logger.info(
                     f"[STREAM BINGO] Extra vote - {player_name} for {bits} bits"
                 )
                 if player_id and bits:
@@ -4182,17 +3997,17 @@ async def process_stream_bingo_message(data):
                 if player_name and bits:
                     safe_create_task(websocket_notice(event="TWITCH_CHEER", user=player_name, cheer_amount=bits))
             elif event_type == 'VOTE_ENDED':
-                integrations_logger.info("[STREAM BINGO] Voting has ended")
+                CH.integrations_logger.info("[STREAM BINGO] Voting has ended")
                 await send_chat_message("Bingo voting has ended!")
                 safe_create_task(websocket_notice(event="STREAM_BINGO_VOTE_ENDED"))
             elif event_type == 'ALL_EVENTS_CALLED':
-                integrations_logger.info("[STREAM BINGO] All events have been called")
+                CH.integrations_logger.info("[STREAM BINGO] All events have been called")
                 await send_chat_message("All bingo events have been called!")
                 safe_create_task(websocket_notice(event="STREAM_BINGO_ALL_CALLED"))
             else:
-                integrations_logger.debug(f"[STREAM BINGO] Unhandled event type: {event_type}")
+                CH.integrations_logger.debug(f"[STREAM BINGO] Unhandled event type: {event_type}")
     except Exception as e:
-        integrations_logger.error(f"[STREAM BINGO] Error processing message: {e}")
+        CH.integrations_logger.error(f"[STREAM BINGO] Error processing message: {e}")
 
 # Bot classes
 class GameNotFoundException(Exception):
@@ -4242,7 +4057,7 @@ class SSHConnectionManager:
             # Connect with credentials
             connect_kwargs = {'hostname': hostname,'port': 22,'username': SSH_USERNAME,'password': SSH_PASSWORD,'timeout': 30}
             # Run connection in thread to avoid blocking
-            await get_event_loop().run_in_executor(None, lambda: ssh_client.connect(**connect_kwargs))
+            await get_event_loop().run_in_executor(None, copy_context().run, lambda: ssh_client.connect(**connect_kwargs))
             # Store connection info
             self.connections[server_name] = {'client': ssh_client,'last_used': time.time(),'hostname': hostname}
             self.logger.info(f"SSH connection established to {server_name} ({hostname})")
@@ -4263,10 +4078,10 @@ class SSHConnectionManager:
         ssh_client = await self.get_connection(server_name)
         try:
             # Execute command in thread to avoid blocking
-            stdin, stdout, stderr = await get_event_loop().run_in_executor(None, ssh_client.exec_command, command)
+            stdin, stdout, stderr = await get_event_loop().run_in_executor(None, copy_context().run, ssh_client.exec_command, command)
             # Read output in thread
-            stdout_data = await get_event_loop().run_in_executor(None, stdout.read)
-            stderr_data = await get_event_loop().run_in_executor(None, stderr.read)
+            stdout_data = await get_event_loop().run_in_executor(None, copy_context().run, stdout.read)
+            stderr_data = await get_event_loop().run_in_executor(None, copy_context().run, stderr.read)
             return_code = stdout.channel.recv_exit_status()
             return {'stdout': stdout_data.decode('utf-8'),'stderr': stderr_data.decode('utf-8'),'return_code': return_code}
         except Exception as e:
@@ -4318,16 +4133,16 @@ async def cleanup_idle_db_pools():
         try:
             await sleep(1800)
         except Exception as e:
-            bot_logger.error(f"Error in cleanup_idle_db_pools: {e}")
+            CH.bot_logger.error(f"Error in cleanup_idle_db_pools: {e}")
             await sleep(300)
 
 # Stand-ins used when (call.*) runs from a timed message, where there is no chat message to build a Context from.
 # They act as the broadcaster so permission checks pass, and replies go through the normal send queue.
 class _FakeAuthor:
     def __init__(self):
-        self.name = CHANNEL_NAME
-        self.display_name = CHANNEL_NAME
-        self.id = CHANNEL_ID
+        self.name = CH.CHANNEL_NAME
+        self.display_name = CH.CHANNEL_NAME
+        self.id = CH.CHANNEL_ID
         self.moderator = True
         self.vip = True
         self.subscriber = True
@@ -4404,15 +4219,15 @@ def _build_command_args(callback, arg_str):
 
 async def _call_openai_chat(messages, model, log_prefix=""):
     try:
-        api_logger.debug(f"{log_prefix} Calling OpenAI Responses API")
-        resp = await openai_client.responses.create(model=model, input=messages)
+        CH.api_logger.debug(f"{log_prefix} Calling OpenAI Responses API")
+        resp = await CH.openai_client.responses.create(model=model, input=messages)
         text = getattr(resp, 'output_text', None)
         if text:
             return text
-        api_logger.error(f"{log_prefix} Responses API returned no output_text: {resp}")
+        CH.api_logger.error(f"{log_prefix} Responses API returned no output_text: {resp}")
         return None
     except Exception as e:
-        api_logger.error(f"{log_prefix} Error calling OpenAI Responses API: {e}")
+        CH.api_logger.error(f"{log_prefix} Error calling OpenAI Responses API: {e}")
         return None
 
 class TwitchBot(commands.AutoBot):
@@ -4437,7 +4252,7 @@ class TwitchBot(commands.AutoBot):
                 force_subscribe=force_subscribe,
                 **extra_options
             )
-        self.channel_name = CHANNEL_NAME
+        self.channel_name = CH.CHANNEL_NAME
         self.running_commands = set()
 
     async def component_before_invoke(self, ctx: commands.Context) -> None:
@@ -4467,115 +4282,25 @@ class TwitchBot(commands.AutoBot):
                 self.add_command(member)
                 registered += 1
             except Exception as reg_err:
-                bot_logger.error(
+                CH.bot_logger.error(
                     f"[COMMANDS] Failed to register {getattr(member, 'name', _attr_name)!r}: {reg_err}"
                 )
-        bot_logger.info(f"[COMMANDS] Registered {registered} AutoBot command(s) for TwitchIO 3.x")
+        CH.bot_logger.info(f"[COMMANDS] Registered {registered} AutoBot command(s) for TwitchIO 3.x")
 
     async def event_token_refreshed(self, payload: twitchio.TokenRefreshedPayload) -> None:
-        global CHANNEL_AUTH
-        if payload.user_id == str(CHANNEL_ID) or payload.user_id == str(BOT_ID):
-            CHANNEL_AUTH = payload.token
-            bot_logger.info(f"Token refreshed for user_id={payload.user_id}; CHANNEL_AUTH updated.")
+        pass
+        if payload.user_id == str(CH.CHANNEL_ID) or payload.user_id == str(BOT_ID):
+            CH.CHANNEL_AUTH = payload.token
+            CH.bot_logger.info(f"Token refreshed for user_id={payload.user_id}; CHANNEL_AUTH updated.")
 
-    async def chat_conduit_repair(self, force_reassociate=False):
-        # Compare Twitch's view of our conduit with TwitchIO's live sockets and fix what is wrong.
-        # Returns a short list of the problems found (empty when healthy).
-        problems = []
-        info = self.conduit_info
-        conduit_id = info.id
-        conduits = await twitch_app_list("eventsub/conduits")
-        if not conduit_id or not any(c["id"] == conduit_id for c in conduits):
-            problems.append("conduit missing")
-            bot_logger.error(f"[CHAT WATCHDOG] Conduit {conduit_id} no longer exists on Twitch. Creating a new one.")
-            old_sockets = list(info.websockets.values())
-            self._shard_ids = list(range(CHAT_SHARD_COUNT))
-            self._subbed = False
-            await self._generate_new_conduit()
-            for sock in old_sockets:
-                try:
-                    await sock.close(reassociate=False)
-                except Exception:
-                    pass
-            info._sockets.clear()
-            await self._associate_shards(list(range(info.shard_count)))
-            global CONDUIT_ID
-            CONDUIT_ID = info.id
-            bot_logger.info(f"[CHAT WATCHDOG] Chat restored on new conduit {info.id}")
-            return problems
-        # Shards must be enabled and attached to the websocket sessions this process holds
-        shards = await twitch_app_list("eventsub/conduits/shards", {"conduit_id": conduit_id})
-        shard_state = {str(sh["id"]): sh for sh in shards}
-        broken = []
-        for shard_id in range(info.shard_count or 0):
-            sh = shard_state.get(str(shard_id))
-            sock = info.websockets.get(str(shard_id))
-            transport = (sh or {}).get("transport") or {}
-            if (sh is None or sock is None or sh.get("status") != "enabled"
-                    or transport.get("method") != "websocket"
-                    or transport.get("session_id") != sock.session_id):
-                broken.append(shard_id)
-        if force_reassociate and not broken:
-            broken = list(range(info.shard_count or 0))
-        if broken:
-            problems.append(f"shards {broken}")
-            if await chat_ws_status() == 429:
-                raise RuntimeError("Twitch is rate limiting websocket connections from this IP (HTTP 429), not opening new shard sockets")
-            bot_logger.warning(f"[CHAT WATCHDOG] Re-associating chat shard(s) {broken} on conduit {conduit_id}")
-            await self._associate_shards(broken)
-        # The chat subscription must exist on this conduit and be enabled
-        subs = [s for s in await fetch_chat_subscriptions()
-                if str(s["condition"].get("broadcaster_user_id")) == str(CHANNEL_ID)]
-        own = [s for s in subs if s["transport"].get("conduit_id") == conduit_id]
-        healthy = [s for s in own if s.get("status") == "enabled"]
-        if not healthy:
-            problems.append("chat subscription missing")
-            bot_logger.warning("[CHAT WATCHDOG] Chat subscription missing or not enabled. Subscribing again.")
-            for sub in own:
-                await twitch_app_request("DELETE", "eventsub/subscriptions", {"id": sub["id"]})
-            result = await self.multi_subscribe(self._initial_subs)
-            bot_logger.info(f"[CHAT WATCHDOG] Re-subscribe finished with {len(result.errors)} error(s)")
-        await remove_foreign_chat_subscriptions(conduit_id)
-        if problems:
-            bot_logger.info(f"[CHAT WATCHDOG] Repair complete: {', '.join(problems)}")
-        return problems
 
-    async def chat_conduit_watchdog(self):
-        # Runs for the life of the process. Never gives up: failures back off and try again.
-        global chat_last_forced_repair
-        backoff = CHAT_BACKOFF_START
-        first_pass = True
-        while True:
-            try:
-                await sleep(5 if first_pass else CHAT_WATCHDOG_INTERVAL)
-                first_pass = False
-                force = False
-                now = time.monotonic()
-                if (stream_online and chat_last_received is not None
-                        and now - chat_last_received > CHAT_SILENCE_REPAIR_AFTER
-                        and now - chat_last_forced_repair > CHAT_FORCED_REPAIR_COOLDOWN):
-                    quiet = int((now - chat_last_received) / 60)
-                    bot_logger.warning(f"[CHAT WATCHDOG] Stream is live and no chat has arrived for {quiet} minute(s). Forcing chat re-association.")
-                    chat_last_forced_repair = now
-                    force = True
-                await self.chat_conduit_repair(force_reassociate=force)
-                backoff = CHAT_BACKOFF_START
-            except asyncioCancelledError:
-                raise
-            except Exception as e:
-                note = await chat_ws_failure_note() if "associate" in str(e) else ""
-                if "HTTP 429" in f"{e}{note}":
-                    backoff = max(backoff, CHAT_RATE_LIMIT_WAIT)
-                bot_logger.error(f"[CHAT WATCHDOG] Check failed: {type(e).__name__}: {e}{note}. Retrying in {backoff}s")
-                await sleep(backoff)
-                backoff = min(backoff * 2, CHAT_BACKOFF_MAX)
 
     async def event_ready(self):
         try:
             logged_in_as = self.user.name
         except Exception:
-            logged_in_as = BOT_USERNAME
-        bot_logger.info(f'Logged in as "{logged_in_as}"')
+            logged_in_as = CH.BOT_USERNAME
+        CH.bot_logger.info(f'Logged in as "{logged_in_as}"')
         await update_version_control()
         await load_media_settings()
         await load_song_request_cache()
@@ -4584,24 +4309,21 @@ class TwitchBot(commands.AutoBot):
         # Resume bot-owned personal timers that were still active in the DB.
         create_task(resume_active_pomos())
         # Chat conduit is owned by TwitchIO; record it and start the watchdog that keeps chat-in alive
-        global chat_ready_once, chat_last_received
-        chat_ready_once = True
-        chat_last_received = time.monotonic()
-        if not HOST_CONFIG:
-            await get_or_create_conduit(self)
-            looped_tasks["chat_conduit_watchdog"] = create_task(self.chat_conduit_watchdog())
+        pass
+        CH.chat_ready_once = True
+        CH.chat_last_received = time.monotonic()
         await load_automated_shoutout_tracking()
-        looped_tasks["check_stream_online"] = create_task(check_stream_online())
-        looped_tasks["periodic_stream_metadata_refresh"] = create_task(periodic_stream_metadata_refresh())
+        CH.looped_tasks["check_stream_online"] = create_task(check_stream_online())
+        CH.looped_tasks["periodic_stream_metadata_refresh"] = create_task(periodic_stream_metadata_refresh())
         create_task(known_users())
         create_task(channel_point_rewards())
-        looped_tasks["twitch_token_refresh"] = create_task(twitch_token_refresh())
-        looped_tasks["twitch_eventsub"] = create_task(twitch_eventsub())
-        looped_tasks["twitch_irc_presence"] = create_task(twitch_irc_presence())
-        if CUSTOM_MODE:
+        CH.looped_tasks["twitch_token_refresh"] = create_task(twitch_token_refresh())
+        CH.looped_tasks["twitch_eventsub"] = create_task(twitch_eventsub())
+        CH.looped_tasks["twitch_irc_presence"] = create_task(twitch_irc_presence())
+        if CH.CUSTOM_MODE:
             specter_irc_token = None
             try:
-                async with await mysql_handler.get_connection(db_name="website") as _conn:
+                async with await CH.mysql_handler.get_connection(db_name="website") as _conn:
                     async with _conn.cursor(DictCursor) as _cur:
                         await _cur.execute(
                             "SELECT twitch_access_token FROM twitch_bot_access WHERE twitch_user_id = %s LIMIT 1",
@@ -4611,86 +4333,86 @@ class TwitchBot(commands.AutoBot):
                         if _row:
                             specter_irc_token = _row.get("twitch_access_token")
             except Exception as _e:
-                system_logger.error(f"Failed to fetch Specter IRC token from DB: {_e}")
+                CH.system_logger.error(f"Failed to fetch Specter IRC token from DB: {_e}")
             if specter_irc_token:
                 # No token passed: the presence loop re-reads the Specter token on every reconnect, so a rotated token is picked up
-                looped_tasks["twitch_irc_presence_specter"] = create_task(
+                CH.looped_tasks["twitch_irc_presence_specter"] = create_task(
                     twitch_irc_presence(override_nick="botofthespecter")
                 )
             else:
-                system_logger.warning("No Specter IRC token found in DB; skipping secondary IRC presence")
-        looped_tasks["specter_websocket"] = create_task(specter_websocket())
-        looped_tasks["connect_to_integrations"] = create_task(connect_to_integrations())
-        looped_tasks["midnight"] = create_task(midnight())
+                CH.system_logger.warning("No Specter IRC token found in DB; skipping secondary IRC presence")
+        CH.looped_tasks["specter_websocket"] = create_task(specter_websocket())
+        CH.looped_tasks["connect_to_integrations"] = create_task(connect_to_integrations())
+        CH.looped_tasks["midnight"] = create_task(midnight())
         # Pick up a subathon that was running before the restart (exits straight away when none is)
         start_looped_task("subathon_countdown", subathon_countdown)
-        looped_tasks["shoutout_worker"] = create_task(shoutout_worker())
-        looped_tasks["periodic_watch_time_update"] = create_task(periodic_watch_time_update())
-        looped_tasks["pet_low_stat_watch"] = create_task(pet_low_stat_watch())
-        looped_tasks["check_song_requests"] = create_task(check_song_requests())
-        looped_tasks["cleanup_idle_db_pools"] = create_task(cleanup_idle_db_pools())
-        looped_tasks["cleanup_gift_sub_tracking"] = create_task(cleanup_gift_sub_tracking())
-        looped_tasks["cleanup_expired_shoutouts"] = create_task(cleanup_expired_shoutouts())
+        CH.looped_tasks["shoutout_worker"] = create_task(shoutout_worker())
+        CH.looped_tasks["periodic_watch_time_update"] = create_task(periodic_watch_time_update())
+        CH.looped_tasks["pet_low_stat_watch"] = create_task(pet_low_stat_watch())
+        CH.looped_tasks["check_song_requests"] = create_task(check_song_requests())
+        CH.looped_tasks["cleanup_idle_db_pools"] = create_task(cleanup_idle_db_pools())
+        CH.looped_tasks["cleanup_gift_sub_tracking"] = create_task(cleanup_gift_sub_tracking())
+        CH.looped_tasks["cleanup_expired_shoutouts"] = create_task(cleanup_expired_shoutouts())
         # Generic _MODULE_CLASSES loader: instantiate any custom module that claims this channel
-        global _channel_modules, _shared_http_session
-        _channel_modules = []
-        if _shared_http_session is None:
-            _shared_http_session = httpClientSession()
-        for cls in _MODULE_CLASSES:
+        pass
+        CH._channel_modules = []
+        if CH._shared_http_session is None:
+            CH._shared_http_session = httpClientSession()
+        for cls in CH._MODULE_CLASSES:
             if not callable(getattr(cls, 'claims_channel', None)):
                 continue
             try:
-                if not cls.claims_channel(CHANNEL_NAME):
+                if not cls.claims_channel(CH.CHANNEL_NAME):
                     continue
                 module_instance = cls(
-                    mysql_handler=mysql_handler,
-                    http_session=_shared_http_session,
-                    chat_logger=chat_logger,
+                    mysql_handler=CH.mysql_handler,
+                    http_session=CH._shared_http_session,
+                    chat_logger=CH.chat_logger,
                 )
                 if hasattr(module_instance, 'ensure_tables'):
                     await module_instance.ensure_tables()
-                bot_logger.info(f"[module] {cls.__name__} loaded for channel '{CHANNEL_NAME}'.")
-                _channel_modules.append(module_instance)
+                CH.bot_logger.info(f"[module] {cls.__name__} loaded for channel '{CH.CHANNEL_NAME}'.")
+                CH._channel_modules.append(module_instance)
             except Exception as _mod_err:
-                bot_logger.error(f"[module] {cls.__name__} failed to load: {_mod_err}")
-        if _channel_modules:
-            looped_tasks["module_ready_dispatch"] = create_task(dispatch_module_event(
+                CH.bot_logger.error(f"[module] {cls.__name__} failed to load: {_mod_err}")
+        if CH._channel_modules:
+            CH.looped_tasks["module_ready_dispatch"] = create_task(dispatch_module_event(
                 "ready",
-                broadcaster_id=CHANNEL_ID,
+                broadcaster_id=CH.CHANNEL_ID,
                 irc_presence=twitch_irc_presence,
-                get_stream_started_at=lambda: stream_session_started_at,
+                get_stream_started_at=lambda: CH.stream_session_started_at,
             ))
         # Optional module-level ready helpers on the opt-in loaded package only.
         try:
-            _mod_pkg = _loaded_custom_module
+            _mod_pkg = CH._loaded_custom_module
             if _mod_pkg is not None:
                 _hh_is = getattr(_mod_pkg, 'is_hedgehogobrien_channel', None)
                 if not callable(_hh_is):
                     _hh_cls = getattr(_mod_pkg, 'HedgehogOBrienModule', None)
                     _hh_is = getattr(_hh_cls, 'claims_channel', None) if _hh_cls is not None else None
-                if callable(_hh_is) and _hh_is(CHANNEL_NAME):
+                if callable(_hh_is) and _hh_is(CH.CHANNEL_NAME):
                     _hh_ensure = getattr(_mod_pkg, 'ensure_tables', None)
                     _hh_ready = getattr(_mod_pkg, 'handle_ready', None)
                     if callable(_hh_ensure):
-                        await _hh_ensure(mysql_handler)
-                        bot_logger.info("[module] Package-level ensure_tables completed.")
+                        await _hh_ensure(CH.mysql_handler)
+                        CH.bot_logger.info("[module] Package-level ensure_tables completed.")
                     if callable(_hh_ready):
                         create_task(_hh_ready(
-                            broadcaster_id=CHANNEL_ID,
-                            mysql_handler=mysql_handler,
-                            http_session=_shared_http_session,
-                            chat_logger=chat_logger,
+                            broadcaster_id=CH.CHANNEL_ID,
+                            mysql_handler=CH.mysql_handler,
+                            http_session=CH._shared_http_session,
+                            chat_logger=CH.chat_logger,
                             irc_presence=twitch_irc_presence,
-                            get_stream_started_at=lambda: stream_session_started_at,
+                            get_stream_started_at=lambda: CH.stream_session_started_at,
                         ))
         except Exception as _hh_err:
-            bot_logger.error(f"[module] Package ready path failed (non-fatal): {_hh_err}")
+            CH.bot_logger.error(f"[module] Package ready path failed (non-fatal): {_hh_err}")
         ready_wait_started = time_right_now()
-        while not websocket_connected and (time_right_now() - ready_wait_started).total_seconds() < 8:
+        while not CH.websocket_connected and (time_right_now() - ready_wait_started).total_seconds() < 8:
             await sleep(0.25)
         # After a host restart every channel reloads, so only say hello when the streamer just joined
-        if not HOST_CONFIG or HOST_CONFIG.get("announce"):
-            await send_chat_message(f"SpecterSystems connected and ready! Running V{VERSION} {SYSTEM}")
+        if CH.HOST_CONFIG.get("announce"):
+            await send_chat_message(f"SpecterSystems connected and ready! Running V{VERSION} {CH.SYSTEM}")
 
     # Errors
     async def event_command_error(self, payload: commands.CommandErrorPayload) -> None:
@@ -4699,46 +4421,46 @@ class TwitchBot(commands.AutoBot):
         command = ctx.message.text.split()[0][1:]
         if isinstance(error, commands.CommandOnCooldown):
             retry_after = max(1, math.ceil(error.remaining))
-            bot_logger.info(f"[COOLDOWN] Command: '{command}' is on cooldown for {retry_after} seconds.")
+            CH.bot_logger.info(f"[COOLDOWN] Command: '{command}' is on cooldown for {retry_after} seconds.")
             message = f"Command '{command}' is on cooldown. Try again in {retry_after} seconds."
             await send_chat_message(message)
         elif isinstance(error, commands.CommandNotFound):
             # Check if the command is a custom command
             connection = None
             try:
-                connection = await mysql_handler.get_connection()
+                connection = await CH.mysql_handler.get_connection()
                 async with connection.cursor(DictCursor) as cursor:
                     await cursor.execute('SELECT * FROM custom_commands WHERE command = %s', (command,))
                     result = await cursor.fetchone()
                     if result:
-                        bot_logger.debug(f"[CUSTOM COMMAND] Command '{command}' exists in the database. Ignoring error.")
+                        CH.bot_logger.debug(f"[CUSTOM COMMAND] Command '{command}' exists in the database. Ignoring error.")
                         return
                     await cursor.execute('SELECT * FROM custom_user_commands WHERE command = %s', (command,))
                     result = await cursor.fetchone()
                     if result:
-                        bot_logger.debug(f"[CUSTOM USER COMMAND] Command '{command}' exists in the database. Ignoring error.")
+                        CH.bot_logger.debug(f"[CUSTOM USER COMMAND] Command '{command}' exists in the database. Ignoring error.")
                         return
             finally:
                 if connection:
                     await connection.release()
-            bot_logger.error(f"Command '{command}' was not found in the bot or custom commands.")
+            CH.bot_logger.error(f"Command '{command}' was not found in the bot or custom commands.")
         else:
-            bot_logger.error(f"Command: '{command}', Error: {type(error).__name__}, Details: {error}")
+            CH.bot_logger.error(f"Command: '{command}', Error: {type(error).__name__}, Details: {error}")
 
     # Function to check all messages and push out a custom command.
     async def event_message(self, message):
-        global CHANNEL_NAME, CHANNEL_ID, chat_last_received
+        pass
         # Chat for another channel can reach this process if a conduit is ever shared. Never act on it.
         message_room = getattr(message, 'broadcaster', None)
-        if message_room is not None and str(message_room.id) != str(CHANNEL_ID):
-            bot_logger.warning(f"[CHAT] Ignored a message for another channel (room {message_room.id})")
+        if message_room is not None and str(message_room.id) != str(CH.CHANNEL_ID):
+            CH.bot_logger.warning(f"[CHAT] Ignored a message for another channel (room {message_room.id})")
             return
-        chat_last_received = time.monotonic()
+        CH.chat_last_received = time.monotonic()
         # In v3 EventSub, source_broadcaster is set when a message was forwarded via shared chat (originated from a different channel). Ignore such messages.
-        if message.source_broadcaster is not None and message.source_broadcaster.id != str(CHANNEL_ID):
+        if message.source_broadcaster is not None and message.source_broadcaster.id != str(CH.CHANNEL_ID):
             return
-        chat_history_logger.info(f"Chat message from {message.chatter.name}: {message.text}")
-        async with await mysql_handler.get_connection() as connection, connection.cursor(DictCursor) as cursor:
+        CH.chat_history_logger.info(f"Chat message from {message.chatter.name}: {message.text}")
+        async with await CH.mysql_handler.get_connection() as connection, connection.cursor(DictCursor) as cursor:
             await cursor.execute("INSERT INTO chat_history (author, message) VALUES (%s, %s)", (message.chatter.name, message.text))
             await connection.commit()
             messageAuthor = ""
@@ -4776,9 +4498,9 @@ class TwitchBot(commands.AutoBot):
                             'emotes': emotes_str,
                         }
                         await relay_chat_overlay(chat_payload)
-                        websocket_logger.debug(f"[CHAT OVERLAY] CHAT_MESSAGE relayed for {chat_payload['username']}: {chat_payload['message'][:60]}")
+                        CH.websocket_logger.debug(f"[CHAT OVERLAY] CHAT_MESSAGE relayed for {chat_payload['username']}: {chat_payload['message'][:60]}")
                 except Exception as chat_relay_err:
-                    websocket_logger.error(f"[CHAT OVERLAY] CHAT_MESSAGE relay error: {chat_relay_err}")
+                    CH.websocket_logger.error(f"[CHAT OVERLAY] CHAT_MESSAGE relay error: {chat_relay_err}")
                 # Command handling skips the bot. The overlay relay above still runs.
                 if message.chatter.id == str(BOT_ID):
                     return
@@ -4797,7 +4519,7 @@ class TwitchBot(commands.AutoBot):
                 messageAuthorID = message.chatter.id if message.chatter else ""
                 AuthorMessage = str(message.text) if message.text else ""
                 # Module chat hooks (bingo first, chat counters, etc.) before command processing
-                if _channel_modules and messageAuthor:
+                if CH._channel_modules and messageAuthor:
                     try:
                         _is_vip = bool(getattr(message.chatter, 'vip', False) or getattr(message.chatter, 'is_vip', False))
                         safe_create_task(dispatch_module_event(
@@ -4805,10 +4527,10 @@ class TwitchBot(commands.AutoBot):
                             username=messageAuthor,
                             message=message.text or '',
                             is_vip=_is_vip,
-                            broadcaster_id=CHANNEL_ID,
+                            broadcaster_id=CH.CHANNEL_ID,
                         ))
                     except Exception as _mod_chat_err:
-                        bot_logger.debug(f"[MODULE DISPATCH] chat_message prep error: {_mod_chat_err}")
+                        CH.bot_logger.debug(f"[MODULE DISPATCH] chat_message prep error: {_mod_chat_err}")
                 # TwitchIO 3.x: process_commands (2.x was handle_commands)
                 await self.process_commands(message)
                 _pet_display = (getattr(message.chatter, "display_name", None) or messageAuthor) if message.chatter else messageAuthor
@@ -4818,7 +4540,7 @@ class TwitchBot(commands.AutoBot):
                 if spam_pattern:  # Check if spam_pattern is not empty
                     for pattern in spam_pattern:
                         if pattern.search(messageContent):
-                            bot_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
+                            CH.bot_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
                             create_task(ban_user(messageAuthor, messageAuthorID))
                             bannedUser = messageAuthor
                             return
@@ -4828,8 +4550,8 @@ class TwitchBot(commands.AutoBot):
                     command = command_parts[0][1:]  # Extract the command without '!'
                     arg = command_parts[1] if len(command_parts) > 1 else None
                     safe_create_task(pet_try_command_trigger(command, _pet_display))
-                    if command in builtin_commands or command in mod_commands or command in builtin_aliases:
-                        chat_logger.info(f"{messageAuthor} used a built-in command called: {command}")
+                    if command in CH.builtin_commands or command in CH.mod_commands or command in CH.builtin_aliases:
+                        CH.chat_logger.info(f"{messageAuthor} used a built-in command called: {command}")
                         return  # It's a built-in command or alias, do nothing more
                     # Check if the command exists in the database and respond
                     await cursor.execute("SELECT timezone FROM profile")
@@ -4837,10 +4559,10 @@ class TwitchBot(commands.AutoBot):
                     if tz_result and tz_result.get("timezone"):
                         timezone = tz_result.get("timezone")
                         tz = resolve_profile_timezone(timezone)
-                        chat_logger.info(f"TZ: {tz} | Timezone: {timezone}")
+                        CH.chat_logger.info(f"TZ: {tz} | Timezone: {timezone}")
                     else:
                         tz = set_timezone.UTC
-                        chat_logger.info("Timezone not set, defaulting to UTC")
+                        CH.chat_logger.info("Timezone not set, defaulting to UTC")
                     # cooldown_bucket may be absent until dashboard schema migration runs
                     try:
                         await cursor.execute('SELECT response, status, cooldown, cooldown_bucket, permission FROM custom_commands WHERE command = %s', (command,))
@@ -4857,7 +4579,7 @@ class TwitchBot(commands.AutoBot):
                                 await cursor.execute('SELECT command, response, status, cooldown, permission FROM custom_commands WHERE FIND_IN_SET(%s, aliases) LIMIT 1', (command,))
                             alias_result = await cursor.fetchone()
                         except Exception as alias_lookup_err:
-                            chat_logger.warning(f"Alias lookup failed for '{command}' (aliases column may be missing): {alias_lookup_err}")
+                            CH.chat_logger.warning(f"Alias lookup failed for '{command}' (aliases column may be missing): {alias_lookup_err}")
                             alias_result = None
                         if alias_result:
                             command = alias_result.get("command")  # redirect to canonical command (true alias)
@@ -4873,7 +4595,7 @@ class TwitchBot(commands.AutoBot):
                         if cc_status == 'Enabled':
                             # Check if user has permission to use the command
                             if not await command_permissions(cc_permission, message.chatter):
-                                chat_logger.info(f"{messageAuthor} tried to use command {command} but doesn't have {cc_permission} permission.")
+                                CH.chat_logger.info(f"{messageAuthor} tried to use command {command} but doesn't have {cc_permission} permission.")
                                 return
                             # Check cooldown (bucket from dashboard: default=global, user=per-user, mod)
                             bucket_key = await resolve_cooldown_bucket_key(cooldown_bucket, message.chatter)
@@ -4898,7 +4620,7 @@ class TwitchBot(commands.AutoBot):
                             if pending_call:
                                 await self.call_command(pending_call[0], message, pending_call[1])
                         else:
-                            chat_logger.info(f"{command} not ran because it's disabled.")
+                            CH.chat_logger.info(f"{command} not ran because it's disabled.")
                     else:
                         # Check if the command is a custom user command
                         await cursor.execute('SELECT response, status, cooldown, user_id FROM custom_user_commands WHERE command = %s', (command,))
@@ -4916,68 +4638,68 @@ class TwitchBot(commands.AutoBot):
                                     add_usage(command, 'global', 'default')
                                     await send_chat_message(response)
                         else:
-                            chat_logger.info(f"Custom command '{command}' not found.")
+                            CH.chat_logger.info(f"Custom command '{command}' not found.")
                 # Custom channel module commands (Jester / bureau / etc.)
-                await dispatch_module_command(message=AuthorMessage, username=messageAuthor, broadcaster_id=CHANNEL_ID)
+                await dispatch_module_command(message=AuthorMessage, username=messageAuthor, broadcaster_id=CH.CHANNEL_ID)
                 # Optional package-level bureau helpers when opt-in package exposes them
-                _mod_pkg = _loaded_custom_module
+                _mod_pkg = CH._loaded_custom_module
                 _hh_is = getattr(_mod_pkg, 'is_hedgehogobrien_channel', None) if _mod_pkg is not None else None
                 if not callable(_hh_is) and _mod_pkg is not None:
                     _hh_cls = getattr(_mod_pkg, 'HedgehogOBrienModule', None)
                     _hh_is = getattr(_hh_cls, 'claims_channel', None) if _hh_cls is not None else None
                 _hh_is_cmd = getattr(_mod_pkg, 'is_bureau_command', None) if _mod_pkg is not None else None
-                if _mod_pkg is not None and callable(_hh_is) and _hh_is(CHANNEL_NAME) and callable(_hh_is_cmd) and _hh_is_cmd(messageContent):
+                if _mod_pkg is not None and callable(_hh_is) and _hh_is(CH.CHANNEL_NAME) and callable(_hh_is_cmd) and _hh_is_cmd(messageContent):
                     async def _hh_send(msg):
                         _send = getattr(_mod_pkg, 'send_module_message', None)
                         if callable(_send):
                             await _send(
                                 message=msg,
-                                broadcaster_id=CHANNEL_ID,
-                                mysql_handler=mysql_handler,
-                                http_session=_shared_http_session,
-                                chat_logger=chat_logger,
+                                broadcaster_id=CH.CHANNEL_ID,
+                                mysql_handler=CH.mysql_handler,
+                                http_session=CH._shared_http_session,
+                                chat_logger=CH.chat_logger,
                             )
                     _hh_bureau = getattr(_mod_pkg, 'handle_bureau_command', None)
                     if callable(_hh_bureau):
                         await _hh_bureau(
                             command=AuthorMessage,
                             username=messageAuthor,
-                            mysql_handler=mysql_handler,
+                            mysql_handler=CH.mysql_handler,
                             send_message=_hh_send,
-                            chat_logger=chat_logger,
+                            chat_logger=CH.chat_logger,
                         )
                 # Handle AI responses (bot-home helpers soft-loaded only when needed)
                 _bots_home = _get_botofthespecter_home_helpers()
-                if _bots_home is not None and _bots_home.is_bot_home_channel(CHANNEL_NAME, BOT_HOME_CHANNEL_NAME):
+                if _bots_home is not None and _bots_home.is_bot_home_channel(CH.CHANNEL_NAME, BOT_HOME_CHANNEL_NAME):
                     ai_text = await _bots_home.handle_bot_home_channel_ai(
-                        bot_nick=BOT_USERNAME,
+                        bot_nick=CH.BOT_USERNAME,
                         original_message=AuthorMessage,
                         normalized_message=messageContent,
                         user_id=messageAuthorID,
                         author_name=messageAuthor,
                         bot_home_channel_name=BOT_HOME_CHANNEL_NAME,
-                        openai_client=openai_client,
+                        openai_client=CH.openai_client,
                         get_remote_instruction_messages=get_remote_instruction_messages,
-                        api_logger=api_logger,
+                        api_logger=CH.api_logger,
                         bot_home_ai_history_dir=BOT_HOME_AI_HISTORY_DIR,
                         max_chat_message_length=MAX_CHAT_MESSAGE_LENGTH,
                     )
                     if ai_text:
                         await self.send_ai_response(ai_text, messageAuthor)
-                elif f'@{BOT_USERNAME.lower()}' in str(message.text).lower():
+                elif f'@{CH.BOT_USERNAME.lower()}' in str(message.text).lower():
                     # Ignore messages from the bot itself to prevent self-responses
-                    if message.chatter.name.lower() == BOT_USERNAME.lower():
-                        chat_logger.info(f"Ignoring AI mention from bot itself")
+                    if message.chatter.name.lower() == CH.BOT_USERNAME.lower():
+                        CH.chat_logger.info(f"Ignoring AI mention from bot itself")
                         return
                     # In CUSTOM or SELF mode, the bot may be the streamer's account, so @streamer mentions are for the streamer, not the bot AI
-                    if (CUSTOM_MODE or SELF_MODE) and BOT_USERNAME.lower() == CHANNEL_NAME.lower():
-                        chat_logger.info(f"Ignoring AI mention of channel name in CUSTOM/SELF mode")
+                    if (CH.CUSTOM_MODE or CH.SELF_MODE) and CH.BOT_USERNAME.lower() == CH.CHANNEL_NAME.lower():
+                        CH.chat_logger.info(f"Ignoring AI mention of channel name in CUSTOM/SELF mode")
                         return
                     # Ignore messages from the channel owner in SELF mode
-                    if message.chatter.name.lower() == CHANNEL_NAME.lower():
-                        chat_logger.info(f"Ignoring AI mention from channel owner in SELF mode")
+                    if message.chatter.name.lower() == CH.CHANNEL_NAME.lower():
+                        CH.chat_logger.info(f"Ignoring AI mention from channel owner in SELF mode")
                         return
-                    user_message = str(message.text).lower().replace(f'@{BOT_USERNAME.lower()}', '').strip()
+                    user_message = str(message.text).lower().replace(f'@{CH.BOT_USERNAME.lower()}', '').strip()
                     if not user_message:
                         await send_chat_message(f'Hello, {message.chatter.name}!')
                     else:
@@ -4990,7 +4712,7 @@ class TwitchBot(commands.AutoBot):
                     contains_blacklisted_link = await match_domain_or_link(AuthorMessage, blacklisted_links)
                     if contains_blacklisted_link:
                         deleted = await delete_chat_message(getattr(message, 'id', None))
-                        chat_logger.info(f"{'Deleted' if deleted else 'Could not delete'} message from {messageAuthor} containing a blacklisted URL: {AuthorMessage}")
+                        CH.chat_logger.info(f"{'Deleted' if deleted else 'Could not delete'} message from {messageAuthor} containing a blacklisted URL: {AuthorMessage}")
                         await send_chat_message(f"Code Red! Link escapee! Mods have been alerted and are on the hunt for the missing URL.")
                         return
                     # Now check if URL blocking is enabled
@@ -4999,8 +4721,8 @@ class TwitchBot(commands.AutoBot):
                     url_blocking = result.get("url_blocking") == 'True' if result else False
                     if url_blocking:
                         # Permitted users, mods and the broadcaster can post links
-                        if (messageAuthor.lower() in permitted_users and time.time() < permitted_users[messageAuthor.lower()]) or await command_permissions("mod", message.chatter):
-                            chat_logger.info(f"URL found in message from {messageAuthor}, allowed due to permit or mod/streamer privilege.")
+                        if (messageAuthor.lower() in CH.permitted_users and time.time() < CH.permitted_users[messageAuthor.lower()]) or await command_permissions("mod", message.chatter):
+                            CH.chat_logger.info(f"URL found in message from {messageAuthor}, allowed due to permit or mod/streamer privilege.")
                         else:
                             # Fetch whitelist (regex patterns, same as beta)
                             await cursor.execute('SELECT link FROM link_whitelist')
@@ -5009,13 +4731,13 @@ class TwitchBot(commands.AutoBot):
                             # Every link has to be allowed - one Twitch or whitelisted link no longer lets other links through
                             if not await message_links_whitelisted(AuthorMessage, whitelisted_patterns):
                                 deleted = await delete_chat_message(getattr(message, 'id', None))
-                                chat_logger.info(f"{'Deleted' if deleted else 'Could not delete'} message from {messageAuthor} containing a URL: {AuthorMessage}")
+                                CH.chat_logger.info(f"{'Deleted' if deleted else 'Could not delete'} message from {messageAuthor} containing a URL: {AuthorMessage}")
                                 await send_chat_message(f"{messageAuthor}, whoa there! We appreciate you sharing, but links aren't allowed in chat without a mod's okay.")
                                 return
                             else:
-                                chat_logger.info(f"URL found in message from {messageAuthor}, not deleted due to being whitelisted or a Twitch link.")
+                                CH.chat_logger.info(f"URL found in message from {messageAuthor}, not deleted due to being whitelisted or a Twitch link.")
                     else:
-                        chat_logger.info(f"URL found in message from {messageAuthor}, but URL blocking is disabled.")
+                        CH.chat_logger.info(f"URL found in message from {messageAuthor}, but URL blocking is disabled.")
                 else:
                     pass
                 if _early_content and not _early_content.startswith('!'):
@@ -5024,7 +4746,7 @@ class TwitchBot(commands.AutoBot):
                 if isinstance(e, AttributeError) and "NoneType" in str(e):
                     pass
                 else:
-                    bot_logger.error(f"An error occurred in event_message: {e}")
+                    CH.bot_logger.error(f"An error occurred in event_message: {e}")
             finally:
                 # Run the message counting / welcome / points / grouping flow for this message. Done in `finally` so it still runs after early returns from spam, command, or URL handling.
                 try:
@@ -5038,26 +4760,26 @@ class TwitchBot(commands.AutoBot):
                             messageAuthor, messageAuthorID, bannedUser, messageContent, user_display_name=_pet_user
                         )
                 except Exception as _mc_err:
-                    bot_logger.error(f"message_counting_and_welcome_messages failed: {_mc_err}")
+                    CH.bot_logger.error(f"message_counting_and_welcome_messages failed: {_mc_err}")
 
     async def message_counting_and_welcome_messages(self, messageAuthor, messageAuthorID, bannedUser, messageContent="", user_display_name=None):
-        global stream_online
+        pass
         if messageAuthor in [bannedUser, None, ""]:
-            chat_logger.info(f"Blocked message from {messageAuthor} - banned or invalid.")
+            CH.chat_logger.info(f"Blocked message from {messageAuthor} - banned or invalid.")
             return
-        if messageAuthor.lower() in IGNORED_WELCOME_USERNAMES:
+        if messageAuthor.lower() in CH.IGNORED_WELCOME_USERNAMES:
             # Skip message counting and welcome message for the bot itself
             return
         send_shoutout = False
         shoutout_message = None
         connection = None
         try:
-            connection = await mysql_handler.get_connection()
+            connection = await CH.mysql_handler.get_connection()
             async with connection.cursor(DictCursor) as cursor:
                 # Check user level
                 is_vip = await is_user_vip(messageAuthorID)
                 is_mod = await is_user_mod(messageAuthorID)
-                is_broadcaster = messageAuthor.lower() == CHANNEL_NAME.lower()
+                is_broadcaster = messageAuthor.lower() == CH.CHANNEL_NAME.lower()
                 user_level = 'broadcaster' if is_broadcaster else 'mod' if is_mod else 'vip' if is_vip else 'normal'
                 # Update message count
                 await cursor.execute(
@@ -5096,7 +4818,7 @@ class TwitchBot(commands.AutoBot):
                             (messageAuthor, "True")
                         )
                         await connection.commit()
-                        chat_logger.info(f"Added new user to seen_users: {messageAuthor}")
+                        CH.chat_logger.info(f"Added new user to seen_users: {messageAuthor}")
                 # Update last_seen and set first_seen if null
                 if not creator_first_visit:
                     seen_username = user_data.get("username") if user_data else messageAuthor
@@ -5106,7 +4828,7 @@ class TwitchBot(commands.AutoBot):
                 await cursor.execute('SELECT * FROM streamer_preferences WHERE id = 1')
                 preferences = await cursor.fetchone()
                 if not preferences:
-                    chat_logger.warning(f"No streamer preferences found, using defaults")
+                    CH.chat_logger.warning(f"No streamer preferences found, using defaults")
                     # Set default values
                     send_welcome_messages = 1
                     new_default_welcome_message = "(user) is new to the community, let's give them a warm welcome!"
@@ -5127,7 +4849,7 @@ class TwitchBot(commands.AutoBot):
                     return message.replace("(user)", username)
                 # First-chat only when online and message is not a command (beta parity for modules)
                 is_command_message = bool(messageContent and messageContent.strip().startswith('!'))
-                if not already_seen_today and stream_online and not is_command_message:
+                if not already_seen_today and CH.stream_online and not is_command_message:
                     if creator_first_visit:
                         await record_and_welcome_bot_creator(cursor, connection, messageAuthor)
                     await cursor.execute(
@@ -5135,18 +4857,18 @@ class TwitchBot(commands.AutoBot):
                         (messageAuthorID, messageAuthor)
                     )
                     await connection.commit()
-                    chat_logger.info(f"Marked {messageAuthor} as seen today.")
+                    CH.chat_logger.info(f"Marked {messageAuthor} as seen today.")
                     # Modules may intercept first chat (same as beta interceptable FIRST_CHAT)
                     _module_handled = await websocket_notice(
                         event="FIRST_CHAT",
                         user=messageAuthor,
-                        additional_data={"channel_name": CHANNEL_NAME, "username": messageAuthor},
+                        additional_data={"channel_name": CH.CHANNEL_NAME, "username": messageAuthor},
                         interceptable=True,
                     )
                     try:
                         safe_create_task(pet_try_event_trigger("first_chat", user_display_name or messageAuthor, personalized=True))
                     except Exception as pet_err:
-                        chat_logger.error(f"Pet first_chat trigger failed for {messageAuthor}: {pet_err}")
+                        CH.chat_logger.error(f"Pet first_chat trigger failed for {messageAuthor}: {pet_err}")
                     if _module_handled:
                         await send_birthday_wish(cursor, messageAuthorID, messageAuthor)
                         create_task(self.safe_walkon(messageAuthor, messageAuthorID))
@@ -5184,18 +4906,18 @@ class TwitchBot(commands.AutoBot):
                             await send_chat_message(message_to_send)
                         if send_shoutout and shoutout_message:
                             await add_shoutout(user_to_shoutout, user_id, is_automated=True, shoutout_message=shoutout_message, source="welcome_message")
-                        chat_logger.info(f"Sent welcome message to {messageAuthor}")
+                        CH.chat_logger.info(f"Sent welcome message to {messageAuthor}")
                     # Birthday wish is its own message, so it goes out even when welcome messages are off
                     await send_birthday_wish(cursor, messageAuthorID, messageAuthor)
                     create_task(self.safe_walkon(messageAuthor, messageAuthorID))
-                elif not already_seen_today and stream_online and is_command_message:
-                    chat_logger.info(f"{messageAuthor} sent a command as their first message; deferring 'seen' until a non-command message.")
-                elif not stream_online:
+                elif not already_seen_today and CH.stream_online and is_command_message:
+                    CH.chat_logger.info(f"{messageAuthor} sent a command as their first message; deferring 'seen' until a non-command message.")
+                elif not CH.stream_online:
                     return
                 elif already_seen_today:
                     return
         except Exception as e:
-            chat_logger.error(f"Error in message_counting for {messageAuthor}: {e}")
+            CH.chat_logger.error(f"Error in message_counting for {messageAuthor}: {e}")
         finally:
             # Release this per-message connection (it was never handed back, so every chat line leaked one)
             if connection:
@@ -5211,14 +4933,14 @@ class TwitchBot(commands.AutoBot):
         try:
             # user_id is passed through so the migrated walkon path can look up the file in the walkons table (keyed by twitch_user_id).
             await websocket_notice(event="WALKON", user=user, user_id=user_id)
-            chat_logger.info(f"Sent WALKON notice for {user}")
+            CH.chat_logger.info(f"Sent WALKON notice for {user}")
         except Exception as e:
-            chat_logger.error(f"Failed to send WALKON for {user}: {e}")
+            CH.chat_logger.error(f"Failed to send WALKON for {user}: {e}")
 
     async def is_managed_bot_command(self, cursor, command):
         if not command:
             return False
-        if command in builtin_commands or command in mod_commands or command in builtin_aliases:
+        if command in CH.builtin_commands or command in CH.mod_commands or command in CH.builtin_aliases:
             return True
         await cursor.execute('SELECT 1 FROM custom_commands WHERE command = %s LIMIT 1', (command,))
         custom_result = await cursor.fetchone()
@@ -5263,7 +4985,7 @@ class TwitchBot(commands.AutoBot):
         return command in selected_commands_set
 
     async def should_block_first_message_command(self, messageAuthor, messageAuthorID, messageContent="", message_chatter=None):
-        global stream_online
+        pass
         if not messageContent or not messageContent.startswith('!'):
             return False
         command_parts = messageContent.strip().split()
@@ -5272,20 +4994,20 @@ class TwitchBot(commands.AutoBot):
         command = command_parts[0][1:].strip().lower()
         if not command:
             return False
-        if not stream_online:
+        if not CH.stream_online:
             return False
         try:
             if message_chatter and (
                 getattr(message_chatter, 'is_mod', False)
                 or getattr(message_chatter, 'moderator', False)
                 or getattr(message_chatter, 'broadcaster', False)
-                or (getattr(message_chatter, 'name', '') or "").lower() == (CHANNEL_NAME or "").lower()
+                or (getattr(message_chatter, 'name', '') or "").lower() == (CH.CHANNEL_NAME or "").lower()
                 or (getattr(message_chatter, 'name', '') or "").lower() == (bot_owner or "").lower()
             ):
                 return False
-            if messageAuthor and messageAuthor.lower() == CHANNEL_NAME.lower():
+            if messageAuthor and messageAuthor.lower() == CH.CHANNEL_NAME.lower():
                 return False
-            async with await mysql_handler.get_connection() as connection:
+            async with await CH.mysql_handler.get_connection() as connection:
                 async with connection.cursor(DictCursor) as cursor:
                     if not await self.is_first_message_command_blocked_by_settings(cursor, command):
                         return False
@@ -5295,11 +5017,11 @@ class TwitchBot(commands.AutoBot):
                         await send_chat_message("Sorry, you cannot use this command because: you haven't sent a chat message recently")
                         return True
         except Exception as e:
-            bot_logger.error(f"Error checking pre-command first-message protection: {e}")
+            CH.bot_logger.error(f"Error checking pre-command first-message protection: {e}")
         return False
 
     async def send_first_command_welcome_if_needed(self, messageAuthor, messageAuthorID, messageContent=""):
-        global stream_online
+        pass
         if not messageContent or not messageContent.startswith('!'):
             return
         command_parts = messageContent.strip().split()
@@ -5308,16 +5030,16 @@ class TwitchBot(commands.AutoBot):
         command = command_parts[0][1:].strip().lower()
         if not command:
             return
-        if not stream_online:
+        if not CH.stream_online:
             return
-        if not messageAuthor or messageAuthor.lower() in IGNORED_WELCOME_USERNAMES or messageAuthor.lower() in await get_known_bots() or messageAuthor.lower() == CHANNEL_NAME.lower():
+        if not messageAuthor or messageAuthor.lower() in CH.IGNORED_WELCOME_USERNAMES or messageAuthor.lower() in await get_known_bots() or messageAuthor.lower() == CH.CHANNEL_NAME.lower():
             return
         send_shoutout = False
         shoutout_message = None
         user_to_shoutout = None
         user_id = None
         try:
-            async with await mysql_handler.get_connection() as connection:
+            async with await CH.mysql_handler.get_connection() as connection:
                 async with connection.cursor(DictCursor) as cursor:
                     if await self.is_first_message_command_blocked_by_settings(cursor, command):
                         return
@@ -5364,7 +5086,7 @@ class TwitchBot(commands.AutoBot):
                         (messageAuthorID, messageAuthor)
                     )
                     await connection.commit()
-                    chat_logger.info(f"Marked {messageAuthor} as seen today from first-command welcome flow.")
+                    CH.chat_logger.info(f"Marked {messageAuthor} as seen today from first-command welcome flow.")
                     if user_status_enabled and send_welcome_messages and not creator_first_visit:
                         if not user_data:
                             if is_vip:
@@ -5397,20 +5119,20 @@ class TwitchBot(commands.AutoBot):
                             await send_chat_message(message_to_send)
                         if send_shoutout and shoutout_message:
                             await add_shoutout(user_to_shoutout, user_id, is_automated=True, shoutout_message=shoutout_message, source="welcome_message")
-                        chat_logger.info(f"Sent first-command welcome message to {messageAuthor}")
+                        CH.chat_logger.info(f"Sent first-command welcome message to {messageAuthor}")
                         create_task(self.safe_walkon(messageAuthor, messageAuthorID))
                     elif creator_first_visit and user_status_enabled and send_welcome_messages:
                         create_task(self.safe_walkon(messageAuthor, messageAuthorID))
                     # Birthday wish is its own message, so it goes out even when welcome messages are off
                     await send_birthday_wish(cursor, messageAuthorID, messageAuthor)
         except Exception as e:
-            chat_logger.error(f"Error in send_first_command_welcome_if_needed for {messageAuthor}: {e}")
+            CH.chat_logger.error(f"Error in send_first_command_welcome_if_needed for {messageAuthor}: {e}")
 
     async def user_points(self, messageAuthor, messageAuthorID):
         try:
             settings = await get_point_settings()
             if not settings or 'chat_points' not in settings or 'excluded_users' not in settings:
-                chat_logger.error("Error: Point settings are missing or incomplete.")
+                CH.chat_logger.error("Error: Point settings are missing or incomplete.")
                 return
             chat_points = settings['chat_points']
             excluded_users = [user.strip().lower() for user in settings['excluded_users'].split(',')]
@@ -5419,16 +5141,16 @@ class TwitchBot(commands.AutoBot):
             if author_lower not in excluded_users:
                 result = await manage_user_points(messageAuthorID, messageAuthor, "credit", chat_points)
                 if result["success"]:
-                    bot_logger.info(f"Awarded {chat_points} {settings['point_name']} to {messageAuthor}. Total: {result['points']}")
+                    CH.bot_logger.info(f"Awarded {chat_points} {settings['point_name']} to {messageAuthor}. Total: {result['points']}")
                 else:
-                    chat_logger.error(f"Failed to award points to {messageAuthor}: {result['error']}")
+                    CH.chat_logger.error(f"Failed to award points to {messageAuthor}: {result['error']}")
         except Exception as e:
-            chat_logger.error(f"Error in user_points: {e}")
+            CH.chat_logger.error(f"Error in user_points: {e}")
 
     async def user_grouping(self, messageAuthor, messageAuthorID):
         connection = None
         try:
-            connection = await mysql_handler.get_connection()
+            connection = await CH.mysql_handler.get_connection()
             group_names = []
             # Check if the user is the broadcaster
             if messageAuthor == self.channel_name:
@@ -5471,18 +5193,18 @@ class TwitchBot(commands.AutoBot):
                             await connection.commit()
                             #bot_logger.info(f"User '{messageAuthor}' assigned to group '{name}' successfully.")
                         except MySQLIntegrityError:
-                            bot_logger.error(f"Failed to assign user '{messageAuthor}' to group '{name}'.")
+                            CH.bot_logger.error(f"Failed to assign user '{messageAuthor}' to group '{name}'.")
                     else:
-                        bot_logger.error(f"Group '{name}' does not exist.")
+                        CH.bot_logger.error(f"Group '{name}' does not exist.")
         except Exception as e:
-            bot_logger.error(f"An error occurred in user_grouping: {e}")
+            CH.bot_logger.error(f"An error occurred in user_grouping: {e}")
         finally:
             if connection:
                 await connection.release()
 
     async def call_command(self, command_name, ctx, arg_str=None):
         if command_name in self.running_commands:
-            bot_logger.warning(f"Command '{command_name}' is already running, skipping.")
+            CH.bot_logger.warning(f"Command '{command_name}' is already running, skipping.")
             return
         # TwitchIO 3: build a Context from the chat message; timed messages have none, so act as the broadcaster
         if ctx is None:
@@ -5491,7 +5213,7 @@ class TwitchBot(commands.AutoBot):
             ctx = Context(ctx, bot=self)
         command_obj = getattr(self, f"{command_name}_command", None)
         if command_obj is None:
-            bot_logger.warning(f"Command '{command_name}' not found.")
+            CH.bot_logger.warning(f"Command '{command_name}' not found.")
             await send_chat_message(f"Command '{command_name}' not found.")
             return
         callback = getattr(command_obj, '_callback', None)
@@ -5500,9 +5222,9 @@ class TwitchBot(commands.AutoBot):
             # Plain bound method, self is already applied
             callback, injected = command_obj, None
         if callback is None:
-            bot_logger.error(f"Command '{command_name}' has no callable implementation.")
+            CH.bot_logger.error(f"Command '{command_name}' has no callable implementation.")
             return
-        bot_logger.info(f"Calling command: {command_name}, arg_str: {arg_str}")
+        CH.bot_logger.info(f"Calling command: {command_name}, arg_str: {arg_str}")
         call_args, call_kwargs = _build_command_args(callback, arg_str)
         self.running_commands.add(command_name)
         try:
@@ -5511,7 +5233,7 @@ class TwitchBot(commands.AutoBot):
             else:
                 await callback(ctx, *call_args, **call_kwargs)
         except Exception as e:
-            bot_logger.error(f"Error executing command '{command_name}': {e}")
+            CH.bot_logger.error(f"Error executing command '{command_name}': {e}")
         finally:
             self.running_commands.discard(command_name)
 
@@ -5530,7 +5252,7 @@ class TwitchBot(commands.AutoBot):
                 dup_pattern = re.compile(r'(@' + re.escape(name) + r'\b)(?:[\s,;:]+@' + re.escape(name) + r'\b)+', re.IGNORECASE)
                 ai_response = dup_pattern.sub(r'\1', ai_response)
         except Exception as e:
-            api_logger.debug(f"Failed to normalize duplicate mentions: {e}")
+            CH.api_logger.debug(f"Failed to normalize duplicate mentions: {e}")
         # Split the response into message-sized chunks (max 255 chars)
         messages = []
         try:
@@ -5579,7 +5301,7 @@ class TwitchBot(commands.AutoBot):
                 if current:
                     messages.append(current)
         except Exception as e:
-            api_logger.debug(f"Sentence-based chunking failed, falling back to simple splits: {e}")
+            CH.api_logger.debug(f"Sentence-based chunking failed, falling back to simple splits: {e}")
             messages = [ai_response[i:i+255] for i in range(0, len(ai_response), 255)]
         # Send each part of the response as a separate message, addressing the user on the first message
         first = True
@@ -5657,34 +5379,34 @@ class TwitchBot(commands.AutoBot):
         try:
             Path(HISTORY_DIR).mkdir(parents=True, exist_ok=True)
         except Exception as e:
-            api_logger.debug(f"Could not create history directory {HISTORY_DIR}: {e}")
+            CH.api_logger.debug(f"Could not create history directory {HISTORY_DIR}: {e}")
         premium_tier = await check_premium_feature(message_author_name)
         # Allow bot owner access even without premium subscription
         if premium_tier in (2000, 3000, 4000):
             # Chat-based behavior: read system instructions JSON if available and call the chat completions API
             messages = []
             # Fetch system instructions from the remote endpoint with a small local cache
-            global _cached_instructions, _cached_instructions_time
+            pass
             sys_instr = None
             try:
                 now = time.time()
-                if _cached_instructions and (now - _cached_instructions_time) < INSTRUCTIONS_CACHE_TTL:
-                    sys_instr = _cached_instructions
+                if CH._cached_instructions and (now - CH._cached_instructions_time) < INSTRUCTIONS_CACHE_TTL:
+                    sys_instr = CH._cached_instructions
                 else:
-                    api_logger.debug(f"Fetching system instructions from {OPENAI_INSTRUCTIONS_ENDPOINT}")
+                    CH.api_logger.debug(f"Fetching system instructions from {OPENAI_INSTRUCTIONS_ENDPOINT}")
                     async with httpClientSession() as session:
                         try:
                             async with session.get(OPENAI_INSTRUCTIONS_ENDPOINT, timeout=10) as resp:
                                 if resp.status == 200:
                                     sys_instr = await resp.json()
-                                    _cached_instructions = sys_instr
-                                    _cached_instructions_time = now
+                                    CH._cached_instructions = sys_instr
+                                    CH._cached_instructions_time = now
                                 else:
-                                    api_logger.error(f"Failed to fetch instructions: HTTP {resp.status}")
+                                    CH.api_logger.error(f"Failed to fetch instructions: HTTP {resp.status}")
                         except Exception as e:
-                            api_logger.error(f"HTTP error fetching instructions: {e}")
+                            CH.api_logger.error(f"HTTP error fetching instructions: {e}")
             except Exception as e:
-                api_logger.error(f"Error while loading system instructions: {e}")
+                CH.api_logger.error(f"Error while loading system instructions: {e}")
             # Accept several JSON shapes: list of messages, {system: '...'}, or {messages: [...]}
             try:
                 if isinstance(sys_instr, list):
@@ -5695,13 +5417,13 @@ class TwitchBot(commands.AutoBot):
                     elif 'messages' in sys_instr and isinstance(sys_instr['messages'], list):
                         messages.extend(sys_instr['messages'])
             except Exception as e:
-                api_logger.error(f"Failed to parse system instructions JSON: {e}")
+                CH.api_logger.error(f"Failed to parse system instructions JSON: {e}")
             # Add a system message to tell the AI which Twitch user it's speaking to
             try:
                 user_context = f"You are speaking to Twitch user '{message_author_name}' (id: {user_id}). Address them by their display name @{message_author_name} and tailor the response to them."
                 messages.append({'role': 'system', 'content': user_context})
             except Exception as e:
-                api_logger.error(f"Failed to build user context for AI: {e}")
+                CH.api_logger.error(f"Failed to build user context for AI: {e}")
             # Load per-user chat history and insert as prior messages
             try:
                 history_file = Path(HISTORY_DIR) / f"{user_id}.json"
@@ -5711,7 +5433,7 @@ class TwitchBot(commands.AutoBot):
                         with history_file.open('r', encoding='utf-8') as hf:
                             history = json.load(hf)
                     except Exception as e:
-                        api_logger.debug(f"Failed to read history for {user_id}: {e}")
+                        CH.api_logger.debug(f"Failed to read history for {user_id}: {e}")
                 # History is expected to be a list of {role: 'user'|'assistant', content: '...'}
                 if isinstance(history, list) and len(history) > 0:
                     # Keep only the last 8 turns to avoid long prompts
@@ -5720,13 +5442,13 @@ class TwitchBot(commands.AutoBot):
                         if isinstance(item, dict) and 'role' in item and 'content' in item:
                             messages.append({'role': item['role'], 'content': item['content']})
             except Exception as e:
-                api_logger.debug(f"Error loading chat history for {user_id}: {e}")
+                CH.api_logger.debug(f"Error loading chat history for {user_id}: {e}")
             # Append the current user message as the latest user turn
             messages.append({'role': 'user', 'content': user_message})
             ai_text = await _call_openai_chat(messages, OPENAI_MODEL, log_prefix="[AI]")
             if not ai_text:
                 return "An error occurred while contacting the AI chat service."
-            api_logger.info("AI response received from chat completion")
+            CH.api_logger.info("AI response received from chat completion")
             # Persist the user message and AI response to per-user history
             try:
                 history_file = Path(HISTORY_DIR) / f"{user_id}.json"
@@ -5736,7 +5458,7 @@ class TwitchBot(commands.AutoBot):
                         with history_file.open('r', encoding='utf-8') as hf:
                             history = json.load(hf)
                     except Exception as e:
-                        api_logger.debug(f"Failed to read existing history for append {user_id}: {e}")
+                        CH.api_logger.debug(f"Failed to read existing history for append {user_id}: {e}")
                 # Append entries
                 history.append({'role': 'user', 'content': user_message})
                 history.append({'role': 'assistant', 'content': ai_text})
@@ -5747,19 +5469,19 @@ class TwitchBot(commands.AutoBot):
                     with history_file.open('w', encoding='utf-8') as hf:
                         json.dump(history, hf, ensure_ascii=False, indent=2)
                 except Exception as e:
-                    api_logger.debug(f"Failed to write history for {user_id}: {e}")
+                    CH.api_logger.debug(f"Failed to write history for {user_id}: {e}")
             except Exception as e:
-                api_logger.debug(f"Error while persisting chat history for {user_id}: {e}")
+                CH.api_logger.debug(f"Error while persisting chat history for {user_id}: {e}")
             return ai_text
         else:
-            api_logger.info("AI access denied due to lack of premium.")
+            CH.api_logger.info("AI access denied due to lack of premium.")
             return False
 
     @commands.command(name='commands', aliases=['cmds'])
     async def commands_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -5780,13 +5502,13 @@ class TwitchBot(commands.AutoBot):
                             return
                         add_usage('commands', bucket_key, cooldown_bucket)
                         # Built-in and custom commands are listed on the channel's members pages (a chat list runs past the 500-character limit)
-                        members_url = f"https://members.botofthespecter.com/{CHANNEL_NAME}"
+                        members_url = f"https://members.botofthespecter.com/{CH.CHANNEL_NAME}"
                         await send_chat_message(f"Built-in commands: {members_url}/commands | Custom commands: {members_url}/")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the commands command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the commands command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred while executing the 'commands' command: {str(e)}")
+            CH.chat_logger.error(f"An error occurred while executing the 'commands' command: {str(e)}")
             await send_chat_message("An error occurred while fetching the twitch_commands. Please try again later.")
         finally:
             if connection:
@@ -5796,7 +5518,7 @@ class TwitchBot(commands.AutoBot):
     async def bot_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -5816,7 +5538,7 @@ class TwitchBot(commands.AutoBot):
                         if not await check_cooldown('bot', bucket_key, cooldown_bucket, cooldown_rate, cooldown_time):
                             return
                         add_usage('bot', bucket_key, cooldown_bucket)
-                        chat_logger.info(f"{ctx.author.name} ran the Bot Command.")
+                        CH.chat_logger.info(f"{ctx.author.name} ran the Bot Command.")
                         await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("bot",))
                         bot_options = parse_command_options_json(await cursor.fetchone())
                         await send_chat_message(resolve_builtin_chat_message(
@@ -5824,10 +5546,10 @@ class TwitchBot(commands.AutoBot):
                             {"(owner)": bot_owner},
                         ))
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the bot command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the bot command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the bot command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the bot command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -5837,7 +5559,7 @@ class TwitchBot(commands.AutoBot):
     async def websocket_status_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -5858,26 +5580,26 @@ class TwitchBot(commands.AutoBot):
                             return
                         add_usage('wsstatus', bucket_key, cooldown_bucket)
                         websocket_status = "Connected" if is_websocket_connected() else "Disconnected"
-                        chat_logger.info(f"{ctx.author.name} checked WebSocket status: {websocket_status}")
+                        CH.chat_logger.info(f"{ctx.author.name} checked WebSocket status: {websocket_status}")
                         await send_chat_message(f"Internal system WebSocket status: {websocket_status}")
                         # If disconnected, attempt reconnection
                         if not is_websocket_connected():
-                            chat_logger.info(f"WebSocket disconnected, attempting reconnection...")
+                            CH.chat_logger.info(f"WebSocket disconnected, attempting reconnection...")
                             await send_chat_message("WebSocket is disconnected. Attempting to reconnect...")
                             try:
                                 await force_websocket_reconnect()
                                 # Check status after reconnection attempt
                                 new_status = "Connected" if is_websocket_connected() else "Still Disconnected"
-                                chat_logger.info(f"Reconnection attempt completed. Status: {new_status}")
+                                CH.chat_logger.info(f"Reconnection attempt completed. Status: {new_status}")
                                 await send_chat_message(f"Reconnection attempt completed. Status: {new_status}")
                             except Exception as reconnect_error:
-                                chat_logger.error(f"Failed to reconnect WebSocket: {reconnect_error}")
+                                CH.chat_logger.error(f"Failed to reconnect WebSocket: {reconnect_error}")
                                 await send_chat_message("Failed to reconnect. Please try again or contact support.")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to check WebSocket status but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to check WebSocket status but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"Error in websocket_status_command: {e}")
+            CH.chat_logger.error(f"Error in websocket_status_command: {e}")
             await send_chat_message("An error occurred while checking WebSocket status.")
         finally:
             if connection:
@@ -5887,7 +5609,7 @@ class TwitchBot(commands.AutoBot):
     async def database_status_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -5908,14 +5630,14 @@ class TwitchBot(commands.AutoBot):
                             return
                         add_usage('dbstatus', bucket_key, cooldown_bucket)
                         # Get status of main database connection
-                        db_status = mysql_handler.get_connection_status()
+                        db_status = CH.mysql_handler.get_connection_status()
                         if db_status['connected']:
                             connection_time = db_status['connection_time']
                             uptime = time.time() - connection_time
                             hours, remainder = divmod(int(uptime), 3600)
                             minutes, seconds = divmod(remainder, 60)
                             uptime_str = f"{hours}h {minutes}m {seconds}s" if hours > 0 else f"{minutes}m {seconds}s"
-                            chat_logger.info(f"{ctx.author.name} checked database status: Connected (Uptime: {uptime_str})")
+                            CH.chat_logger.info(f"{ctx.author.name} checked database status: Connected (Uptime: {uptime_str})")
                             await send_chat_message(f"Database status: Connected to '{db_status['db_name']}' (Uptime: {uptime_str})")
                         else:
                             # Database is disconnected
@@ -5925,16 +5647,16 @@ class TwitchBot(commands.AutoBot):
                                 hours, remainder = divmod(int(time_since), 3600)
                                 minutes, seconds = divmod(remainder, 60)
                                 time_str = f"{hours}h {minutes}m {seconds}s ago" if hours > 0 else f"{minutes}m {seconds}s ago"
-                                chat_logger.info(f"{ctx.author.name} checked database status: Disconnected (Last attempt: {time_str})")
+                                CH.chat_logger.info(f"{ctx.author.name} checked database status: Disconnected (Last attempt: {time_str})")
                                 await send_chat_message(f"Database status: Disconnected from '{db_status['db_name']}' (Last connection attempt: {time_str})")
                             else:
-                                chat_logger.info(f"{ctx.author.name} checked database status: Disconnected (Never connected)")
+                                CH.chat_logger.info(f"{ctx.author.name} checked database status: Disconnected (Never connected)")
                                 await send_chat_message(f"Database status: Disconnected from '{db_status['db_name']}' (No connection established yet)")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to check database status but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to check database status but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"Error in database_status_command: {e}")
+            CH.chat_logger.error(f"Error in database_status_command: {e}")
             await send_chat_message("An error occurred while checking database status.")
         finally:
             if connection:
@@ -5944,7 +5666,7 @@ class TwitchBot(commands.AutoBot):
     async def forceonline_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -5964,15 +5686,15 @@ class TwitchBot(commands.AutoBot):
                         if not await check_cooldown('forceonline', bucket_key, cooldown_bucket, cooldown_rate, cooldown_time):
                             return
                         add_usage('forceonline', bucket_key, cooldown_bucket)
-                        chat_logger.info(f"Stream status forcibly set to online by {ctx.author.name}.")
-                        bot_logger.info(f"Stream is now online!")
+                        CH.chat_logger.info(f"Stream status forcibly set to online by {ctx.author.name}.")
+                        CH.bot_logger.info(f"Stream is now online!")
                         await send_chat_message("Stream status has been forcibly set to online.")
                         safe_create_task(websocket_notice(event="STREAM_ONLINE"))
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to use the force online command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the force online command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"Error in forceonline_command: {e}")
+            CH.chat_logger.error(f"Error in forceonline_command: {e}")
             await send_chat_message(f"An error occurred while executing the command. {e}")
         finally:
             if connection:
@@ -5982,7 +5704,7 @@ class TwitchBot(commands.AutoBot):
     async def forceoffline_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6002,17 +5724,17 @@ class TwitchBot(commands.AutoBot):
                         if not await check_cooldown('forceoffline', bucket_key, cooldown_bucket, cooldown_rate, cooldown_time):
                             return
                         add_usage('forceoffline', bucket_key, cooldown_bucket)
-                        chat_logger.info(f"Stream status forcibly set to offline by {ctx.author.name}.")
-                        bot_logger.info(f"Stream is now offline.")
+                        CH.chat_logger.info(f"Stream status forcibly set to offline by {ctx.author.name}.")
+                        CH.bot_logger.info(f"Stream is now offline.")
                         await send_chat_message("Stream status has been forcibly set to offline.")
                         safe_create_task(websocket_notice(event="STREAM_OFFLINE"))
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to use the force offline command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the force offline command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
                 else:
                     await send_chat_message("Command not found.")
         except Exception as e:
-            chat_logger.error(f"Error in forceoffline_command: {e}")
+            CH.chat_logger.error(f"Error in forceoffline_command: {e}")
             await send_chat_message(f"An error occurred while executing the command. {e}")
         finally:
             if connection:
@@ -6020,9 +5742,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='version')
     async def version_command(self, ctx: commands.Context):
-        global bot_owner, bot_started
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6045,12 +5767,12 @@ class TwitchBot(commands.AutoBot):
                         # Check premium feature status
                         message_user = ctx.author.name
                         premium_tier = await check_premium_feature(message_user)
-                        uptime = time_right_now()- bot_started
+                        uptime = time_right_now()- CH.bot_started
                         uptime_days = uptime.days
                         uptime_hours, remainder = divmod(uptime.seconds, 3600)
                         uptime_minutes, _ = divmod(remainder, 60)
                         # Build the message
-                        message = f"The version that I'm currently running is V{VERSION} {SYSTEM}. "
+                        message = f"The version that I'm currently running is V{VERSION} {CH.SYSTEM}. "
                         message += "I've been running for: "
                         if uptime_days == 1:
                             message += f"1 day, "
@@ -6079,10 +5801,10 @@ class TwitchBot(commands.AutoBot):
                             premium_status = "Premium Features: None"
                         await send_chat_message(f"{message[:-2]}. {premium_status}")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the version command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the version command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the version command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the version command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6092,7 +5814,7 @@ class TwitchBot(commands.AutoBot):
     async def roadmap_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6116,10 +5838,10 @@ class TwitchBot(commands.AutoBot):
                         roadmap_options = parse_command_options_json(await cursor.fetchone())
                         await send_chat_message(resolve_builtin_chat_message(roadmap_options, "roadmap", "message", {}))
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the roadmap command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the roadmap command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the roadmap command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the roadmap command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6127,9 +5849,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='weather')
     async def weather_command(self, ctx: commands.Context, *, location: str = None) -> None:
-        global bot_owner, CHANNEL_NAME
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6145,7 +5867,7 @@ class TwitchBot(commands.AutoBot):
                     # Check if websocket is connected - weather data comes via websocket
                     # Weather is HTTP API; do not hard-block mid-reconnect
                     if not is_websocket_connected():
-                        websocket_logger.warning("[WEATHER] Specter WS not registered — attempting weather via API anyway")
+                        CH.websocket_logger.warning("[WEATHER] Specter WS not registered — attempting weather via API anyway")
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
                         # Check cooldown and record usage back-to-back (no await between) so a second
@@ -6160,21 +5882,21 @@ class TwitchBot(commands.AutoBot):
                             async with httpClientSession() as session:
                                 response = await session.get(
                                     f"https://api.botofthespecter.com/v2/weather?location={quote(str(location), safe='')}",
-                                    headers={"X-API-KEY": API_TOKEN}
+                                    headers={"X-API-KEY": CH.API_TOKEN}
                                 )
                                 result = await response.json()
                                 if "detail" in result and "404: Location" in result["detail"]:
                                     await send_chat_message(f"Error: The location '{location}' was not found.")
-                                    api_logger.info(f"API - BotOfTheSpecter - WeatherCommand - {result}")
+                                    CH.api_logger.info(f"API - BotOfTheSpecter - WeatherCommand - {result}")
                                 else:
-                                    api_logger.info(f"API - BotOfTheSpecter - WeatherCommand - {result}")
+                                    CH.api_logger.info(f"API - BotOfTheSpecter - WeatherCommand - {result}")
                         else:
                             await send_chat_message("Unable to retrieve location.")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the weather command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the weather command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the weather command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the weather command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6187,7 +5909,7 @@ class TwitchBot(commands.AutoBot):
         target_user_name = ctx.author.name
         is_self_lookup = True
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6217,7 +5939,7 @@ class TwitchBot(commands.AutoBot):
                             target_user_name = user_info[0].name
                             is_self_lookup = (target_user_id == str(ctx.author.id))
                         # The broadcaster has unlimited points
-                        if target_user_id == str(CHANNEL_ID):
+                        if target_user_id == str(CH.CHANNEL_ID):
                             await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("points",))
                             points_options = parse_command_options_json(await cursor.fetchone())
                             if is_self_lookup:
@@ -6266,10 +5988,10 @@ class TwitchBot(commands.AutoBot):
                         else:
                             await send_chat_message(f"Error checking points: {result['error']}")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the points command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the points command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the points command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the points command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6283,7 +6005,7 @@ class TwitchBot(commands.AutoBot):
         display_name = getattr(ctx.author, "display_name", None) or ctx.author.name
         connection = None
         try:
-            connection = await mysql_handler.get_connection()
+            connection = await CH.mysql_handler.get_connection()
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
                     "SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s",
@@ -6401,7 +6123,7 @@ class TwitchBot(commands.AutoBot):
                 if (item.get("item_type") or "").lower() == "chat_message" and payload.get("text"):
                     await send_chat_message(str(payload["text"]))
         except Exception as e:
-            chat_logger.error(f"[STORE] store command error: {e}", exc_info=True)
+            CH.chat_logger.error(f"[STORE] store command error: {e}", exc_info=True)
             try:
                 await send_chat_message("An unexpected error occurred with the store. Please try again later.")
             except Exception:
@@ -6414,7 +6136,7 @@ class TwitchBot(commands.AutoBot):
     async def addpoints_command(self, ctx: commands.Context, user: str, points_to_add: int):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6441,14 +6163,14 @@ class TwitchBot(commands.AutoBot):
                             return
                         target_user_id = str(user_info[0].id)
                         target_user_name = user_info[0].name
-                        chat_logger.info(f"[ADD POINTS] {ctx.author.name} crediting {points_to_add} to {target_user_name} (id={target_user_id})")
+                        CH.chat_logger.info(f"[ADD POINTS] {ctx.author.name} crediting {points_to_add} to {target_user_name} (id={target_user_id})")
                         result = await manage_user_points(target_user_id, target_user_name, "credit", points_to_add)
                         if result["success"]:
                             await send_chat_message(f"Added {points_to_add} points to {target_user_name}. They now have {result['points']} points.")
                         else:
                             await send_chat_message(f"Error adding points: {result['error']}")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of addpoints_command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of addpoints_command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6458,7 +6180,7 @@ class TwitchBot(commands.AutoBot):
     async def removepoints_command(self, ctx: commands.Context, user: str, points_to_remove: int):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6485,14 +6207,14 @@ class TwitchBot(commands.AutoBot):
                             return
                         target_user_id = str(user_info[0].id)
                         target_user_name = user_info[0].name
-                        chat_logger.info(f"[REMOVE POINTS] {ctx.author.name} debiting {points_to_remove} from {target_user_name} (id={target_user_id})")
+                        CH.chat_logger.info(f"[REMOVE POINTS] {ctx.author.name} debiting {points_to_remove} from {target_user_name} (id={target_user_id})")
                         result = await manage_user_points(target_user_id, target_user_name, "debit", points_to_remove)
                         if result["success"]:
                             await send_chat_message(f"Removed {result['amount_changed']} points from {target_user_name}. They now have {result['points']} points.")
                         else:
                             await send_chat_message(f"Error removing points: {result['error']}")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of removepoints_command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of removepoints_command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6502,7 +6224,7 @@ class TwitchBot(commands.AutoBot):
     async def time_command(self, ctx: commands.Context, *, timezone: str = None) -> None:
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6526,19 +6248,19 @@ class TwitchBot(commands.AutoBot):
                             # Validate input format (should contain a comma for location,country)
                             if ',' not in timezone:
                                 await send_chat_message(f"Please use the format: Location,Country (e.g., 'NewYork,US' or 'Sydney,AU')")
-                                chat_logger.info(f"Invalid time format provided: '{timezone}' - missing country code")
+                                CH.chat_logger.info(f"Invalid time format provided: '{timezone}' - missing country code")
                                 return
                             # The geocode lookup is blocking network I/O, so it runs in a worker thread with a 5 second limit
                             geolocator = Nominatim(user_agent="BotOfTheSpecter", timeout=5)
                             try:
                                 location_data = await asyncio.to_thread(geolocator.geocode, timezone, addressdetails=True)
                             except Exception as geo_err:
-                                chat_logger.error(f"Location lookup failed for '{timezone}': {geo_err}")
+                                CH.chat_logger.error(f"Location lookup failed for '{timezone}': {geo_err}")
                                 await send_chat_message("The location lookup is busy right now, please try again shortly.")
                                 return
                             if not location_data:
                                 await send_chat_message(f"Could not find the location '{timezone}'. Please use the format: Location,Country (e.g., 'California,US' or 'Sydney,AU')")
-                                chat_logger.info(f"Could not find the time location that you requested: '{timezone}'")
+                                CH.chat_logger.info(f"Could not find the time location that you requested: '{timezone}'")
                                 return
                             # Validate that we got a meaningful location (city, state, or country)
                             address = location_data.raw.get('address', {})
@@ -6546,7 +6268,7 @@ class TwitchBot(commands.AutoBot):
                             has_valid_location = any(key in address for key in valid_location_types)
                             if not has_valid_location:
                                 await send_chat_message(f"Could not find a valid location for '{timezone}'. Please provide a valid city and country code.")
-                                chat_logger.info(f"Invalid location type for '{timezone}': {address}")
+                                CH.chat_logger.info(f"Invalid location type for '{timezone}': {address}")
                                 return
                             timezone_api_key = os.getenv('TIMEZONE_API')
                             timezone_url = f"http://api.timezonedb.com/v2.1/get-time-zone?key={timezone_api_key}&format=json&by=position&lat={location_data.latitude}&lng={location_data.longitude}"
@@ -6554,18 +6276,18 @@ class TwitchBot(commands.AutoBot):
                                 async with session.get(timezone_url) as response:
                                     if response.status != 200:
                                         await send_chat_message(f"Could not retrieve time information from the API.")
-                                        chat_logger.info(f"Failed to retrieve time information from the API, status code: {response.status}")
+                                        CH.chat_logger.info(f"Failed to retrieve time information from the API, status code: {response.status}")
                                         return
                                     timezone_data = await response.json()
                             if timezone_data['status'] != "OK":
                                 await send_chat_message(f"Could not find the time location that you requested.")
-                                chat_logger.info(f"Could not find the time location that you requested.")
+                                CH.chat_logger.info(f"Could not find the time location that you requested.")
                                 return
                             # Get a user-friendly location name from the geocoding result
                             display_location = address.get('city') or address.get('town') or address.get('village') or address.get('state') or address.get('country') or timezone.split(',')[0]
                             timezone_str = timezone_data["zoneName"]
                             tz = pytz_timezone(timezone_str)
-                            chat_logger.info(f"TZ: {tz} | Timezone: {timezone_str} | Location: {display_location}")
+                            CH.chat_logger.info(f"TZ: {tz} | Timezone: {timezone_str} | Location: {display_location}")
                             current_time = time_right_now(tz)
                             time_format_date = current_time.strftime("%B %d, %Y")
                             time_format_time = current_time.strftime("%I:%M %p")
@@ -6577,7 +6299,7 @@ class TwitchBot(commands.AutoBot):
                             if result and result.get("timezone"):
                                 timezone = result.get("timezone")
                                 tz = resolve_profile_timezone(timezone)
-                                chat_logger.info(f"TZ: {tz} | Timezone: {timezone}")
+                                CH.chat_logger.info(f"TZ: {tz} | Timezone: {timezone}")
                                 current_time = time_right_now(tz)
                                 time_format_date = current_time.strftime("%B %d, %Y")
                                 time_format_time = current_time.strftime("%I:%M %p")
@@ -6588,10 +6310,10 @@ class TwitchBot(commands.AutoBot):
                                 return
                         await send_chat_message(time_format)
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the time command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the time command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the time command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the time command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6601,7 +6323,7 @@ class TwitchBot(commands.AutoBot):
     async def joke_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6629,7 +6351,7 @@ class TwitchBot(commands.AutoBot):
                         try:
                             blacklist = json.loads(blacklist_json) if blacklist_json else []
                         except Exception as e:
-                            chat_logger.error(f"Error parsing joke blacklist: {e}")
+                            CH.chat_logger.error(f"Error parsing joke blacklist: {e}")
                             blacklist = []
                         joke_data, joke_error = await fetch_joke(blacklist)
                         if joke_error:
@@ -6639,10 +6361,10 @@ class TwitchBot(commands.AutoBot):
                         else:
                             await send_chat_message(f"Here's a joke from {joke_data.get('category')}: {joke_data.get('setup')} | {joke_data.get('delivery')}")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the joke command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the joke command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the joke command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the joke command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6652,7 +6374,7 @@ class TwitchBot(commands.AutoBot):
     async def quote_command(self, ctx: commands.Context, number: int = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6687,10 +6409,10 @@ class TwitchBot(commands.AutoBot):
                             else:
                                 await send_chat_message(f"No quote found with ID {number}.")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to run the quote command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to run the quote command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the quote command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the quote command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6700,7 +6422,7 @@ class TwitchBot(commands.AutoBot):
     async def quoteadd_command(self, ctx: commands.Context, *, quote):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6724,10 +6446,10 @@ class TwitchBot(commands.AutoBot):
                         await connection.commit()
                         await send_chat_message("Quote added successfully: " + quote)
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to add a quote but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to add a quote but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the quoteadd command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the quoteadd command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6737,7 +6459,7 @@ class TwitchBot(commands.AutoBot):
     async def quoteremove_command(self, ctx: commands.Context, number: int = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -6767,10 +6489,10 @@ class TwitchBot(commands.AutoBot):
                         else:
                             await send_chat_message(f"No quote found with ID {number}.")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to remove a quote but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to remove a quote but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the removequote command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the removequote command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6780,7 +6502,7 @@ class TwitchBot(commands.AutoBot):
     async def permit_command(self, ctx: commands.Context, permit_user: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the permit command
@@ -6803,15 +6525,15 @@ class TwitchBot(commands.AutoBot):
                         # Command arguments are plain text, so store the permit under the lowercase login the link filter looks up
                         permit_user = (permit_user or '').lstrip('@').strip()
                         if permit_user:
-                            permitted_users[permit_user.lower()] = time.time() + 30
+                            CH.permitted_users[permit_user.lower()] = time.time() + 30
                             await send_chat_message(f"{permit_user} is now permitted to post links for the next 30 seconds.")
                         else:
                             await send_chat_message("Please specify a user to permit.")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to use the permit command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the permit command but lacked permissions.")
                         await send_chat_message("You do not have the correct permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the permit command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the permit command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6821,7 +6543,7 @@ class TwitchBot(commands.AutoBot):
     async def srreset_command(self, ctx: commands.Context, target_user: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("srreset",))
@@ -6832,7 +6554,7 @@ class TwitchBot(commands.AutoBot):
             if status == 'Disabled' and ctx.author.name != bot_owner:
                 return
             if not await command_permissions(permissions, ctx.author):
-                chat_logger.info(f"[SR RESET] {ctx.author.name} tried to use srreset but lacked permissions.")
+                CH.chat_logger.info(f"[SR RESET] {ctx.author.name} tried to use srreset but lacked permissions.")
                 await send_chat_message("You do not have the required permissions to use this command.")
                 return
             bucket_key = await resolve_cooldown_bucket_key(cooldown_bucket, ctx.author)
@@ -6841,13 +6563,13 @@ class TwitchBot(commands.AutoBot):
             add_usage('srreset', bucket_key, cooldown_bucket)
             target = (target_user or '').lstrip('@').strip().lower()
             await reset_stream_requests(connection, target or None)
-            chat_logger.info(f"[SR RESET] {ctx.author.name} reset this stream's song request counts for {target or 'everyone'}")
+            CH.chat_logger.info(f"[SR RESET] {ctx.author.name} reset this stream's song request counts for {target or 'everyone'}")
             if target:
                 await send_chat_message(f"@{target} can request songs again this stream.")
             else:
                 await send_chat_message("Song request counts for this stream have been reset for everyone.")
         except Exception as e:
-            chat_logger.error(f"[SR RESET] An error occurred during the execution of the srreset command: {e}")
+            CH.chat_logger.error(f"[SR RESET] An error occurred during the execution of the srreset command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6855,7 +6577,7 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='permitsong')
     async def permitsong_command(self, ctx: commands.Context, permit_user: str = None, permit_count: str = None):
-        global bot_owner, song_request_permits
+        global bot_owner
         connection = None
         connection = await mysql_connection()
         try:
@@ -6881,7 +6603,7 @@ class TwitchBot(commands.AutoBot):
                         try:
                             user_info = await self.fetch_users(logins=[lookup])
                         except Exception as fetch_err:
-                            chat_logger.warning(f"[PERMIT SONG] Could not fetch Twitch user for {lookup}: {fetch_err}")
+                            CH.chat_logger.warning(f"[PERMIT SONG] Could not fetch Twitch user for {lookup}: {fetch_err}")
                             user_info = None
                         if not user_info:
                             await send_chat_message(f"User {lookup} not found.")
@@ -6892,14 +6614,14 @@ class TwitchBot(commands.AutoBot):
                             grant = max(1, min(50, int(permit_count))) if permit_count else 1
                         except ValueError:
                             grant = 1
-                        song_request_permits[lookup] = int(song_request_permits.get(lookup) or 0) + grant
-                        chat_logger.info(f"[PERMIT SONG] {ctx.author.name} permitted {lookup} {grant} extra song request(s)")
+                        CH.song_request_permits[lookup] = int(CH.song_request_permits.get(lookup) or 0) + grant
+                        CH.chat_logger.info(f"[PERMIT SONG] {ctx.author.name} permitted {lookup} {grant} extra song request(s)")
                         await send_chat_message(f"@{lookup} can request {grant} more song{'s' if grant != 1 else ''}, skipping the song request limits.")
                     else:
-                        chat_logger.info(f"[PERMIT SONG] {ctx.author.name} tried to use permitsong but lacked permissions.")
+                        CH.chat_logger.info(f"[PERMIT SONG] {ctx.author.name} tried to use permitsong but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"[PERMIT SONG] An error occurred during the execution of the permitsong command: {e}")
+            CH.chat_logger.error(f"[PERMIT SONG] An error occurred during the execution of the permitsong command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6909,7 +6631,7 @@ class TwitchBot(commands.AutoBot):
     async def warn_command(self, ctx: commands.Context, target_user: str = None, *, reason: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
@@ -6927,7 +6649,7 @@ class TwitchBot(commands.AutoBot):
                 if status == 'Disabled' and ctx.author.name != bot_owner:
                     return
                 if not await command_permissions(permissions, ctx.author):
-                    chat_logger.info(f"[WARN] {ctx.author.name} tried to use warn but lacked permissions.")
+                    CH.chat_logger.info(f"[WARN] {ctx.author.name} tried to use warn but lacked permissions.")
                     await send_chat_message("You do not have the required permissions to use this command.")
                     return
                 bucket_key = await resolve_cooldown_bucket_key(cooldown_bucket, ctx.author)
@@ -6951,7 +6673,7 @@ class TwitchBot(commands.AutoBot):
                 try:
                     target_user_id, display_name = await get_twitch_user_by_login(target_user_name)
                 except Exception as fetch_err:
-                    chat_logger.warning(f"[WARN] Could not fetch Twitch user for {target_user_name}: {fetch_err}")
+                    CH.chat_logger.warning(f"[WARN] Could not fetch Twitch user for {target_user_name}: {fetch_err}")
                     target_user_id, display_name = None, None
                 if not target_user_id:
                     await send_chat_message(f"User {target_user_name} not found.")
@@ -6973,7 +6695,7 @@ class TwitchBot(commands.AutoBot):
                 )
                 count_row = await cursor.fetchone()
                 warning_count = int(count_row.get("warning_count") or 0) if count_row else 1
-                chat_logger.info(
+                CH.chat_logger.info(
                     f"[WARN] #{warning_id} {warned_by_name} warned {target_user_name} "
                     f"(id={target_user_id}): {reason} | total={warning_count}"
                 )
@@ -6982,7 +6704,7 @@ class TwitchBot(commands.AutoBot):
                     f"(warning #{warning_count}): {reason}"
                 )
         except Exception as e:
-            chat_logger.error(f"[WARN] An error occurred during the execution of the warn command: {e}")
+            CH.chat_logger.error(f"[WARN] An error occurred during the execution of the warn command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -6992,7 +6714,7 @@ class TwitchBot(commands.AutoBot):
     async def addbirthday_command(self, ctx: commands.Context, target_user: str = None, birthday: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
@@ -7010,7 +6732,7 @@ class TwitchBot(commands.AutoBot):
                 if status == 'Disabled' and ctx.author.name != bot_owner:
                     return
                 if not await command_permissions(permissions, ctx.author):
-                    chat_logger.info(f"[BIRTHDAY] {ctx.author.name} tried to use addbirthday but lacked permissions.")
+                    CH.chat_logger.info(f"[BIRTHDAY] {ctx.author.name} tried to use addbirthday but lacked permissions.")
                     await send_chat_message("You do not have the required permissions to use this command.")
                     return
                 bucket_key = await resolve_cooldown_bucket_key(cooldown_bucket, ctx.author)
@@ -7028,7 +6750,7 @@ class TwitchBot(commands.AutoBot):
                 try:
                     target_user_id, display_name = await get_twitch_user_by_login(target_user_name)
                 except Exception as fetch_err:
-                    chat_logger.warning(f"[BIRTHDAY] Could not fetch Twitch user for {target_user_name}: {fetch_err}")
+                    CH.chat_logger.warning(f"[BIRTHDAY] Could not fetch Twitch user for {target_user_name}: {fetch_err}")
                     target_user_id, display_name = None, None
                 if not target_user_id:
                     await send_chat_message(f"User {target_user_name} not found.")
@@ -7038,10 +6760,10 @@ class TwitchBot(commands.AutoBot):
                     target_user_name = display_name.lower()
                 await save_birthday(cursor, target_user_id, target_user_name, day, month, ctx.author.name)
                 await connection.commit()
-                chat_logger.info(f"[BIRTHDAY] {ctx.author.name} set birthday for {target_user_name} (id={target_user_id}) to {day}/{month}")
+                CH.chat_logger.info(f"[BIRTHDAY] {ctx.author.name} set birthday for {target_user_name} (id={target_user_id}) to {day}/{month}")
                 await send_chat_message(f"Birthday saved for @{target_user_name}: {format_birthday(day, month)}.")
         except Exception as e:
-            chat_logger.error(f"[BIRTHDAY] An error occurred during the execution of the addbirthday command: {e}")
+            CH.chat_logger.error(f"[BIRTHDAY] An error occurred during the execution of the addbirthday command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -7051,7 +6773,7 @@ class TwitchBot(commands.AutoBot):
     async def mybirthday_command(self, ctx: commands.Context, birthday: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
@@ -7093,10 +6815,10 @@ class TwitchBot(commands.AutoBot):
                     return
                 await save_birthday(cursor, author_id, author_name, parsed[0], parsed[1], ctx.author.name)
                 await connection.commit()
-                chat_logger.info(f"[BIRTHDAY] {author_name} (id={author_id}) saved their birthday as {parsed[0]}/{parsed[1]}")
+                CH.chat_logger.info(f"[BIRTHDAY] {author_name} (id={author_id}) saved their birthday as {parsed[0]}/{parsed[1]}")
                 await send_chat_message(f"@{author_name}, your birthday has been saved as {format_birthday(*parsed)}!")
         except Exception as e:
-            chat_logger.error(f"[BIRTHDAY] An error occurred during the execution of the mybirthday command: {e}")
+            CH.chat_logger.error(f"[BIRTHDAY] An error occurred during the execution of the mybirthday command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -7106,7 +6828,7 @@ class TwitchBot(commands.AutoBot):
     async def updatebirthday_command(self, ctx: commands.Context, birthday: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
@@ -7139,13 +6861,13 @@ class TwitchBot(commands.AutoBot):
                 had_birthday = await get_saved_birthday(cursor, author_id) is not None
                 await save_birthday(cursor, author_id, author_name, parsed[0], parsed[1], ctx.author.name)
                 await connection.commit()
-                chat_logger.info(f"[BIRTHDAY] {author_name} (id={author_id}) updated their birthday to {parsed[0]}/{parsed[1]}")
+                CH.chat_logger.info(f"[BIRTHDAY] {author_name} (id={author_id}) updated their birthday to {parsed[0]}/{parsed[1]}")
                 if had_birthday:
                     await send_chat_message(f"@{author_name}, your birthday has been updated to {format_birthday(*parsed)}.")
                 else:
                     await send_chat_message(f"@{author_name}, your birthday has been saved as {format_birthday(*parsed)}!")
         except Exception as e:
-            chat_logger.error(f"[BIRTHDAY] An error occurred during the execution of the updatebirthday command: {e}")
+            CH.chat_logger.error(f"[BIRTHDAY] An error occurred during the execution of the updatebirthday command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -7155,7 +6877,7 @@ class TwitchBot(commands.AutoBot):
     async def settitle_command(self, ctx: commands.Context, *, title: str = None) -> None:
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the settitle command
@@ -7179,7 +6901,7 @@ class TwitchBot(commands.AutoBot):
                             await send_chat_message("Stream titles cannot be blank. You must provide a title for the stream.")
                             return
                         # Update the stream title
-                        twitch_logger.info(f'Setting stream title to: {title}')
+                        CH.twitch_logger.info(f'Setting stream title to: {title}')
                         if await trigger_twitch_title_update(title):
                             await send_chat_message(f'Stream title updated to: {title}')
                         else:
@@ -7187,7 +6909,7 @@ class TwitchBot(commands.AutoBot):
                     else:
                         await send_chat_message("You do not have the correct permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the settitle command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the settitle command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -7197,7 +6919,7 @@ class TwitchBot(commands.AutoBot):
     async def setgame_command(self, ctx: commands.Context, *, game: str = None) -> None:
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the setgame command
@@ -7238,10 +6960,10 @@ class TwitchBot(commands.AutoBot):
                     else:
                         await send_chat_message("You do not have the correct permissions to use this command.")
         except GeneratorExit:
-            chat_logger.info("Setgame command cancelled due to shutdown")
+            CH.chat_logger.info("Setgame command cancelled due to shutdown")
             raise
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the setgame command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the setgame command: {e}")
             try:
                 await send_chat_message("An unexpected error occurred. Please try again later.")
             except:
@@ -7252,9 +6974,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='song')
     async def song_command(self, ctx: commands.Context):
-        global stream_online, song_requests, bot_owner
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the song command
@@ -7279,7 +7001,7 @@ class TwitchBot(commands.AutoBot):
                 add_usage('song', bucket_key, cooldown_bucket)
                 # Get the current song and artist from Spotify
                 if not await get_spotify_access_token():
-                    mconn = await mysql_handler.get_connection()
+                    mconn = await CH.mysql_handler.get_connection()
                     try:
                         async with mconn.cursor(DictCursor) as mcur:
                             await mcur.execute("SELECT title, requested_by FROM media_queue WHERE status='playing' ORDER BY id LIMIT 1")
@@ -7295,13 +7017,13 @@ class TwitchBot(commands.AutoBot):
                 # If Spotify succeeded and returned song data
                 if song_name and artist_name:
                     # If the stream is offline, notify that the user that the streamer is listening to music while offline
-                    if not stream_online:
-                        await send_chat_message(f"{CHANNEL_NAME} is currently listening to \"{song_name} by {artist_name}\" while being offline.")
+                    if not CH.stream_online:
+                        await send_chat_message(f"{CH.CHANNEL_NAME} is currently listening to \"{song_name} by {artist_name}\" while being offline.")
                         return
                     # Check if the song is in the tracked list and if a user is associated
                     requested_by = None
-                    if song_id in song_requests:
-                        requested_by = song_requests[song_id].get("user")
+                    if song_id in CH.song_requests:
+                        requested_by = CH.song_requests[song_id].get("user")
                     if not requested_by and song_id:
                         try:
                             await cursor.execute(
@@ -7318,7 +7040,7 @@ class TwitchBot(commands.AutoBot):
                         await send_chat_message(f"The current playing song is: {song_name} by {artist_name}")
                     return
                 # Spotify failed or returned no song, attempt failover to Shazam
-                if not stream_online:
+                if not CH.stream_online:
                     await send_chat_message("Sorry, I can only get the current playing song while the stream is online.")
                     return
                 # Check if premium is available for Shazam failover
@@ -7332,13 +7054,13 @@ class TwitchBot(commands.AutoBot):
                         await send_chat_message(song_info)
                         await delete_recorded_files()
                     except Exception as e:
-                        chat_logger.error(f"An error occurred while getting current song via Shazam: {e}")
+                        CH.chat_logger.error(f"An error occurred while getting current song via Shazam: {e}")
                         await send_chat_message("Sorry, there was an error retrieving the current song.")
                 else:
                     # No premium access
                     await send_chat_message("Sorry, I couldn't determine the current song.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the song command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the song command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -7346,9 +7068,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='songrequest', aliases=['sr'])
     async def songrequest_command(self, ctx: commands.Context):
-        global SPOTIFY_ERROR_MESSAGES, song_requests, bot_owner
+        global SPOTIFY_ERROR_MESSAGES, bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the songrequest command
@@ -7378,16 +7100,16 @@ class TwitchBot(commands.AutoBot):
                 return
             headers = {"Authorization": f"Bearer {access_token}"}
             author_name = (ctx.author.name or "").lower()
-            is_broadcaster = author_name in ((CHANNEL_NAME or "").lower(), (bot_owner or "").lower())
+            is_broadcaster = author_name in ((CH.CHANNEL_NAME or "").lower(), (bot_owner or "").lower())
             # A song permit lets one request skip every song request limit; mods also skip the per-viewer limit
-            permit_bypass = has_song_permit(song_request_permits, ctx.author.name)
+            permit_bypass = has_song_permit(CH.song_request_permits, ctx.author.name)
             skip_viewer_limit = is_broadcaster or permit_bypass or bool(getattr(ctx.author, "moderator", False))
             # Fetch settings for per-viewer limits (the media player request toggle only applies to local playback, not Spotify)
             try:
                 settings = await get_media_settings(connection)
                 per_viewer_limit = settings.get("per_viewer_limit", 2)
             except Exception as e:
-                api_logger.error(f"[SONG REQUEST] Failed to get media settings: {e}")
+                CH.api_logger.error(f"[SONG REQUEST] Failed to get media settings: {e}")
                 per_viewer_limit = 2
                 settings = {"enabled": 1, "max_song_seconds": 600, "max_queue_length": 20, "per_viewer_limit": 2}
             # Sync / prune the song_requests dictionary in real time using the Spotify queue
@@ -7404,14 +7126,14 @@ class TwitchBot(commands.AutoBot):
                                 currently_playing = data.get('currently_playing')
                                 if currently_playing and 'uri' in currently_playing:
                                     queue_ids.add(currently_playing['uri'])
-                                removed = await sync_song_request_cache(connection, song_requests, queue_ids)
+                                removed = await sync_song_request_cache(connection, CH.song_requests, queue_ids)
                                 for _song_id, song_info in removed:
-                                    api_logger.info(f"[SONG REQUEST] Song \"{song_info.get('song_name')} by {song_info.get('artist_name')}\" removed from tracking list (real-time sync).")
+                                    CH.api_logger.info(f"[SONG REQUEST] Song \"{song_info.get('song_name')} by {song_info.get('artist_name')}\" removed from tracking list (real-time sync).")
             except Exception as e:
-                api_logger.error(f"[SONG REQUEST] Failed to prune song requests before limit check: {e}")
+                CH.api_logger.error(f"[SONG REQUEST] Failed to prune song requests before limit check: {e}")
             # Enforce the per-viewer limit (broadcaster, owner, mods and permit holders are exempt)
             if not skip_viewer_limit:
-                user_requests_count = sum(1 for song in song_requests.values() if song.get("user", "").lower() == author_name)
+                user_requests_count = sum(1 for song in CH.song_requests.values() if song.get("user", "").lower() == author_name)
                 if int(per_viewer_limit) > 0 and user_requests_count >= int(per_viewer_limit):
                     await send_chat_message(viewer_limit_message(ctx.author.name, user_requests_count, per_viewer_limit))
                     return
@@ -7495,9 +7217,9 @@ class TwitchBot(commands.AutoBot):
                     cleaned_title = cleaned_title.strip()
                     # Use the cleaned title for Spotify search
                     message_content = cleaned_title
-                    api_logger.info(f"YouTube title extracted: '{video_title}' -> cleaned: '{cleaned_title}'")
+                    CH.api_logger.info(f"YouTube title extracted: '{video_title}' -> cleaned: '{cleaned_title}'")
                 except Exception as e:
-                    api_logger.error(f"Error extracting YouTube video info: {e}")
+                    CH.api_logger.error(f"Error extracting YouTube video info: {e}")
                     await send_chat_message("Sorry, I couldn't extract information from that YouTube link. Please try a different link or provide the song title manually.")
                     return
             # Check for Spotify track links
@@ -7522,9 +7244,9 @@ class TwitchBot(commands.AutoBot):
                             if any(keyword in song_name.lower() or keyword in artist_name.lower() for keyword in unwanted_keywords):
                                 await send_chat_message(f"Sorry, I don't accept karaoke or instrumental versions.")
                                 return
-                            api_logger.info(f"Song Request from {ctx.author.name} for {song_name} by {artist_name} song id: {song_id}")
+                            CH.api_logger.info(f"Song Request from {ctx.author.name} for {song_name} by {artist_name} song id: {song_id}")
                         else:
-                            api_logger.error(f"Spotify returned response code: {response.status}")
+                            CH.api_logger.error(f"Spotify returned response code: {response.status}")
                             error_message = SPOTIFY_ERROR_MESSAGES.get(response.status, "Spotify gave me an unknown error. Try again in a moment.")
                             await send_chat_message(f"Sorry, I couldn't find that song. {error_message}")
                             return
@@ -7549,9 +7271,9 @@ class TwitchBot(commands.AutoBot):
                             if any(keyword in song_name.lower() or keyword in artist_name.lower() for keyword in unwanted_keywords):
                                 await send_chat_message(f"No song found: {message_content}")
                                 return
-                            api_logger.info(f"Song Request from {ctx.author.name} for {song_name} by {artist_name} song id: {song_id}")
+                            CH.api_logger.info(f"Song Request from {ctx.author.name} for {song_name} by {artist_name} song id: {song_id}")
                         else:
-                            api_logger.error(f"Spotify returned response code: {response.status}")
+                            CH.api_logger.error(f"Spotify returned response code: {response.status}")
                             error_message = SPOTIFY_ERROR_MESSAGES.get(response.status, "Spotify gave me an unknown error. Try again in a moment.")
                             await send_chat_message(f"Sorry, I couldn't add the song to the queue. {error_message}")
                             return
@@ -7559,10 +7281,10 @@ class TwitchBot(commands.AutoBot):
             try:
                 banlist = await get_media_banlist(connection)
             except Exception as e:
-                api_logger.error(f"[SONG REQUEST] Failed to get media banlist: {e}")
+                CH.api_logger.error(f"[SONG REQUEST] Failed to get media banlist: {e}")
                 banlist = []
             if not skip_viewer_limit:
-                user_requests_count = sum(1 for song in song_requests.values() if song.get("user", "").lower() == author_name)
+                user_requests_count = sum(1 for song in CH.song_requests.values() if song.get("user", "").lower() == author_name)
             else:
                 user_requests_count = 0
             ok, reason = evaluate_guardrails(
@@ -7590,7 +7312,7 @@ class TwitchBot(commands.AutoBot):
                     return
             # Per-stream request cap; broadcaster, owner, mods and permit holders skip it
             stream_cap = int(settings.get("per_viewer_stream_limit") or 0)
-            if stream_cap > 0 and not permit_bypass and not is_song_limit_exempt(ctx.author, CHANNEL_NAME, bot_owner) and not ctx.author.moderator:
+            if stream_cap > 0 and not permit_bypass and not is_song_limit_exempt(ctx.author, CH.CHANNEL_NAME, bot_owner) and not ctx.author.moderator:
                 stream_count = await get_stream_request_count(connection, str(ctx.author.id), ctx.author.name)
                 if stream_count >= stream_cap:
                     await send_chat_message(stream_cap_message(ctx.author.name, stream_cap))
@@ -7598,12 +7320,12 @@ class TwitchBot(commands.AutoBot):
             song_block = await same_song_block_message(connection, song_id, song_name, artist_name, settings.get("same_song_minutes"))
             if song_block:
                 if permit_bypass:
-                    chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit for {song_name}")
+                    CH.chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit for {song_name}")
                 else:
                     await send_chat_message(song_block)
                     return
             artist_name = clean_request_artist(artist_name) or artist_name
-            song_requests[song_id] = {"user": ctx.author.name, "song_name": song_name, "artist_name": artist_name, "timestamp": time_right_now()}
+            CH.song_requests[song_id] = {"user": ctx.author.name, "song_name": song_name, "artist_name": artist_name, "timestamp": time_right_now()}
             # Add to Spotify queue
             request_url = f"https://api.spotify.com/v1/me/player/queue?uri={quote(str(song_id), safe='')}"
             async with httpClientSession() as queue_session:
@@ -7611,22 +7333,22 @@ class TwitchBot(commands.AutoBot):
                     if response.status == 200:
                         await send_chat_message(f"The song {song_name} by {artist_name} has been added to the queue.")
                         # The request landed, so a permit (if one let it through) is used now
-                        if permit_bypass and consume_song_permit(song_request_permits, ctx.author.name):
-                            chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit")
+                        if permit_bypass and consume_song_permit(CH.song_request_permits, ctx.author.name):
+                            CH.chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit")
                         try:
                             await add_stream_request(connection, str(ctx.author.id), ctx.author.name)
                         except Exception as count_err:
-                            api_logger.error(f"[SONG REQUEST] Failed to record stream request count: {count_err}")
+                            CH.api_logger.error(f"[SONG REQUEST] Failed to record stream request count: {count_err}")
                         try:
                             await record_open_song_request(connection, song_id, song_name, artist_name, ctx.author.name)
                         except Exception as analytics_err:
-                            api_logger.error(f"[SONG REQUEST] Failed to record analytics: {analytics_err}")
+                            CH.api_logger.error(f"[SONG REQUEST] Failed to record analytics: {analytics_err}")
                     else:
-                        api_logger.error(f"Spotify returned response code: {response.status}")
+                        CH.api_logger.error(f"Spotify returned response code: {response.status}")
                         error_message = SPOTIFY_ERROR_MESSAGES.get(response.status, "Spotify gave me an unknown error. Try again in a moment.")
                         await send_chat_message(f"Sorry, I couldn't add the song to the queue. {error_message}")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the songrequest command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the songrequest command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -7635,7 +7357,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='removesong')
     async def removesong_command(self, ctx: commands.Context):
         global bot_owner
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("removesong",))
@@ -7669,10 +7391,10 @@ class TwitchBot(commands.AutoBot):
                     await send_chat_message(f"There's no song at position {position}.")
                     return
                 await cursor.execute("DELETE FROM media_queue WHERE id=%s AND status='queued'", (row["id"],))
-            await specterSocket.emit('MEDIA_COMMAND', {'command': 'remove', 'code': API_TOKEN, 'id': row["id"]})
+            await CH.specterSocket.emit('MEDIA_COMMAND', {'command': 'remove', 'code': CH.API_TOKEN, 'id': row["id"]})
             await send_chat_message(f"Removed '{row['title']}' from the queue.")
         except Exception as e:
-            chat_logger.error(f"[MEDIA REMOVE] error: {e}")
+            CH.chat_logger.error(f"[MEDIA REMOVE] error: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -7680,9 +7402,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='skipsong', aliases=['skip'])
     async def skipsong_command(self, ctx: commands.Context):
-        global SPOTIFY_ERROR_MESSAGES, song_requests, bot_owner
+        global SPOTIFY_ERROR_MESSAGES, bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("skipsong",))
@@ -7708,7 +7430,7 @@ class TwitchBot(commands.AutoBot):
                                         req_data = await req_response.json()
                                         item = req_data.get("item")
                                         current_song_id = item.get("uri") if item else None
-                                        requested_user = song_requests.get(current_song_id, {}).get("user") if current_song_id else None
+                                        requested_user = CH.song_requests.get(current_song_id, {}).get("user") if current_song_id else None
                                         if not requested_user and current_song_id:
                                             await cursor.execute(
                                                 "SELECT requested_by FROM song_request_analytics WHERE in_queue=1 AND song_id=%s ORDER BY id DESC LIMIT 1",
@@ -7736,7 +7458,7 @@ class TwitchBot(commands.AutoBot):
                 add_usage('skipsong', bucket_key, cooldown_bucket)
             access_token = await get_spotify_access_token()
             if not access_token:
-                await specterSocket.emit('MEDIA_COMMAND', {'command': 'skip', 'code': API_TOKEN})
+                await CH.specterSocket.emit('MEDIA_COMMAND', {'command': 'skip', 'code': CH.API_TOKEN})
                 await send_chat_message("Skipping the current song.")
                 return
             headers = {"Authorization": f"Bearer {access_token}"}
@@ -7745,7 +7467,7 @@ class TwitchBot(commands.AutoBot):
                 device_id = None
                 async with session.get(device_url, headers=headers) as response:
                     if response.status != 200:
-                        api_logger.error(f"Spotify devices request returned response code: {response.status}")
+                        CH.api_logger.error(f"Spotify devices request returned response code: {response.status}")
                         error_message = SPOTIFY_ERROR_MESSAGES.get(response.status, "Spotify gave me an unknown error. Try again in a moment.")
                         await send_chat_message(f"Sorry, I couldn't skip the song. {error_message}")
                         return
@@ -7757,14 +7479,14 @@ class TwitchBot(commands.AutoBot):
                 next_url = f"https://api.spotify.com/v1/me/player/next?device_id={quote(str(device_id), safe='')}"
                 async with session.post(next_url, headers=headers) as response:
                     if response.status in (200, 204):
-                        api_logger.info(f"Song skipped successfully by {ctx.author.name}")
+                        CH.api_logger.info(f"Song skipped successfully by {ctx.author.name}")
                         await send_chat_message("Song skipped successfully.")
                     else:
-                        api_logger.error(f"Spotify returned response code: {response.status}")
+                        CH.api_logger.error(f"Spotify returned response code: {response.status}")
                         error_message = SPOTIFY_ERROR_MESSAGES.get(response.status, "Spotify gave me an unknown error. Try again in a moment.")
                         await send_chat_message(f"Sorry, I couldn't skip the song. {error_message}")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the skipsong command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the skipsong command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -7772,9 +7494,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='songqueue', aliases=['sq', 'queue'])
     async def songqueue_command(self, ctx: commands.Context):
-        global SPOTIFY_ERROR_MESSAGES, song_requests, bot_owner
+        global SPOTIFY_ERROR_MESSAGES, bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the songqueue command
@@ -7826,7 +7548,7 @@ class TwitchBot(commands.AutoBot):
                             if spotify_error:
                                 await send_chat_message(spotify_error)
                                 return
-                            current_song_requester = song_requests.get(song_id, {}).get("user") if song_id in song_requests else None
+                            current_song_requester = CH.song_requests.get(song_id, {}).get("user") if song_id in CH.song_requests else None
                             if song_name and artist_name:
                                 if current_song_requester:
                                     await send_chat_message(f"🎵 Now Playing: {song_name} by {artist_name} (requested by {current_song_requester})")
@@ -7838,7 +7560,7 @@ class TwitchBot(commands.AutoBot):
                                 song_id = song['uri']
                                 song_name = song['name']
                                 artist_name = song['artists'][0]['name']
-                                requester = song_requests.get(song_id, {}).get("user") if song_id in song_requests else None
+                                requester = CH.song_requests.get(song_id, {}).get("user") if song_id in CH.song_requests else None
                                 if requester:
                                     song_list.append(f"{idx}. {song_name} by {artist_name} (requested by {requester})")
                                 else:
@@ -7859,12 +7581,12 @@ class TwitchBot(commands.AutoBot):
                     else:
                         error_message = SPOTIFY_ERROR_MESSAGES.get(response.status, "Something went wrong with Spotify. Please try again soon.")
                         await send_chat_message(f"Sorry, I couldn't fetch the queue. {error_message}")
-                        api_logger.error(f"Spotify returned response code: {response.status}")
+                        CH.api_logger.error(f"Spotify returned response code: {response.status}")
         except GeneratorExit:
-            api_logger.info("Songqueue command cancelled due to shutdown")
+            CH.api_logger.info("Songqueue command cancelled due to shutdown")
             raise
         except Exception as e:
-            api_logger.error(f"Error in songqueue_command: {e}")
+            CH.api_logger.error(f"Error in songqueue_command: {e}")
             try:
                 await send_chat_message("Something went wrong while fetching the song queue. Please try again later.")
             except:
@@ -7877,7 +7599,7 @@ class TwitchBot(commands.AutoBot):
     async def hug_command(self, ctx: commands.Context, mentioned_username: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the hug command
@@ -7912,7 +7634,7 @@ class TwitchBot(commands.AutoBot):
                 # Check if the mentioned username is valid on Twitch
                 is_valid_user = await is_valid_twitch_user(mentioned_username)
                 if not is_valid_user:
-                    chat_logger.error(f"User {mentioned_username} does not exist on Twitch. Instead, you hugged the air.")
+                    CH.chat_logger.error(f"User {mentioned_username} does not exist on Twitch. Instead, you hugged the air.")
                     await send_chat_message(f"The user @{mentioned_username} does not exist on Twitch.")
                     return
                 # Increment hug count in the database
@@ -7928,21 +7650,21 @@ class TwitchBot(commands.AutoBot):
                 if hug_count_result:
                     hug_count = hug_count_result.get("hug_count")
                     # Send the message
-                    chat_logger.info(f"{mentioned_username} has been hugged by {ctx.author.name}. They have been hugged: {hug_count}")
+                    CH.chat_logger.info(f"{mentioned_username} has been hugged by {ctx.author.name}. They have been hugged: {hug_count}")
                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("hug",))
                     hug_options = parse_command_options_json(await cursor.fetchone())
                     await send_chat_message(resolve_builtin_chat_message(
                         hug_options, "hug", "message",
                         {"(target)": mentioned_username, "(user)": ctx.author.name, "(count)": hug_count},
                     ))
-                    if mentioned_username.lower() == BOT_USERNAME.lower():
+                    if mentioned_username.lower() == CH.BOT_USERNAME.lower():
                         author = ctx.author.name
                         await return_the_action_back(ctx, author, "hug")
                 else:
-                    chat_logger.error(f"No hug count found for user: {mentioned_username}")
+                    CH.chat_logger.error(f"No hug count found for user: {mentioned_username}")
                     await send_chat_message(f"Sorry @{ctx.author.name}, you can't hug @{mentioned_username} right now, there's an issue in my system.")
         except Exception as e:
-            chat_logger.error(f"Error in hug command: {e}")
+            CH.chat_logger.error(f"Error in hug command: {e}")
             await send_chat_message("An error occurred while processing the command.")
         finally:
             if connection:
@@ -7952,7 +7674,7 @@ class TwitchBot(commands.AutoBot):
     async def highfive_command(self, ctx: commands.Context, mentioned_username: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the hug command
@@ -7987,7 +7709,7 @@ class TwitchBot(commands.AutoBot):
                 # Check if the mentioned username is valid on Twitch
                 is_valid_user = await is_valid_twitch_user(mentioned_username)
                 if not is_valid_user:
-                    chat_logger.error(f"User {mentioned_username} does not exist on Twitch. You swung and hit only air.")
+                    CH.chat_logger.error(f"User {mentioned_username} does not exist on Twitch. You swung and hit only air.")
                     await send_chat_message(f"The user @{mentioned_username} does not exist on Twitch.")
                     return
                 # Increment highfive count in the database
@@ -8003,21 +7725,21 @@ class TwitchBot(commands.AutoBot):
                 if highfive_count_result:
                     highfive_count = highfive_count_result.get("highfive_count")
                     # Send the message
-                    chat_logger.info(f"{mentioned_username} has been high-fived by {ctx.author.name}. They have been high-fived: {highfive_count}")
+                    CH.chat_logger.info(f"{mentioned_username} has been high-fived by {ctx.author.name}. They have been high-fived: {highfive_count}")
                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("highfive",))
                     highfive_options = parse_command_options_json(await cursor.fetchone())
                     await send_chat_message(resolve_builtin_chat_message(
                         highfive_options, "highfive", "message",
                         {"(target)": mentioned_username, "(user)": ctx.author.name, "(count)": highfive_count},
                     ))
-                    if mentioned_username.lower() == BOT_USERNAME.lower():
+                    if mentioned_username.lower() == CH.BOT_USERNAME.lower():
                         author = ctx.author.name
                         await return_the_action_back(ctx, author, "highfive")
                 else:
-                    chat_logger.error(f"No high-five count found for user: {mentioned_username}")
+                    CH.chat_logger.error(f"No high-five count found for user: {mentioned_username}")
                     await send_chat_message(f"Sorry @{ctx.author.name}, you can't high-five @{mentioned_username} right now, there's an issue in my system.")
         except Exception as e:
-            chat_logger.error(f"Error in highfive command: {e}")
+            CH.chat_logger.error(f"Error in highfive command: {e}")
             await send_chat_message("An error occurred while processing the command.")
         finally:
             if connection:
@@ -8027,7 +7749,7 @@ class TwitchBot(commands.AutoBot):
     async def kiss_command(self, ctx: commands.Context, mentioned_username: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the kiss command
@@ -8062,7 +7784,7 @@ class TwitchBot(commands.AutoBot):
                 # Check if the mentioned username is valid on Twitch
                 is_valid_user = await is_valid_twitch_user(mentioned_username)
                 if not is_valid_user:
-                    chat_logger.error(f"User {mentioned_username} does not exist on Twitch. You kissed the air.")
+                    CH.chat_logger.error(f"User {mentioned_username} does not exist on Twitch. You kissed the air.")
                     await send_chat_message(f"The user @{mentioned_username} does not exist on Twitch.")
                     return
                 # Increment kiss count in the database
@@ -8078,21 +7800,21 @@ class TwitchBot(commands.AutoBot):
                 if kiss_count_result:
                     kiss_count = kiss_count_result.get("kiss_count")
                     # Send the message
-                    chat_logger.info(f"{mentioned_username} has been kissed by {ctx.author.name}. They have been kissed: {kiss_count}")
+                    CH.chat_logger.info(f"{mentioned_username} has been kissed by {ctx.author.name}. They have been kissed: {kiss_count}")
                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("kiss",))
                     kiss_options = parse_command_options_json(await cursor.fetchone())
                     await send_chat_message(resolve_builtin_chat_message(
                         kiss_options, "kiss", "message",
                         {"(target)": mentioned_username, "(user)": ctx.author.name, "(count)": kiss_count},
                     ))
-                    if mentioned_username.lower() == BOT_USERNAME.lower():
+                    if mentioned_username.lower() == CH.BOT_USERNAME.lower():
                         author = ctx.author.name
                         await return_the_action_back(ctx, author, "kiss")
                 else:
-                    chat_logger.error(f"No kiss count found for user: {mentioned_username}")
+                    CH.chat_logger.error(f"No kiss count found for user: {mentioned_username}")
                     await send_chat_message(f"Sorry @{ctx.author.name}, you can't kiss @{mentioned_username} right now, there's an issue in my system.")
         except Exception as e:
-            chat_logger.error(f"Error in kiss command: {e}")
+            CH.chat_logger.error(f"Error in kiss command: {e}")
             await send_chat_message("An error occurred while processing the command.")
         finally:
             if connection:
@@ -8102,7 +7824,7 @@ class TwitchBot(commands.AutoBot):
     async def ping_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -8135,7 +7857,7 @@ class TwitchBot(commands.AutoBot):
                         match = re.search(r"time=(\d+\.\d+) ms", output)
                         if match:
                             ping_time = match.group(1)
-                            bot_logger.info(f"Pong: {ping_time} ms")
+                            CH.bot_logger.info(f"Pong: {ping_time} ms")
                             # Updated message to make it clear to the user
                             await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("ping",))
                             ping_options = parse_command_options_json(await cursor.fetchone())
@@ -8148,13 +7870,13 @@ class TwitchBot(commands.AutoBot):
                             else:
                                 await send_chat_message(f'Pong: {ping_time} ms – Response time from the bot server to the internet.')
                         else:
-                            bot_logger.error(f"Error Pinging. {output}")
+                            CH.bot_logger.error(f"Error Pinging. {output}")
                             await send_chat_message(f'Error pinging the internet from the bot server.')
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to use the ping command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the ping command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"Error in ping_command: {e}")
+            CH.chat_logger.error(f"Error in ping_command: {e}")
             await send_chat_message(f"An error occurred while executing the command. {e}")
         finally:
             if connection:
@@ -8164,7 +7886,7 @@ class TwitchBot(commands.AutoBot):
     async def translate_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -8200,19 +7922,19 @@ class TwitchBot(commands.AutoBot):
                             translate_message = await asyncio_wait_for(asyncio.to_thread(translator(source='auto', target='en').translate, text=message), timeout=10)
                             await send_chat_message(f"Translation: {translate_message}")
                         except asyncioTimeoutError:
-                            chat_logger.error(f"Translation timed out for: {message[:100]}")
+                            CH.chat_logger.error(f"Translation timed out for: {message[:100]}")
                             await send_chat_message("Translation timed out, please try again.")
                         except AttributeError as ae:
-                            chat_logger.error(f"AttributeError: {ae}")
+                            CH.chat_logger.error(f"AttributeError: {ae}")
                             await send_chat_message("An error occurred while detecting the language.")
                         except Exception as e:
-                            chat_logger.error(f"Translating error: {e}")
+                            CH.chat_logger.error(f"Translating error: {e}")
                             await send_chat_message("An error occurred while translating the message.")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to use the translate command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the translate command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"Error in translate_command: {e}")
+            CH.chat_logger.error(f"Error in translate_command: {e}")
             await send_chat_message(f"An error occurred while executing the command. {e}")
         finally:
             if connection:
@@ -8220,9 +7942,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='cheerleader', aliases=['bitsleader'])
     async def cheerleader_command(self, ctx: commands.Context):
-        global bot_owner, CLIENT_ID, CHANNEL_AUTH
+        global bot_owner, CLIENT_ID
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -8245,7 +7967,7 @@ class TwitchBot(commands.AutoBot):
                         add_usage('cheerleader', bucket_key, cooldown_bucket)
                         headers = {
                             'Client-ID': CLIENT_ID,
-                            'Authorization': f'Bearer {CHANNEL_AUTH}'
+                            'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
                         }
                         params = {
                             'count': 1
@@ -8274,10 +7996,10 @@ class TwitchBot(commands.AutoBot):
                                 else:
                                     await send_chat_message("Sorry, I couldn't fetch the leaderboard.")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to use the cheerleader command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the cheerleader command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"Error in cheerleader_command: {e}")
+            CH.chat_logger.error(f"Error in cheerleader_command: {e}")
             await send_chat_message(f"An error occurred while executing the command. {e}")
         finally:
             if connection:
@@ -8285,9 +8007,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='mybits')
     async def mybits_command(self, ctx: commands.Context):
-        global bot_owner, CLIENT_ID, CHANNEL_AUTH
+        global bot_owner, CLIENT_ID
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -8318,7 +8040,7 @@ class TwitchBot(commands.AutoBot):
                             db_bits = 0
                         headers = {
                             'Client-ID': CLIENT_ID,
-                            'Authorization': f'Bearer {CHANNEL_AUTH}'
+                            'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
                         }
                         params = {
                             'user_id': user_id
@@ -8327,7 +8049,7 @@ class TwitchBot(commands.AutoBot):
                             async with session.get('https://api.twitch.tv/helix/bits/leaderboard', headers=headers, params=params) as response:
                                 if response.status == 200:
                                     data = await response.json()
-                                    api_logger.info(f"Twitch Leaderboard: {data}")
+                                    CH.api_logger.info(f"Twitch Leaderboard: {data}")
                                     # Filter out only the data for the current user_id
                                     user_data = next((user for user in data['data'] if user['user_id'] == str(user_id)), None)
                                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("mybits",))
@@ -8358,10 +8080,10 @@ class TwitchBot(commands.AutoBot):
                                 else:
                                     await send_chat_message("Sorry, I couldn't fetch your bits information.")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to use the mybits command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the mybits command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"Error in mybits_command: {e}")
+            CH.chat_logger.error(f"Error in mybits_command: {e}")
             await send_chat_message(f"An error occurred while executing the command. {e}")
         finally:
             if connection:
@@ -8371,7 +8093,7 @@ class TwitchBot(commands.AutoBot):
     async def lurk_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("lurk",))
@@ -8383,7 +8105,7 @@ class TwitchBot(commands.AutoBot):
                     if status == 'Disabled' and ctx.author.name != bot_owner:
                         return
                     if not await command_permissions(permissions, ctx.author):
-                        chat_logger.info(f"{ctx.author.name} tried to use the lurk command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the lurk command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
                         return
                     # Check cooldown
@@ -8394,9 +8116,9 @@ class TwitchBot(commands.AutoBot):
                     add_usage('lurk', bucket_key, cooldown_bucket)
                     user_id = str(ctx.author.id)
                     now = time_right_now()
-                    if ctx.author.name.lower() == CHANNEL_NAME.lower():
+                    if ctx.author.name.lower() == CH.CHANNEL_NAME.lower():
                         await send_chat_message(f"You cannot lurk in your own channel, Streamer.")
-                        chat_logger.info(f"{ctx.author.name} tried to lurk in their own channel.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to lurk in their own channel.")
                         return
                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("lurk",))
                     lurk_options = parse_command_options_json(await cursor.fetchone())
@@ -8411,9 +8133,9 @@ class TwitchBot(commands.AutoBot):
                             lurk_duration = now - previous_start_time
                             time_string = format_lurk_time(lurk_duration)
                             message_key = "message_continue"
-                            chat_logger.info(f"{ctx.author.name} refreshed their lurk time after {time_string}.")
+                            CH.chat_logger.info(f"{ctx.author.name} refreshed their lurk time after {time_string}.")
                         else:
-                            chat_logger.info(f"{ctx.author.name} is now lurking.")
+                            CH.chat_logger.info(f"{ctx.author.name} is now lurking.")
                     lurk_message = resolve_builtin_chat_message(
                         lurk_options, "lurk", message_key,
                         {"(user)": ctx.author.name, "(time)": time_string},
@@ -8427,7 +8149,7 @@ class TwitchBot(commands.AutoBot):
                     )
                     await connection.commit()
         except Exception as e:
-            chat_logger.error(f"Error in lurk_command: {e}")
+            CH.chat_logger.error(f"Error in lurk_command: {e}")
             await send_chat_message(f"Thanks for lurking! See you soon.")
         finally:
             if connection:
@@ -8437,7 +8159,7 @@ class TwitchBot(commands.AutoBot):
     async def lurking_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("lurking",))
@@ -8449,7 +8171,7 @@ class TwitchBot(commands.AutoBot):
                     if status == 'Disabled' and ctx.author.name != bot_owner:
                         return
                     if not await command_permissions(permissions, ctx.author):
-                        chat_logger.info(f"{ctx.author.name} tried to use the lurking command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the lurking command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
                         return
                     # Check cooldown
@@ -8459,9 +8181,9 @@ class TwitchBot(commands.AutoBot):
                     # Record usage right away so overlapping uses can't both pass the cooldown
                     add_usage('lurking', bucket_key, cooldown_bucket)
                     user_id = str(ctx.author.id)
-                    if ctx.author.name.lower() == CHANNEL_NAME.lower():
+                    if ctx.author.name.lower() == CH.CHANNEL_NAME.lower():
                         await send_chat_message(f"Streamer, you're always present!")
-                        chat_logger.info(f"{ctx.author.name} tried to check lurk time in their own channel.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to check lurk time in their own channel.")
                         return
                     await cursor.execute('SELECT start_time FROM lurk_times WHERE user_id = %s', (user_id,))
                     result = await cursor.fetchone()
@@ -8475,15 +8197,15 @@ class TwitchBot(commands.AutoBot):
                             lurking_options, "lurking", "message",
                             {"(user)": ctx.author.name, "(time)": time_string},
                         ))
-                        chat_logger.info(f"{ctx.author.name} checked their lurk time: {time_string}.")
+                        CH.chat_logger.info(f"{ctx.author.name} checked their lurk time: {time_string}.")
                     else:
                         await send_chat_message(resolve_builtin_chat_message(
                             lurking_options, "lurking", "message_not",
                             {"(user)": ctx.author.name},
                         ))
-                        chat_logger.info(f"{ctx.author.name} tried to check lurk time but is not lurking.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to check lurk time but is not lurking.")
         except Exception as e:
-            chat_logger.error(f"Error in lurking_command: {e}")
+            CH.chat_logger.error(f"Error in lurking_command: {e}")
             await send_chat_message(f"Oops, something went wrong while trying to check your lurk time.")
         finally:
             if connection:
@@ -8493,7 +8215,7 @@ class TwitchBot(commands.AutoBot):
     async def lurklead_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("lurklead",))
@@ -8505,7 +8227,7 @@ class TwitchBot(commands.AutoBot):
                     if status == 'Disabled' and ctx.author.name != bot_owner:
                         return
                     if not await command_permissions(permissions, ctx.author):
-                        chat_logger.info(f"{ctx.author.name} tried to use the lurklead command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the lurklead command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
                         return
                     # Check cooldown
@@ -8525,7 +8247,7 @@ class TwitchBot(commands.AutoBot):
                             try:
                                 start_time = parse_lurk_start_time(lurker['start_time'])
                             except (TypeError, ValueError) as parse_err:
-                                chat_logger.error(f"Could not parse lurk start_time for user {user_id}: {parse_err}")
+                                CH.chat_logger.error(f"Could not parse lurk start_time for user {user_id}: {parse_err}")
                                 continue
                             lurk_duration = now - start_time
                             if longest_lurk is None or lurk_duration.total_seconds() > longest_lurk.total_seconds():
@@ -8536,17 +8258,17 @@ class TwitchBot(commands.AutoBot):
                             if display_name:
                                 time_string = format_lurk_time(longest_lurk)
                                 await send_chat_message(f"{display_name} is currently lurking the most with {time_string} on the clock.")
-                                chat_logger.info(f"Lurklead command run. User {display_name} has the longest lurk time of {time_string}.")
+                                CH.chat_logger.info(f"Lurklead command run. User {display_name} has the longest lurk time of {time_string}.")
                             else:
                                 await send_chat_message("There was an issue retrieving the display name of the lurk leader.")
                         else:
                             await send_chat_message("No one is currently lurking.")
-                            chat_logger.info("Lurklead command run but no lurkers found.")
+                            CH.chat_logger.info("Lurklead command run but no lurkers found.")
                     except Exception as e:
-                        chat_logger.error(f"Error in lurklead_command: {e}")
+                        CH.chat_logger.error(f"Error in lurklead_command: {e}")
                         await send_chat_message("Oops, something went wrong while trying to find the lurk leader.")
         except Exception as e:
-            chat_logger.error(f"Error in lurklead_command: {e}")
+            CH.chat_logger.error(f"Error in lurklead_command: {e}")
             await send_chat_message("Oops, something went wrong while trying to check the command status.")
         finally:
             if connection:
@@ -8556,7 +8278,7 @@ class TwitchBot(commands.AutoBot):
     async def unlurk_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("unlurk",))
@@ -8577,9 +8299,9 @@ class TwitchBot(commands.AutoBot):
                     # Record usage right away so overlapping uses can't both pass the cooldown
                     add_usage('unlurk', bucket_key, cooldown_bucket)
                     user_id = str(ctx.author.id)
-                    if ctx.author.name.lower() == CHANNEL_NAME.lower():
+                    if ctx.author.name.lower() == CH.CHANNEL_NAME.lower():
                         await send_chat_message(f"Streamer, you've been here all along!")
-                        chat_logger.info(f"{ctx.author.name} tried to unlurk in their own channel.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to unlurk in their own channel.")
                         return
                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("unlurk",))
                     unlurk_options = parse_command_options_json(await cursor.fetchone())
@@ -8594,17 +8316,17 @@ class TwitchBot(commands.AutoBot):
                                 start_time = parse_lurk_start_time(result["start_time"])
                                 time_string = format_lurk_time(time_right_now() - start_time)
                             except (ValueError, TypeError) as parse_err:
-                                chat_logger.error(f"Could not parse start_time '{result['start_time']}' for {ctx.author.name}: {parse_err}")
+                                CH.chat_logger.error(f"Could not parse start_time '{result['start_time']}' for {ctx.author.name}: {parse_err}")
                         await cursor.execute('DELETE FROM lurk_times WHERE user_id = %s', (user_id,))
                         await connection.commit()
                         if time_string:
-                            chat_logger.info(f"{ctx.author.name} is no longer lurking. Time lurking: {time_string}")
+                            CH.chat_logger.info(f"{ctx.author.name} is no longer lurking. Time lurking: {time_string}")
                             await send_chat_message(resolve_builtin_chat_message(
                                 unlurk_options, "unlurk", "message_timed",
                                 {"(user)": ctx.author.name, "(time)": time_string},
                             ))
                         else:
-                            chat_logger.info(f"{ctx.author.name} is no longer lurking.")
+                            CH.chat_logger.info(f"{ctx.author.name} is no longer lurking.")
                             await send_chat_message(resolve_builtin_chat_message(
                                 unlurk_options, "unlurk", "message",
                                 {"(user)": ctx.author.name},
@@ -8615,7 +8337,7 @@ class TwitchBot(commands.AutoBot):
                             {"(user)": ctx.author.name},
                         ))
         except Exception as e:
-            chat_logger.error(f"Error in unlurk_command: {e}... Time now: {time_right_now()}... User Time {start_time if 'start_time' in locals() else 'N/A'}")
+            CH.chat_logger.error(f"Error in unlurk_command: {e}... Time now: {time_right_now()}... User Time {start_time if 'start_time' in locals() else 'N/A'}")
             await send_chat_message("Oops, something went wrong with the unlurk command.")
         finally:
             if connection:
@@ -8625,7 +8347,7 @@ class TwitchBot(commands.AutoBot):
     async def userslurking_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("userslurking",))
@@ -8637,7 +8359,7 @@ class TwitchBot(commands.AutoBot):
                     if status == 'Disabled' and ctx.author.name != bot_owner:
                         return
                     if not await command_permissions(permissions, ctx.author):
-                        chat_logger.info(f"{ctx.author.name} tried to use the userslurking command but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to use the userslurking command but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
                         return
                     # Check cooldown
@@ -8653,9 +8375,9 @@ class TwitchBot(commands.AutoBot):
                     await send_chat_message("No one is currently lurking.")
                 else:
                     await send_chat_message(f"There are currently {count} user{'s' if count != 1 else ''} lurking.")
-                chat_logger.info(f"{ctx.author.name} checked the number of lurkers: {count}.")
+                CH.chat_logger.info(f"{ctx.author.name} checked the number of lurkers: {count}.")
         except Exception as e:
-            chat_logger.error(f"Error in userslurking_command: {e}")
+            CH.chat_logger.error(f"Error in userslurking_command: {e}")
             await send_chat_message("Oops, something went wrong while trying to check the number of lurkers.")
         finally:
             if connection:
@@ -8663,9 +8385,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='clip')
     async def clip_command(self, ctx: commands.Context):
-        global stream_online, bot_owner, CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+        global bot_owner, CLIENT_ID
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("clip",))
@@ -8685,15 +8407,15 @@ class TwitchBot(commands.AutoBot):
                         return
                     # Record usage right away so overlapping uses can't both pass the cooldown
                     add_usage('clip', bucket_key, cooldown_bucket)
-                    if not stream_online:
+                    if not CH.stream_online:
                         await send_chat_message("Sorry, I can only create clips while the stream is online.")
                         return
                     headers = {
                         "Client-ID": CLIENT_ID,
-                        "Authorization": f"Bearer {CHANNEL_AUTH}"
+                        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
                     }
                     params = {
-                        "broadcaster_id": CHANNEL_ID
+                        "broadcaster_id": CH.CHANNEL_ID
                     }
                     async with httpClientSession() as session:
                         async with session.post('https://api.twitch.tv/helix/clips', headers=headers, params=params) as clip_response:
@@ -8704,19 +8426,19 @@ class TwitchBot(commands.AutoBot):
                                 await send_chat_message(f"{ctx.author.name} created a clip: {clip_url}")
                                 marker_description = f"Clip creation by {ctx.author.name}"
                                 if await make_stream_marker(marker_description):
-                                    twitch_logger.info(f"A stream marker was created for the clip: {marker_description}.")
+                                    CH.twitch_logger.info(f"A stream marker was created for the clip: {marker_description}.")
                                 else:
-                                    twitch_logger.info("Failed to create a stream marker for the clip.")
+                                    CH.twitch_logger.info("Failed to create a stream marker for the clip.")
                             else:
                                 marker_description = f"Failed to create clip."
                                 if await make_stream_marker(marker_description):
-                                    twitch_logger.info(f"A stream marker was created for the clip: {marker_description}.")
+                                    CH.twitch_logger.info(f"A stream marker was created for the clip: {marker_description}.")
                                 else:
-                                    twitch_logger.info("Failed to create a stream marker for the clip.")
+                                    CH.twitch_logger.info("Failed to create a stream marker for the clip.")
                                 await send_chat_message(marker_description)
-                                twitch_logger.error(f"Clip Error Code: {clip_response.status}")
+                                CH.twitch_logger.error(f"Clip Error Code: {clip_response.status}")
         except Exception as e:
-            twitch_logger.error(f"Error in clip_command: {e}")
+            CH.twitch_logger.error(f"Error in clip_command: {e}")
             await send_chat_message("An error occurred while executing the clip command.")
         finally:
             if connection:
@@ -8724,9 +8446,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='marker')
     async def marker_command(self, ctx: commands.Context, *, description: str = None):
-        global stream_online, bot_owner
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("marker",))
@@ -8746,7 +8468,7 @@ class TwitchBot(commands.AutoBot):
                         return
                     # Record usage right away so overlapping uses can't both pass the cooldown
                     add_usage('marker', bucket_key, cooldown_bucket)
-                    if not stream_online:
+                    if not CH.stream_online:
                         await send_chat_message("Sorry, I can only create stream markers while the stream is online.")
                         return
                     # No text gives a default description; Twitch caps marker descriptions at 140 characters
@@ -8755,7 +8477,7 @@ class TwitchBot(commands.AutoBot):
                     created, marker_reason = await make_stream_marker(marker_description, with_reason=True)
                     if created:
                         await send_chat_message(f"{ctx.author.name} created a stream marker.")
-                        twitch_logger.info(f"A stream marker was created: {marker_description}.")
+                        CH.twitch_logger.info(f"A stream marker was created: {marker_description}.")
                     elif marker_reason == "rerun":
                         await send_chat_message("Stream markers can't be added while a rerun is playing.")
                     elif marker_reason == "vod_disabled":
@@ -8764,9 +8486,9 @@ class TwitchBot(commands.AutoBot):
                         await send_chat_message("Sorry, I can only create stream markers while the stream is online.")
                     else:
                         await send_chat_message("Failed to create a stream marker.")
-                        twitch_logger.error("Failed to create a stream marker.")
+                        CH.twitch_logger.error("Failed to create a stream marker.")
         except Exception as e:
-            twitch_logger.error(f"Error in marker_command: {e}")
+            CH.twitch_logger.error(f"Error in marker_command: {e}")
             await send_chat_message("An error occurred while executing the marker command.")
         finally:
             if connection:
@@ -8774,9 +8496,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='subscription', aliases=['mysub'])
     async def subscription_command(self, ctx: commands.Context):
-        global bot_owner, CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+        global bot_owner, CLIENT_ID
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("subscription",))
@@ -8799,10 +8521,10 @@ class TwitchBot(commands.AutoBot):
                     user_id = ctx.author.id
                     headers = {
                         "Client-ID": CLIENT_ID,
-                        "Authorization": f"Bearer {CHANNEL_AUTH}"
+                        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
                     }
                     params = {
-                        "broadcaster_id": CHANNEL_ID,
+                        "broadcaster_id": CH.CHANNEL_ID,
                         "user_id": user_id
                     }
                     tier_mapping = {
@@ -8827,25 +8549,25 @@ class TwitchBot(commands.AutoBot):
                                         if is_gift:
                                             await send_chat_message(resolve_builtin_chat_message(
                                                 sub_options, "subscription", "message_gift",
-                                                {"(user)": user_name, "(gifter)": gifter_name, "(tier)": tier_name, "(channel)": CHANNEL_NAME},
+                                                {"(user)": user_name, "(gifter)": gifter_name, "(tier)": tier_name, "(channel)": CH.CHANNEL_NAME},
                                             ))
                                         else:
                                             await send_chat_message(resolve_builtin_chat_message(
                                                 sub_options, "subscription", "message",
-                                                {"(user)": user_name, "(tier)": tier_name, "(channel)": CHANNEL_NAME},
+                                                {"(user)": user_name, "(tier)": tier_name, "(channel)": CH.CHANNEL_NAME},
                                             ))
                                 else:
                                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("subscription",))
                                     sub_options = parse_command_options_json(await cursor.fetchone())
                                     await send_chat_message(resolve_builtin_chat_message(
                                         sub_options, "subscription", "message_none",
-                                        {"(channel)": CHANNEL_NAME},
+                                        {"(channel)": CH.CHANNEL_NAME},
                                     ))
                             else:
                                 await send_chat_message("Failed to retrieve subscription information. Please try again later.")
-                                twitch_logger.error(f"Failed to retrieve subscription information. Status code: {subscription_response.status}")
+                                CH.twitch_logger.error(f"Failed to retrieve subscription information. Status code: {subscription_response.status}")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the subscription command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the subscription command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -8853,9 +8575,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='uptime')
     async def uptime_command(self, ctx: commands.Context):
-        global stream_online, bot_owner, CLIENT_ID, CHANNEL_AUTH, CHANNEL_NAME
+        global bot_owner, CLIENT_ID
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the uptime command
@@ -8880,18 +8602,18 @@ class TwitchBot(commands.AutoBot):
                 add_usage('uptime', bucket_key, cooldown_bucket)
                 await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("uptime",))
                 uptime_options = parse_command_options_json(await cursor.fetchone())
-                if not stream_online:
+                if not CH.stream_online:
                     await send_chat_message(resolve_builtin_chat_message(
-                        uptime_options, "uptime", "message_offline", {"(channel)": CHANNEL_NAME},
+                        uptime_options, "uptime", "message_offline", {"(channel)": CH.CHANNEL_NAME},
                     ))
                     return
                 if await command_permissions(permissions, ctx.author):
                     headers = {
                         'Client-ID': CLIENT_ID,
-                        'Authorization': f'Bearer {CHANNEL_AUTH}'
+                        'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
                     }
                     params = {
-                        'user_login': CHANNEL_NAME,
+                        'user_login': CH.CHANNEL_NAME,
                         'type': 'live'
                     }
                     try:
@@ -8908,24 +8630,24 @@ class TwitchBot(commands.AutoBot):
                                         minutes, seconds = divmod(remainder, 60)
                                         await send_chat_message(resolve_builtin_chat_message(
                                             uptime_options, "uptime", "message",
-                                            {"(hours)": hours, "(minutes)": minutes, "(seconds)": seconds, "(channel)": CHANNEL_NAME},
+                                            {"(hours)": hours, "(minutes)": minutes, "(seconds)": seconds, "(channel)": CH.CHANNEL_NAME},
                                         ))
-                                        chat_logger.info(f"{CHANNEL_NAME} has been online for {uptime}.")
+                                        CH.chat_logger.info(f"{CH.CHANNEL_NAME} has been online for {uptime}.")
                                     else:
                                         await send_chat_message(resolve_builtin_chat_message(
-                                            uptime_options, "uptime", "message_offline", {"(channel)": CHANNEL_NAME},
+                                            uptime_options, "uptime", "message_offline", {"(channel)": CH.CHANNEL_NAME},
                                         ))
-                                        api_logger.info(f"{CHANNEL_NAME} is currently offline.")
+                                        CH.api_logger.info(f"{CH.CHANNEL_NAME} is currently offline.")
                                 else:
                                     await send_chat_message(f"Failed to retrieve stream data. Status: {response.status}")
-                                    chat_logger.error(f"Failed to retrieve stream data. Status: {response.status}")
+                                    CH.chat_logger.error(f"Failed to retrieve stream data. Status: {response.status}")
                     except Exception as e:
-                        chat_logger.error(f"Error retrieving stream data: {e}")
+                        CH.chat_logger.error(f"Error retrieving stream data: {e}")
                         await send_chat_message("Oops, something went wrong while trying to check uptime.")
                 else:
                     await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the uptime command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the uptime command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -8934,7 +8656,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='wordreplaceoff')
     async def word_replace_off_command(self, ctx: commands.Context):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "wordreplaceoff")
@@ -8957,7 +8679,7 @@ class TwitchBot(commands.AutoBot):
                 else:
                     await send_chat_message("Word replace is already off for you.")
         except Exception as e:
-            chat_logger.error(f"[WORDREPLACE] Error in wordreplaceoff: {e}")
+            CH.chat_logger.error(f"[WORDREPLACE] Error in wordreplaceoff: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -8965,7 +8687,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='wordreplaceon')
     async def word_replace_on_command(self, ctx: commands.Context):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "wordreplaceon")
@@ -8988,7 +8710,7 @@ class TwitchBot(commands.AutoBot):
                 else:
                     await send_chat_message("Word replace is already on for you.")
         except Exception as e:
-            chat_logger.error(f"[WORDREPLACE] Error in wordreplaceon: {e}")
+            CH.chat_logger.error(f"[WORDREPLACE] Error in wordreplaceon: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -8997,7 +8719,7 @@ class TwitchBot(commands.AutoBot):
     async def typo_command(self, ctx: commands.Context, mentioned_username: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the typo command
@@ -9020,12 +8742,12 @@ class TwitchBot(commands.AutoBot):
                     return
                 # Record usage right away so overlapping uses can't both pass the cooldown
                 add_usage('typo', bucket_key, cooldown_bucket)
-                chat_logger.info("Typo Command ran.")
+                CH.chat_logger.info("Typo Command ran.")
                 # Determine the target user: mentioned user or the command caller
                 target_user = mentioned_username.lower().lstrip('@') if mentioned_username else ctx.author.name.lower()
                 # Check if the target is the broadcaster
-                if target_user == CHANNEL_NAME.lower():
-                    if ctx.author.name.lower() == CHANNEL_NAME.lower():
+                if target_user == CH.CHANNEL_NAME.lower():
+                    if ctx.author.name.lower() == CH.CHANNEL_NAME.lower():
                         await send_chat_message("Dear Streamer, you can never have a typo in your own channel.")
                     else:
                         await send_chat_message("The streamer cannot have a typo count.")
@@ -9038,10 +8760,10 @@ class TwitchBot(commands.AutoBot):
                 result = await cursor.fetchone()
                 typo_count = result.get("typo_count") if result else 0
                 # Send the message
-                chat_logger.info(f"{target_user} has made a new typo in chat, their count is now at {typo_count}.")
+                CH.chat_logger.info(f"{target_user} has made a new typo in chat, their count is now at {typo_count}.")
                 await send_chat_message(f"Congratulations {target_user}, you've made a typo! You've made a typo in chat {typo_count} times.")
         except Exception as e:
-            chat_logger.error(f"Error in typo_command: {e}", exc_info=True)
+            CH.chat_logger.error(f"Error in typo_command: {e}", exc_info=True)
             await send_chat_message(f"An error occurred while trying to add to your typo count.")
         finally:
             if connection:
@@ -9051,7 +8773,7 @@ class TwitchBot(commands.AutoBot):
     async def typos_command(self, ctx: commands.Context, mentioned_username: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the typos command
@@ -9066,7 +8788,7 @@ class TwitchBot(commands.AutoBot):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
-                    chat_logger.info(f"{ctx.author.name} tried to use the typos command but lacked permissions.")
+                    CH.chat_logger.info(f"{ctx.author.name} tried to use the typos command but lacked permissions.")
                     await send_chat_message("You do not have the required permissions to use this command.")
                     return
                 # Check cooldown
@@ -9075,19 +8797,19 @@ class TwitchBot(commands.AutoBot):
                     return
                 # Record usage right away so overlapping uses can't both pass the cooldown
                 add_usage('typos', bucket_key, cooldown_bucket)
-                chat_logger.info("Typos Command ran.")
+                CH.chat_logger.info("Typos Command ran.")
                 target_user = (mentioned_username or ctx.author.name).lstrip('@').lower()
                 # The streamer can look up anyone; only their own count gets the joke
-                if target_user == CHANNEL_NAME.lower():
+                if target_user == CH.CHANNEL_NAME.lower():
                     await send_chat_message(f"Dear Streamer, you can never have a typo in your own channel.")
                     return
                 await cursor.execute('SELECT typo_count FROM user_typos WHERE username = %s', (target_user,))
                 result = await cursor.fetchone()
                 typo_count = result.get("typo_count") if result else 0
-                chat_logger.info(f"{target_user} has made {typo_count} typos in chat.")
+                CH.chat_logger.info(f"{target_user} has made {typo_count} typos in chat.")
                 await send_chat_message(f"{target_user} has made {typo_count} typos in chat.")
         except Exception as e:
-            chat_logger.error(f"Error in typos_command: {e}")
+            CH.chat_logger.error(f"Error in typos_command: {e}")
             await send_chat_message(f"An error occurred while trying to check typos.")
         finally:
             if connection:
@@ -9097,7 +8819,7 @@ class TwitchBot(commands.AutoBot):
     async def edittypo_command(self, ctx: commands.Context, mentioned_username: str = None, new_count: int = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("edittypos",))
@@ -9117,25 +8839,25 @@ class TwitchBot(commands.AutoBot):
                         return
                     # Record usage right away so overlapping uses can't both pass the cooldown
                     add_usage('edittypos', bucket_key, cooldown_bucket)
-                    chat_logger.info("Edit Typos Command ran.")
+                    CH.chat_logger.info("Edit Typos Command ran.")
                     try:
                         # Determine the target user: mentioned user or the command caller
                         mentioned_username_lower = mentioned_username.lower() if mentioned_username else ctx.author.name.lower()
                         target_user = mentioned_username_lower.lstrip('@')
-                        chat_logger.info(f"Edit Typos Command ran with params: {target_user}, {new_count}")
+                        CH.chat_logger.info(f"Edit Typos Command ran with params: {target_user}, {new_count}")
                         # Check if mentioned_username is not provided
                         if mentioned_username is None:
-                            chat_logger.error("There was no mentioned username for the command to run.")
+                            CH.chat_logger.error("There was no mentioned username for the command to run.")
                             await send_chat_message("Usage: !edittypos @username [amount]")
                             return
                         # Check if new_count is not provided
                         if new_count is None:
-                            chat_logger.error("There was no count added to the command to edit.")
+                            CH.chat_logger.error("There was no count added to the command to edit.")
                             await send_chat_message(f"Usage: !edittypos @{target_user} [amount]")
                             return
                         # Check if new_count is non-negative
                         if new_count < 0:
-                            chat_logger.error(f"Typo count for {target_user} tried to be set to {new_count}.")
+                            CH.chat_logger.error(f"Typo count for {target_user} tried to be set to {new_count}.")
                             await send_chat_message(f"Typo count cannot be negative.")
                             return
                         # Check if the user exists in the database
@@ -9145,19 +8867,19 @@ class TwitchBot(commands.AutoBot):
                             # Update typo count in the database
                             await cursor.execute('UPDATE user_typos SET typo_count = %s WHERE username = %s', (new_count, target_user))
                             await connection.commit()
-                            chat_logger.info(f"Typo count for {target_user} has been updated to {new_count}.")
+                            CH.chat_logger.info(f"Typo count for {target_user} has been updated to {new_count}.")
                             await send_chat_message(f"Typo count for {target_user} has been updated to {new_count}.")
                         else:
                             # If user does not exist, add the user with the given typo count
                             await cursor.execute('INSERT INTO user_typos (username, typo_count) VALUES (%s, %s)', (target_user, new_count))
                             await connection.commit()
-                            chat_logger.info(f"Typo count for {target_user} has been set to {new_count}.")
+                            CH.chat_logger.info(f"Typo count for {target_user} has been set to {new_count}.")
                             await send_chat_message(f"Typo count for {target_user} has been set to {new_count}.")
                     except Exception as e:
-                        chat_logger.error(f"Error in edit_typo_command: {e}")
+                        CH.chat_logger.error(f"Error in edit_typo_command: {e}")
                         await send_chat_message(f"An error occurred while trying to edit typos. {e}")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the edittypos command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the edittypos command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -9167,7 +8889,7 @@ class TwitchBot(commands.AutoBot):
     async def removetypos_command(self, ctx: commands.Context, mentioned_username: str = None, decrease_amount: int = 1):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("removetypos",))
@@ -9189,9 +8911,9 @@ class TwitchBot(commands.AutoBot):
                     add_usage('removetypos', bucket_key, cooldown_bucket)
                     mentioned_username_lower = mentioned_username.lower() if mentioned_username else ctx.author.name.lower()
                     target_user = mentioned_username_lower.lstrip('@')
-                    chat_logger.info(f"Remove Typos Command ran with params: {target_user}, decrease_amount: {decrease_amount}")
+                    CH.chat_logger.info(f"Remove Typos Command ran with params: {target_user}, decrease_amount: {decrease_amount}")
                     if decrease_amount < 0:
-                        chat_logger.error(f"Invalid decrease amount {decrease_amount} for typo count of {target_user}.")
+                        CH.chat_logger.error(f"Invalid decrease amount {decrease_amount} for typo count of {target_user}.")
                         await send_chat_message(f"Remove amount cannot be negative.")
                         return
                     await cursor.execute('SELECT typo_count FROM user_typos WHERE username = %s', (target_user,))
@@ -9205,7 +8927,7 @@ class TwitchBot(commands.AutoBot):
                     else:
                         await send_chat_message(f"No typo record found for {target_user}.")
         except Exception as e:
-            chat_logger.error(f"Error in remove_typos_command: {e}")
+            CH.chat_logger.error(f"Error in remove_typos_command: {e}")
             await send_chat_message(f"An error occurred while trying to remove typos.")
         finally:
             if connection:
@@ -9213,9 +8935,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='steam')
     async def steam_command(self, ctx: commands.Context):
-        global current_game, bot_owner
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("steam",))
@@ -9235,7 +8957,7 @@ class TwitchBot(commands.AutoBot):
                         return
                     # Record usage right away so overlapping uses can't both pass the cooldown
                     add_usage('steam', bucket_key, cooldown_bucket)
-            if not current_game or str(current_game).strip().lower() == "unknown":
+            if not CH.current_game or str(CH.current_game).strip().lower() == "unknown":
                 await send_chat_message("There's no game set for the stream right now, so I can't check Steam.")
                 return
             steam_api_url = "https://api.botofthespecter.com/api/steamapplist"
@@ -9248,22 +8970,22 @@ class TwitchBot(commands.AutoBot):
                     if not isinstance(steam_app_list, dict) or not steam_app_list:
                         await send_chat_message("Failed to fetch Steam games list.")
                         return
-            game_name_lower = current_game.lower()
+            game_name_lower = CH.current_game.lower()
             if game_name_lower.startswith('the '):
                 game_name_without_the = game_name_lower[4:]
                 if game_name_without_the in steam_app_list:
                     game_id = steam_app_list[game_name_without_the]
                     store_url = f"https://store.steampowered.com/app/{game_id}"
-                    await send_chat_message(f"{current_game} is available on Steam, you can get it here: {store_url}")
+                    await send_chat_message(f"{CH.current_game} is available on Steam, you can get it here: {store_url}")
                     return
             if game_name_lower in steam_app_list:
                 game_id = steam_app_list[game_name_lower]
                 store_url = f"https://store.steampowered.com/app/{game_id}"
-                await send_chat_message(f"{current_game} is available on Steam, you can get it here: {store_url}")
+                await send_chat_message(f"{CH.current_game} is available on Steam, you can get it here: {store_url}")
             else:
                 await send_chat_message("This game is not available on Steam.")
         except Exception as e:
-            chat_logger.error(f"Error in steam_command: {e}")
+            CH.chat_logger.error(f"Error in steam_command: {e}")
             await send_chat_message("An error occurred while trying to check the Steam store.")
         finally:
             if connection:
@@ -9273,7 +8995,7 @@ class TwitchBot(commands.AutoBot):
     async def taskhelp_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("taskhelp",))
@@ -9299,7 +9021,7 @@ class TwitchBot(commands.AutoBot):
                         'focus/break cycles. !checktimer for time left. !timerhelp for full timer help. Projects: !project <name>.'
                     )
         except Exception as e:
-            chat_logger.error(f"[TASKHELP] Error in taskhelp_command: {e}")
+            CH.chat_logger.error(f"[TASKHELP] Error in taskhelp_command: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -9308,7 +9030,7 @@ class TwitchBot(commands.AutoBot):
     async def timerhelp_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
@@ -9339,7 +9061,7 @@ class TwitchBot(commands.AutoBot):
                         'Limits: work 1-600m, break 0-120m, cycles 1-24.'
                     )
         except Exception as e:
-            chat_logger.error(f"[TIMERHELP] Error in timerhelp_command: {e}")
+            CH.chat_logger.error(f"[TIMERHELP] Error in timerhelp_command: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -9348,7 +9070,7 @@ class TwitchBot(commands.AutoBot):
     async def tasktimer_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("tasktimer",))
@@ -9377,7 +9099,7 @@ class TwitchBot(commands.AutoBot):
                     rest = args_str[len(action):].strip().lower()
                     if action in ['start', 'stop', 'pause', 'resume']:
                         create_task(websocket_notice(event="SPECTER_TIMER_CONTROL", additional_data={
-                            "channel_code": API_TOKEN,
+                            "channel_code": CH.API_TOKEN,
                             "command": action
                         }))
                         past_tense = {"start": "started", "stop": "stopped", "pause": "paused", "resume": "resumed"}[action]
@@ -9393,7 +9115,7 @@ class TwitchBot(commands.AutoBot):
                         row = await cursor.fetchone()
                         if row:
                             create_task(websocket_notice(event="SPECTER_SETTINGS_UPDATE", additional_data={
-                                "channel_code": API_TOKEN,
+                                "channel_code": CH.API_TOKEN,
                                 "focus_duration": row.get('focus_minutes'),
                                 "micro_break_duration": row.get('micro_break_minutes'),
                                 "recharge_break_duration": row.get('recharge_break_minutes'),
@@ -9420,7 +9142,7 @@ class TwitchBot(commands.AutoBot):
                         row = await cursor.fetchone()
                         if row:
                             create_task(websocket_notice(event="SPECTER_SETTINGS_UPDATE", additional_data={
-                                "channel_code": API_TOKEN,
+                                "channel_code": CH.API_TOKEN,
                                 "focus_duration": row.get('focus_minutes'),
                                 "micro_break_duration": row.get('micro_break_minutes'),
                                 "recharge_break_duration": row.get('recharge_break_minutes'),
@@ -9437,7 +9159,7 @@ class TwitchBot(commands.AutoBot):
                         if phase == 'break':
                             phase = 'micro'
                         create_task(websocket_notice(event="SPECTER_TIMER_CONTROL", additional_data={
-                            "channel_code": API_TOKEN,
+                            "channel_code": CH.API_TOKEN,
                             "command": "start",
                             "phase": phase,
                             "duration_override": mins * 60
@@ -9447,7 +9169,7 @@ class TwitchBot(commands.AutoBot):
                         await send_chat_message("Usage: !tasktimer <start|stop|pause|resume> | !tasktimer auto <on|off> | !tasktimer set <focus/break/cycles> | !tasktimer <minutes> <focus|break|recharge>")
                         return
         except Exception as e:
-            chat_logger.error(f"[TASKTIMER] Error in tasktimer_command: {e}")
+            CH.chat_logger.error(f"[TASKTIMER] Error in tasktimer_command: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -9470,7 +9192,7 @@ class TwitchBot(commands.AutoBot):
         cooldown_bucket = "default"
         bucket_key = 'global'
         try:
-            connection = await mysql_handler.get_connection()
+            connection = await CH.mysql_handler.get_connection()
             async with connection.cursor(DictCursor) as cursor:
                 # Respect dashboard configuration (status / permission / cooldown).
                 await cursor.execute(
@@ -9673,7 +9395,7 @@ class TwitchBot(commands.AutoBot):
             if mutated:
                 safe_create_task(websocket_notice(event="MAKER_UPDATE", additional_data={"action": subcommand}))
         except Exception as e:
-            chat_logger.error(f"[CRAFT] Error in craft_command: {e}")
+            CH.chat_logger.error(f"[CRAFT] Error in craft_command: {e}")
             await send_chat_message(f"An error occurred while updating the makers overlay. {e}")
         finally:
             if connection:
@@ -9683,9 +9405,9 @@ class TwitchBot(commands.AutoBot):
     async def task_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("task",))
@@ -9713,7 +9435,7 @@ class TwitchBot(commands.AutoBot):
                     title = title[:255]
                     user_id = str(ctx.author.id)
                     user_name = ctx.author.name
-                    owner = "streamer" if user_name.lower() == CHANNEL_NAME.lower() else "user"
+                    owner = "streamer" if user_name.lower() == CH.CHANNEL_NAME.lower() else "user"
                     project = await resolve_active_project(cursor, user_id)
                     reward_points = await task_default_reward(cursor)
                     await cursor.execute(
@@ -9749,7 +9471,7 @@ class TwitchBot(commands.AutoBot):
                                       "reward_points": reward_points, "backlog_position": pos,
                                       "project": project, "owner": owner}, owner=owner)
         except Exception as e:
-            chat_logger.error(f"[TASK] Error in task_command: {e}")
+            CH.chat_logger.error(f"[TASK] Error in task_command: {e}")
             await send_chat_message("An error occurred while setting your task.")
         finally:
             if connection:
@@ -9759,9 +9481,9 @@ class TwitchBot(commands.AutoBot):
     async def done_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("done",))
@@ -9785,7 +9507,7 @@ class TwitchBot(commands.AutoBot):
                     arg = parts[1].strip() if len(parts) > 1 else ''
                     user_id = str(ctx.author.id)
                     user_name = ctx.author.name
-                    owner = "streamer" if user_name.lower() == CHANNEL_NAME.lower() else "user"
+                    owner = "streamer" if user_name.lower() == CH.CHANNEL_NAME.lower() else "user"
                     # !done <n> or !done <n>;<n2> - complete the viewer's open task(s) by task number. If a completed task was active, the next backlog item in its project is promoted.
                     if arg and all(p.strip().isdigit() for p in arg.split(';') if p.strip()):
                         raw_parts = [p.strip() for p in arg.split(';') if p.strip()]
@@ -9820,7 +9542,7 @@ class TwitchBot(commands.AutoBot):
                             emit_task_complete(target_id, user_id, user_name, target_title, task_project, owner=owner)
                             if award_points > 0:
                                 safe_create_task(websocket_notice(event="TASK_REWARD_CONFIRM", additional_data={
-                                    "channel_code": API_TOKEN, "task_id": target_id, "user_id": user_id,
+                                    "channel_code": CH.API_TOKEN, "task_id": target_id, "user_id": user_id,
                                     "user_name": user_name, "points_awarded": award_points, "new_total": new_total,
                                 }))
                             # Promote the backlog head of the completed task's project if it was the active one
@@ -9892,7 +9614,7 @@ class TwitchBot(commands.AutoBot):
                     else:
                         await send_chat_message(f"@{user_name} {msg} Backlog is now empty.")
         except Exception as e:
-            chat_logger.error(f"[DONE] Error in done_command: {e}")
+            CH.chat_logger.error(f"[DONE] Error in done_command: {e}")
             await send_chat_message("An error occurred while completing your task.")
         finally:
             if connection:
@@ -9902,9 +9624,9 @@ class TwitchBot(commands.AutoBot):
     async def rename_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("rename",))
@@ -9949,7 +9671,7 @@ class TwitchBot(commands.AutoBot):
                         "title": new_title, "status": "active", "project": project, "owner": owner
                     }, owner=owner)
         except Exception as e:
-            chat_logger.error(f"[RENAME] Error in rename_command: {e}")
+            CH.chat_logger.error(f"[RENAME] Error in rename_command: {e}")
             await send_chat_message("An error occurred while renaming your task.")
         finally:
             if connection:
@@ -9959,9 +9681,9 @@ class TwitchBot(commands.AutoBot):
     async def remove_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("remove",))
@@ -9998,7 +9720,7 @@ class TwitchBot(commands.AutoBot):
                         (task_id,)
                     )
                     safe_create_task(websocket_notice(event="TASK_DELETE", additional_data={
-                        "channel_code": API_TOKEN,
+                        "channel_code": CH.API_TOKEN,
                         "owner": owner,
                         "task_id": task_id,
                         "user_id": user_id,
@@ -10017,7 +9739,7 @@ class TwitchBot(commands.AutoBot):
                     else:
                         await send_chat_message(f"@{user_name} removed your task \"{task_title}\".")
         except Exception as e:
-            chat_logger.error(f"[REMOVE] Error in remove_command: {e}")
+            CH.chat_logger.error(f"[REMOVE] Error in remove_command: {e}")
             await send_chat_message("An error occurred while removing your task.")
         finally:
             if connection:
@@ -10027,9 +9749,9 @@ class TwitchBot(commands.AutoBot):
     async def taskclear_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("taskclear",))
@@ -10076,7 +9798,7 @@ class TwitchBot(commands.AutoBot):
                     # Emit TASK_DELETE for each cleared task so the overlay removes them
                     for tid in completed_ids:
                         create_task(websocket_notice(event="TASK_DELETE", additional_data={
-                            "channel_code": API_TOKEN,
+                            "channel_code": CH.API_TOKEN,
                             "owner": owner,
                             "task_id": tid,
                             "user_id": user_id,
@@ -10084,7 +9806,7 @@ class TwitchBot(commands.AutoBot):
                             "project": project,
                         }))
         except Exception as e:
-            chat_logger.error(f"[TASKCLEAR] Error in taskclear_command: {e}")
+            CH.chat_logger.error(f"[TASKCLEAR] Error in taskclear_command: {e}")
             await send_chat_message("An error occurred while clearing your completed tasks.")
         finally:
             if connection:
@@ -10094,9 +9816,9 @@ class TwitchBot(commands.AutoBot):
     async def mytasks_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("mytasks",))
@@ -10136,7 +9858,7 @@ class TwitchBot(commands.AutoBot):
                     message = format_mytasks_chat_message(user_name, scope, active_title, backlog_rows)
                     await send_chat_message(message[:MAX_CHAT_MESSAGE_LENGTH])
         except Exception as e:
-            chat_logger.error(f"[MYTASKS] Error in mytasks_command: {e}")
+            CH.chat_logger.error(f"[MYTASKS] Error in mytasks_command: {e}")
             await send_chat_message("An error occurred while fetching your tasks.")
         finally:
             if connection:
@@ -10146,9 +9868,9 @@ class TwitchBot(commands.AutoBot):
     async def now_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("now",))
@@ -10172,7 +9894,7 @@ class TwitchBot(commands.AutoBot):
                     arg = parts[1].strip() if len(parts) > 1 else ''
                     user_id = str(ctx.author.id)
                     user_name = ctx.author.name
-                    owner = "streamer" if user_name.lower() == CHANNEL_NAME.lower() else "user"
+                    owner = "streamer" if user_name.lower() == CH.CHANNEL_NAME.lower() else "user"
                     if not arg:
                         await send_chat_message("Usage: !now <title> | !now <n> | !now skip")
                         return
@@ -10293,7 +10015,7 @@ class TwitchBot(commands.AutoBot):
                     else:
                         await send_chat_message(f"@{user_name} now active task #{created[0][3]}: \"{first_title}\".")
         except Exception as e:
-            chat_logger.error(f"[NOW] Error in now_command: {e}")
+            CH.chat_logger.error(f"[NOW] Error in now_command: {e}")
             await send_chat_message("An error occurred while setting your task.")
         finally:
             if connection:
@@ -10303,9 +10025,9 @@ class TwitchBot(commands.AutoBot):
     async def later_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("later",))
@@ -10333,7 +10055,7 @@ class TwitchBot(commands.AutoBot):
                         return
                     user_id = str(ctx.author.id)
                     user_name = ctx.author.name
-                    owner = "streamer" if user_name.lower() == CHANNEL_NAME.lower() else "user"
+                    owner = "streamer" if user_name.lower() == CH.CHANNEL_NAME.lower() else "user"
                     created = []
                     project = await resolve_active_project(cursor, user_id)
                     reward_points = await task_default_reward(cursor)
@@ -10362,7 +10084,7 @@ class TwitchBot(commands.AutoBot):
                         last_pos = created[-1][2]
                         await send_chat_message(f"@{user_name} queued {len(created)} tasks (now up to #{last_pos}).")
         except Exception as e:
-            chat_logger.error(f"[LATER] Error in later_command: {e}")
+            CH.chat_logger.error(f"[LATER] Error in later_command: {e}")
             await send_chat_message("An error occurred while queueing your task.")
         finally:
             if connection:
@@ -10372,9 +10094,9 @@ class TwitchBot(commands.AutoBot):
     async def soon_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("soon",))
@@ -10402,7 +10124,7 @@ class TwitchBot(commands.AutoBot):
                         return
                     user_id = str(ctx.author.id)
                     user_name = ctx.author.name
-                    owner = "streamer" if user_name.lower() == CHANNEL_NAME.lower() else "user"
+                    owner = "streamer" if user_name.lower() == CH.CHANNEL_NAME.lower() else "user"
                     created = []
                     project = await resolve_active_project(cursor, user_id)
                     reward_points = await task_default_reward(cursor)
@@ -10436,7 +10158,7 @@ class TwitchBot(commands.AutoBot):
                     else:
                         await send_chat_message(f"@{user_name} queued {len(titles)} tasks at the front of your backlog as #1-#{len(titles)}.")
         except Exception as e:
-            chat_logger.error(f"[SOON] Error in soon_command: {e}")
+            CH.chat_logger.error(f"[SOON] Error in soon_command: {e}")
             await send_chat_message("An error occurred while queueing your task.")
         finally:
             if connection:
@@ -10446,9 +10168,9 @@ class TwitchBot(commands.AutoBot):
     async def backlog_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("backlog",))
@@ -10490,7 +10212,7 @@ class TwitchBot(commands.AutoBot):
                         message = f"@{user_name} backlog{scope}: {items}"
                         await send_chat_message(message[:MAX_CHAT_MESSAGE_LENGTH])
         except Exception as e:
-            chat_logger.error(f"[BACKLOG] Error in backlog_command: {e}")
+            CH.chat_logger.error(f"[BACKLOG] Error in backlog_command: {e}")
             await send_chat_message("An error occurred while fetching your backlog.")
         finally:
             if connection:
@@ -10500,9 +10222,9 @@ class TwitchBot(commands.AutoBot):
     async def project_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("project",))
@@ -10576,7 +10298,7 @@ class TwitchBot(commands.AutoBot):
                     emit_project_update(user_id, user_name, 'switch', name=name)
                     await send_chat_message(f"@{user_name} switched to project \"{name}\". Your tasks now scope to this project.")
         except Exception as e:
-            chat_logger.error(f"[PROJECT] Error in project_command: {e}")
+            CH.chat_logger.error(f"[PROJECT] Error in project_command: {e}")
             await send_chat_message("An error occurred while switching your project.")
         finally:
             if connection:
@@ -10586,9 +10308,9 @@ class TwitchBot(commands.AutoBot):
     async def projects_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
-            owner = "streamer" if ctx.author.name.lower() == CHANNEL_NAME.lower() else "user"
+            owner = "streamer" if ctx.author.name.lower() == CH.CHANNEL_NAME.lower() else "user"
             async with connection.cursor(DictCursor) as raw_cursor:
                 cursor = TaskCursorWrapper(raw_cursor, owner)
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("projects",))
@@ -10636,7 +10358,7 @@ class TwitchBot(commands.AutoBot):
                         message = f"@{user_name} your projects: {', '.join(listing)}"
                         await send_chat_message(message[:MAX_CHAT_MESSAGE_LENGTH])
         except Exception as e:
-            chat_logger.error(f"[PROJECTS] Error in projects_command: {e}")
+            CH.chat_logger.error(f"[PROJECTS] Error in projects_command: {e}")
             await send_chat_message("An error occurred while fetching your projects.")
         finally:
             if connection:
@@ -10647,7 +10369,7 @@ class TwitchBot(commands.AutoBot):
         # Three modes: General: !timer 60 read the book - plain countdown, no task-list link Focus: !timer 20 "my task here" focus - single focus block, task list + overlay Pomo: !timer 60/10/4 [label] - focus/break cycles, task list + overlay
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
@@ -10737,7 +10459,7 @@ class TwitchBot(commands.AutoBot):
                                 f"@{user_name}, timer started ({work_minutes}m)."
                             )
         except Exception as e:
-            chat_logger.error(f"[POMO] Error in personaltimer_command: {e}")
+            CH.chat_logger.error(f"[POMO] Error in personaltimer_command: {e}")
             await send_chat_message("An error occurred while handling your timer.")
         finally:
             if connection:
@@ -10747,7 +10469,7 @@ class TwitchBot(commands.AutoBot):
     async def checktimer_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
@@ -10772,7 +10494,7 @@ class TwitchBot(commands.AutoBot):
                 msg = await build_checktimer_message(str(ctx.author.id), ctx.author.name)
                 await send_chat_message(msg)
         except Exception as e:
-            chat_logger.error(f"[CHECKTIMER] Error in checktimer_command: {e}")
+            CH.chat_logger.error(f"[CHECKTIMER] Error in checktimer_command: {e}")
             await send_chat_message("An error occurred while checking your timer.")
         finally:
             if connection:
@@ -10783,7 +10505,7 @@ class TwitchBot(commands.AutoBot):
         # Same as !timer stop: cancel the chatter's general, focus or focus/break timer.
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
@@ -10813,7 +10535,7 @@ class TwitchBot(commands.AutoBot):
                 else:
                     await send_chat_message(f"@{user_name}, you have no active timer to cancel.")
         except Exception as e:
-            chat_logger.error(f"[STOPTIMER] Error in stoptimer_command: {e}")
+            CH.chat_logger.error(f"[STOPTIMER] Error in stoptimer_command: {e}")
             await send_chat_message("An error occurred while handling your timer.")
         finally:
             if connection:
@@ -10822,9 +10544,9 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='deaths')
 
     async def deaths_command(self, ctx: commands.Context):
-        global current_game, bot_owner
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the deaths command
@@ -10847,31 +10569,31 @@ class TwitchBot(commands.AutoBot):
                     return
                 # Record usage right away so overlapping uses can't both pass the cooldown
                 add_usage('deaths', bucket_key, cooldown_bucket)
-                if current_game is None:
+                if CH.current_game is None:
                     await send_chat_message("Current game is not set. Can't see death count.")
                     return
-                await cursor.execute("SELECT 1 FROM game_deaths_settings WHERE game_name = %s LIMIT 1", (current_game,))
+                await cursor.execute("SELECT 1 FROM game_deaths_settings WHERE game_name = %s LIMIT 1", (CH.current_game,))
                 ignored_result = await cursor.fetchone()
                 if ignored_result:
                     await send_chat_message("Deaths are not counted for this game.")
                     return
-                chat_logger.info("Deaths command ran.")
-                await cursor.execute('SELECT death_count FROM game_deaths WHERE game_name = %s', (current_game,))
+                CH.chat_logger.info("Deaths command ran.")
+                await cursor.execute('SELECT death_count FROM game_deaths WHERE game_name = %s', (CH.current_game,))
                 game_death_count_result = await cursor.fetchone()
                 game_death_count = game_death_count_result.get("death_count") if game_death_count_result else 0
                 await cursor.execute('SELECT SUM(death_count) as total FROM game_deaths')
                 total_death_count_result = await cursor.fetchone()
                 total_death_count = total_death_count_result.get("total") if total_death_count_result and total_death_count_result.get("total") else 0
-                await cursor.execute('SELECT death_count FROM per_stream_deaths WHERE game_name = %s', (current_game,))
+                await cursor.execute('SELECT death_count FROM per_stream_deaths WHERE game_name = %s', (CH.current_game,))
                 stream_death_count_result = await cursor.fetchone()
                 stream_death_count = stream_death_count_result.get("death_count") if stream_death_count_result else 0
-                chat_logger.info(f"{ctx.author.name} has reviewed the death count for {current_game}. Total deaths are: {total_death_count}. Stream deaths are: {stream_death_count}")
+                CH.chat_logger.info(f"{ctx.author.name} has reviewed the death count for {CH.current_game}. Total deaths are: {total_death_count}. Stream deaths are: {stream_death_count}")
                 await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("deaths",))
                 deaths_options = parse_command_options_json(await cursor.fetchone())
                 await send_chat_message(resolve_builtin_chat_message(
                     deaths_options, "deaths", "message",
                     {
-                        "(game)": current_game,
+                        "(game)": CH.current_game,
                         "(deaths)": game_death_count,
                         "(deaths.total)": total_death_count,
                         "(deaths.stream)": stream_death_count,
@@ -10879,10 +10601,10 @@ class TwitchBot(commands.AutoBot):
                     },
                 ))
                 if await command_permissions("mod", ctx.author):
-                    chat_logger.info(f"Sending DEATHS event with game: {current_game}, death count: {stream_death_count}")
-                    create_task(websocket_notice(event="DEATHS", death=stream_death_count, game=current_game))
+                    CH.chat_logger.info(f"Sending DEATHS event with game: {CH.current_game}, death count: {stream_death_count}")
+                    create_task(websocket_notice(event="DEATHS", death=stream_death_count, game=CH.current_game))
         except Exception as e:
-            chat_logger.error(f"Error in deaths_command: {e}")
+            CH.chat_logger.error(f"Error in deaths_command: {e}")
             await send_chat_message(f"An error occurred while executing the command. {e}")
         finally:
             if connection:
@@ -10890,9 +10612,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='deathadd', aliases=['death+'])
     async def deathadd_command(self, ctx: commands.Context, deaths: int = 1):
-        global current_game, bot_owner
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("deathadd",))
@@ -10912,10 +10634,10 @@ class TwitchBot(commands.AutoBot):
                     return
                 # Record usage right away so overlapping uses can't both pass the cooldown
                 add_usage('deathadd', bucket_key, cooldown_bucket)
-                if current_game is None:
+                if CH.current_game is None:
                     await send_chat_message("Current game is not set. Cannot add death to nothing.")
                     return
-                await cursor.execute("SELECT 1 FROM game_deaths_settings WHERE game_name = %s LIMIT 1", (current_game,))
+                await cursor.execute("SELECT 1 FROM game_deaths_settings WHERE game_name = %s LIMIT 1", (CH.current_game,))
                 ignored_result = await cursor.fetchone()
                 if ignored_result:
                     await send_chat_message("Deaths are not counted for this game.")
@@ -10923,34 +10645,34 @@ class TwitchBot(commands.AutoBot):
                 if deaths < 1:
                     deaths = 1  # Ensure at least 1 death is added
                 try:
-                    chat_logger.info(f"Death Add Command ran by a mod or broadcaster, adding {deaths} deaths.")
+                    CH.chat_logger.info(f"Death Add Command ran by a mod or broadcaster, adding {deaths} deaths.")
                     await cursor.execute(
                         'INSERT INTO game_deaths (game_name, death_count) VALUES (%s, %s) ON DUPLICATE KEY UPDATE death_count = death_count + %s',
-                        (current_game, deaths, deaths))
+                        (CH.current_game, deaths, deaths))
                     # Update per_stream_deaths
                     await cursor.execute(
                         'INSERT INTO per_stream_deaths (game_name, death_count) VALUES (%s, %s) ON DUPLICATE KEY UPDATE death_count = death_count + %s',
-                        (current_game, deaths, deaths))
+                        (CH.current_game, deaths, deaths))
                     await connection.commit()
-                    await cursor.execute('SELECT death_count FROM game_deaths WHERE game_name = %s', (current_game,))
+                    await cursor.execute('SELECT death_count FROM game_deaths WHERE game_name = %s', (CH.current_game,))
                     game_death_count_result = await cursor.fetchone()
                     game_death_count = game_death_count_result.get("death_count") if game_death_count_result else 0
                     # Calculate total death count by summing all game deaths
                     await cursor.execute('SELECT SUM(death_count) AS total FROM game_deaths')
                     total_death_count_result = await cursor.fetchone()
                     total_death_count = total_death_count_result.get("total") if total_death_count_result and total_death_count_result.get("total") else 0
-                    await cursor.execute('SELECT death_count FROM per_stream_deaths WHERE game_name = %s', (current_game,))
+                    await cursor.execute('SELECT death_count FROM per_stream_deaths WHERE game_name = %s', (CH.current_game,))
                     stream_death_count_result = await cursor.fetchone()
                     stream_death_count = stream_death_count_result.get("death_count") if stream_death_count_result else 0
-                    chat_logger.info(f"{current_game} now has {game_death_count} deaths.")
-                    chat_logger.info(f"Total death count has been calculated as: {total_death_count}")
-                    chat_logger.info(f"Stream death count for {current_game} is now: {stream_death_count}")
+                    CH.chat_logger.info(f"{CH.current_game} now has {game_death_count} deaths.")
+                    CH.chat_logger.info(f"Total death count has been calculated as: {total_death_count}")
+                    CH.chat_logger.info(f"Stream death count for {CH.current_game} is now: {stream_death_count}")
                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("deathadd",))
                     death_options = parse_command_options_json(await cursor.fetchone())
                     await send_chat_message(resolve_builtin_chat_message(
                         death_options, "deathadd", "message",
                         {
-                            "(game)": current_game,
+                            "(game)": CH.current_game,
                             "(deaths)": game_death_count,
                             "(deaths.total)": total_death_count,
                             "(deaths.stream)": stream_death_count,
@@ -10958,20 +10680,20 @@ class TwitchBot(commands.AutoBot):
                             "(user)": ctx.author.name,
                         },
                     ))
-                    create_task(websocket_notice(event="DEATHS", death=stream_death_count, game=current_game))
+                    create_task(websocket_notice(event="DEATHS", death=stream_death_count, game=CH.current_game))
                 except GeneratorExit:
                     raise
                 except Exception as e:
-                    chat_logger.error(f"Error in deathadd_command: {e}")
+                    CH.chat_logger.error(f"Error in deathadd_command: {e}")
                     try:
                         await send_chat_message(f"An error occurred while executing the command. {e}")
                     except:
                         pass
         except GeneratorExit:
-            chat_logger.info("Deathadd command cancelled due to shutdown")
+            CH.chat_logger.info("Deathadd command cancelled due to shutdown")
             raise
         except Exception as e:
-            chat_logger.error(f"Unexpected error in deathadd_command: {e}")
+            CH.chat_logger.error(f"Unexpected error in deathadd_command: {e}")
             try:
                 await send_chat_message(f"An unexpected error occurred: {e}")
             except:
@@ -10982,9 +10704,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='deathremove', aliases=['death-'])
     async def deathremove_command(self, ctx: commands.Context, deaths: int = 1):
-        global current_game, bot_owner
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("deathremove",))
@@ -11004,38 +10726,38 @@ class TwitchBot(commands.AutoBot):
                     return
                 # Record usage right away so overlapping uses can't both pass the cooldown
                 add_usage('deathremove', bucket_key, cooldown_bucket)
-                if current_game is None:
+                if CH.current_game is None:
                     await send_chat_message("Current game is not set. Can't remove from nothing.")
                     return
                 if deaths < 1:
                     deaths = 1  # Ensure at least 1 death is removed
                 try:
-                    chat_logger.info(f"Death Remove Command Ran, removing {deaths} deaths")
+                    CH.chat_logger.info(f"Death Remove Command Ran, removing {deaths} deaths")
                     await cursor.execute(
                         'UPDATE game_deaths SET death_count = CASE WHEN death_count >= %s THEN death_count - %s ELSE 0 END WHERE game_name = %s',
-                        (deaths, deaths, current_game))
+                        (deaths, deaths, CH.current_game))
                     await cursor.execute(
                         'UPDATE per_stream_deaths SET death_count = CASE WHEN death_count >= %s THEN death_count - %s ELSE 0 END WHERE game_name = %s',
-                        (deaths, deaths, current_game))
+                        (deaths, deaths, CH.current_game))
                     await connection.commit()
-                    await cursor.execute('SELECT death_count FROM game_deaths WHERE game_name = %s', (current_game,))
+                    await cursor.execute('SELECT death_count FROM game_deaths WHERE game_name = %s', (CH.current_game,))
                     game_death_count_result = await cursor.fetchone()
                     game_death_count = game_death_count_result.get("death_count") if game_death_count_result else 0
                     # Calculate total death count by summing all game deaths
                     await cursor.execute('SELECT SUM(death_count) AS total FROM game_deaths')
                     total_death_count_result = await cursor.fetchone()
                     total_death_count = total_death_count_result.get("total") if total_death_count_result and total_death_count_result.get("total") else 0
-                    await cursor.execute('SELECT death_count FROM per_stream_deaths WHERE game_name = %s', (current_game,))
+                    await cursor.execute('SELECT death_count FROM per_stream_deaths WHERE game_name = %s', (CH.current_game,))
                     stream_death_count_result = await cursor.fetchone()
                     stream_death_count = stream_death_count_result.get("death_count") if stream_death_count_result else 0
-                    chat_logger.info(f"{current_game} death has been removed, we now have {game_death_count} deaths.")
-                    chat_logger.info(f"Total death count has been calculated as: {total_death_count}")
+                    CH.chat_logger.info(f"{CH.current_game} death has been removed, we now have {game_death_count} deaths.")
+                    CH.chat_logger.info(f"Total death count has been calculated as: {total_death_count}")
                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("deathremove",))
                     death_options = parse_command_options_json(await cursor.fetchone())
                     await send_chat_message(resolve_builtin_chat_message(
                         death_options, "deathremove", "message",
                         {
-                            "(game)": current_game,
+                            "(game)": CH.current_game,
                             "(deaths)": game_death_count,
                             "(deaths.total)": total_death_count,
                             "(deaths.stream)": stream_death_count,
@@ -11043,20 +10765,20 @@ class TwitchBot(commands.AutoBot):
                             "(user)": ctx.author.name,
                         },
                     ))
-                    create_task(websocket_notice(event="DEATHS", death=stream_death_count, game=current_game))
+                    create_task(websocket_notice(event="DEATHS", death=stream_death_count, game=CH.current_game))
                 except GeneratorExit:
                     raise
                 except Exception as e:
-                    chat_logger.error(f"Error in deathremove_command: {e}")
+                    CH.chat_logger.error(f"Error in deathremove_command: {e}")
                     try:
                         await send_chat_message(f"An error occurred while executing the command. {e}")
                     except:
                         pass
         except GeneratorExit:
-            chat_logger.info("Deathremove command cancelled due to shutdown")
+            CH.chat_logger.info("Deathremove command cancelled due to shutdown")
             raise
         except Exception as e:
-            chat_logger.error(f"Unexpected error in deathremove_command: {e}")
+            CH.chat_logger.error(f"Unexpected error in deathremove_command: {e}")
             try:
                 await send_chat_message(f"An unexpected error occurred: {e}")
             except:
@@ -11067,9 +10789,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='game')
     async def game_command(self, ctx: commands.Context, *, extra: str = None):
-        global current_game, bot_owner
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("game",))
@@ -11096,14 +10818,14 @@ class TwitchBot(commands.AutoBot):
                         await connection.commit()
                     except Exception as track_err:
                         if tracked_game_schema_missing(track_err):
-                            if current_game is not None:
-                                await send_chat_message(resolve_builtin_chat_message(game_options, "game", "message", {"(game)": current_game}))
+                            if CH.current_game is not None:
+                                await send_chat_message(resolve_builtin_chat_message(game_options, "game", "message", {"(game)": CH.current_game}))
                             else:
                                 await send_chat_message(resolve_builtin_chat_message(game_options, "game", "message_none", {}))
                         else:
                             raise
         except Exception as e:
-            chat_logger.error(f"Error in game_command: {e}")
+            CH.chat_logger.error(f"Error in game_command: {e}")
             await send_chat_message("Oops, something went wrong while trying to retrieve the game information.")
         finally:
             if connection:
@@ -11111,9 +10833,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='followage')
     async def followage_command(self, ctx: commands.Context, mentioned_username: str = None):
-        global bot_owner, CLIENT_ID, CHANNEL_AUTH
+        global bot_owner, CLIENT_ID
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the followage command
@@ -11139,7 +10861,7 @@ class TwitchBot(commands.AutoBot):
                 target_user = mentioned_username.lstrip('@') if mentioned_username else ctx.author.name
                 headers = {
                     'Client-ID': CLIENT_ID,
-                    'Authorization': f'Bearer {CHANNEL_AUTH}'
+                    'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
                 }
                 try:
                     if mentioned_username:
@@ -11148,7 +10870,7 @@ class TwitchBot(commands.AutoBot):
                             user_id = user_info[0].id
                             params = {
                                 'user_id': user_id,
-                                'broadcaster_id': CHANNEL_ID
+                                'broadcaster_id': CH.CHANNEL_ID
                             }
                         else:
                             await send_chat_message(f"The user {target_user} is not a user on Twitch.")
@@ -11156,7 +10878,7 @@ class TwitchBot(commands.AutoBot):
                     else:
                         params = {
                             'user_id': ctx.author.id,
-                            'broadcaster_id': CHANNEL_ID
+                            'broadcaster_id': CH.CHANNEL_ID
                         }
                     async with httpClientSession() as session:
                         async with session.get('https://api.twitch.tv/helix/channels/followers', headers=headers, params=params) as response:
@@ -11189,25 +10911,25 @@ class TwitchBot(commands.AutoBot):
                                     followage_options = parse_command_options_json(await cursor.fetchone())
                                     await send_chat_message(resolve_builtin_chat_message(
                                         followage_options, "followage", "message",
-                                        {"(target)": target_user, "(time)": followage_text, "(channel)": CHANNEL_NAME},
+                                        {"(target)": target_user, "(time)": followage_text, "(channel)": CH.CHANNEL_NAME},
                                     ))
-                                    chat_logger.info(f"{target_user} has been following for: {followage_text}.")
+                                    CH.chat_logger.info(f"{target_user} has been following for: {followage_text}.")
                                 else:
                                     await cursor.execute("SELECT options FROM command_options WHERE command=%s", ("followage",))
                                     followage_options = parse_command_options_json(await cursor.fetchone())
                                     await send_chat_message(resolve_builtin_chat_message(
                                         followage_options, "followage", "message_not",
-                                        {"(target)": target_user, "(channel)": CHANNEL_NAME},
+                                        {"(target)": target_user, "(channel)": CH.CHANNEL_NAME},
                                     ))
-                                    chat_logger.info(f"{target_user} does not follow {CHANNEL_NAME}.")
+                                    CH.chat_logger.info(f"{target_user} does not follow {CH.CHANNEL_NAME}.")
                             else:
                                 await send_chat_message(f"Failed to retrieve followage information for {target_user}.")
-                                chat_logger.info(f"Failed to retrieve followage information for {target_user}.")
+                                CH.chat_logger.info(f"Failed to retrieve followage information for {target_user}.")
                 except Exception as e:
-                    chat_logger.error(f"Error retrieving followage: {e}")
+                    CH.chat_logger.error(f"Error retrieving followage: {e}")
                     await send_chat_message(f"Oops, something went wrong while trying to check followage.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the followage command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the followage command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11215,9 +10937,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='schedule')
     async def schedule_command(self, ctx: commands.Context):
-        global bot_owner, CLIENT_ID, CHANNEL_AUTH
+        global bot_owner, CLIENT_ID
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("schedule",))
@@ -11250,10 +10972,10 @@ class TwitchBot(commands.AutoBot):
                 current_time = time_right_now(tz)
                 headers = {
                     'Client-ID': CLIENT_ID,
-                    'Authorization': f'Bearer {CHANNEL_AUTH}'
+                    'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
                 }
                 params = {
-                    'broadcaster_id': CHANNEL_ID,
+                    'broadcaster_id': CH.CHANNEL_ID,
                     'first': '25'
                 }
                 try:
@@ -11294,16 +11016,16 @@ class TwitchBot(commands.AutoBot):
                                     minutes = (seconds % 3600) // 60
                                     seconds = (seconds % 60)
                                     time_str = f"{days} days, {hours} hours, {minutes} minutes, {seconds} seconds" if days else f"{hours} hours, {minutes} minutes, {seconds} seconds"
-                                    await send_chat_message(f"The next stream will be on {start_date} at {format_schedule_time(start_time)}, which is in {time_str}. Check out the full schedule here: https://www.twitch.tv/{CHANNEL_NAME}/schedule")
+                                    await send_chat_message(f"The next stream will be on {start_date} at {format_schedule_time(start_time)}, which is in {time_str}. Check out the full schedule here: https://www.twitch.tv/{CH.CHANNEL_NAME}/schedule")
                                 else:
                                     await send_chat_message(f"There are no upcoming streams scheduled.")
                             else:
                                 await send_chat_message(f"Something went wrong while trying to get the schedule from Twitch.")
                 except Exception as e:
-                    chat_logger.error(f"Error retrieving schedule: {e}")
+                    CH.chat_logger.error(f"Error retrieving schedule: {e}")
                     await send_chat_message(f"Oops, something went wrong while trying to check the schedule.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the schedule command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the schedule command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11313,7 +11035,7 @@ class TwitchBot(commands.AutoBot):
     async def checkupdate_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("checkupdate",))
@@ -11339,26 +11061,26 @@ class TwitchBot(commands.AutoBot):
                         if response.status == 200:
                             data = await response.json()
                             # Custom-mode bots run this same v6 code, so they follow the v6 version
-                            version_key = 'v6_version' if SYSTEM in ('V6', 'CUSTOM') else f'{SYSTEM.lower()}_version'
+                            version_key = 'v6_version' if CH.SYSTEM in ('V6', 'CUSTOM') else f'{CH.SYSTEM.lower()}_version'
                             remote_version = data.get(version_key, '').strip()
                             if remote_version and remote_version != f"{VERSION}":
                                 # Compare number by number so versions with two or four parts (e.g. 5.8 or 6.0.0.1) work too
                                 remote_parts = tuple(int(n) for n in re.findall(r'\d+', remote_version))
                                 local_parts = tuple(int(n) for n in re.findall(r'\d+', str(VERSION)))
                                 if remote_parts > local_parts:
-                                    message = f"A new {SYSTEM.lower()} update (V{remote_version}) is available. Please head over to the website and restart the bot. You are currently running V{VERSION}."
+                                    message = f"A new {CH.SYSTEM.lower()} update (V{remote_version}) is available. Please head over to the website and restart the bot. You are currently running V{VERSION}."
                                 else:
-                                    message = f"There is no {SYSTEM.lower()} update pending. You are currently running V{VERSION}."
-                                bot_logger.info(f"Bot {SYSTEM.lower()} update available. (V{remote_version})")
+                                    message = f"There is no {CH.SYSTEM.lower()} update pending. You are currently running V{VERSION}."
+                                CH.bot_logger.info(f"Bot {CH.SYSTEM.lower()} update available. (V{remote_version})")
                                 await send_chat_message(message)
                             else:
-                                message = f"There is no {SYSTEM.lower()} update pending. You are currently running V{VERSION}."
-                                bot_logger.info(f"{message}")
+                                message = f"There is no {CH.SYSTEM.lower()} update pending. You are currently running V{VERSION}."
+                                CH.bot_logger.info(f"{message}")
                                 await send_chat_message(message)
                         else:
                             await send_chat_message("Failed to check for updates. Please try again later.")
         except Exception as e:
-            chat_logger.error(f"Error in checkupdate_command: {e}")
+            CH.chat_logger.error(f"Error in checkupdate_command: {e}")
             await send_chat_message("Oops, something went wrong while trying to check for updates.")
         finally:
             if connection:
@@ -11366,9 +11088,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='shoutout', aliases=('so',))
     async def shoutout_command(self, ctx: commands.Context, user_to_shoutout: str = None):
-        global bot_owner, shoutout_user
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("shoutout",))
@@ -11389,26 +11111,26 @@ class TwitchBot(commands.AutoBot):
                 return
             # Record usage right away so overlapping uses can't both pass the cooldown
             add_usage('shoutout', bucket_key, cooldown_bucket)
-            chat_logger.info(f"Shoutout command running from {ctx.author.name}")
+            CH.chat_logger.info(f"Shoutout command running from {ctx.author.name}")
             if not user_to_shoutout:
-                chat_logger.error(f"Shoutout command missing username parameter.")
+                CH.chat_logger.error(f"Shoutout command missing username parameter.")
                 await send_chat_message(f"Usage: !so @username")
                 return
-            chat_logger.info(f"Shoutout command trying to run.")
+            CH.chat_logger.info(f"Shoutout command trying to run.")
             user_to_shoutout = user_to_shoutout.lstrip('@')
             is_valid_user = await is_valid_twitch_user(user_to_shoutout)
             if not is_valid_user:
-                chat_logger.error(f"User {user_to_shoutout} does not exist on Twitch.")
+                CH.chat_logger.error(f"User {user_to_shoutout} does not exist on Twitch.")
                 await send_chat_message(f"The user @{user_to_shoutout} does not exist on Twitch.")
                 return
-            chat_logger.info(f"Shoutout for {user_to_shoutout} ran by {ctx.author.name}")
+            CH.chat_logger.info(f"Shoutout for {user_to_shoutout} ran by {ctx.author.name}")
             user_info = await self.fetch_users(logins=[user_to_shoutout])
             if not user_info:
                 await send_chat_message("Failed to fetch user information.")
                 return
             user_id = user_info[0].id
             if is_shoutout_queued(user_id):
-                chat_logger.info(f"@{user_to_shoutout} is already in the shoutout queue; informing {ctx.author.name}")
+                CH.chat_logger.info(f"@{user_to_shoutout} is already in the shoutout queue; informing {ctx.author.name}")
                 await send_chat_message(
                     f"@{ctx.author.name}, @{user_to_shoutout} is already in the shoutout queue."
                 )
@@ -11420,13 +11142,13 @@ class TwitchBot(commands.AutoBot):
                 )
                 return
             shoutout_message = await get_shoutout_message(user_id, user_to_shoutout, "command")
-            chat_logger.info(shoutout_message)
+            CH.chat_logger.info(shoutout_message)
             now = time_right_now()
-            in_global_cooldown = last_shoutout_time != datetime.min and now - last_shoutout_time < TWITCH_SHOUTOUT_GLOBAL_COOLDOWN
-            will_be_queued = shoutout_in_flight or not shoutout_queue.empty() or in_global_cooldown
+            in_global_cooldown = CH.last_shoutout_time != datetime.min and now - CH.last_shoutout_time < TWITCH_SHOUTOUT_GLOBAL_COOLDOWN
+            will_be_queued = CH.shoutout_in_flight or not CH.shoutout_queue.empty() or in_global_cooldown
             queued = await add_shoutout(user_to_shoutout, user_id, is_automated=False, shoutout_message=shoutout_message, source="command")
             if queued == "already_queued":
-                chat_logger.info(f"@{user_to_shoutout} was already in the shoutout queue; informing {ctx.author.name}")
+                CH.chat_logger.info(f"@{user_to_shoutout} was already in the shoutout queue; informing {ctx.author.name}")
                 await send_chat_message(
                     f"@{ctx.author.name}, @{user_to_shoutout} is already in the shoutout queue."
                 )
@@ -11440,7 +11162,7 @@ class TwitchBot(commands.AutoBot):
             if will_be_queued:
                 await send_chat_message(f"Got it, @{ctx.author.name}, the shoutout is currently in the queue.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the shoutout command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the shoutout command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11450,7 +11172,7 @@ class TwitchBot(commands.AutoBot):
     async def addcommand_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("addcommand",))
@@ -11511,10 +11233,10 @@ class TwitchBot(commands.AutoBot):
                     return
                 await cursor.execute('INSERT INTO custom_commands (command, response, status, permission) VALUES (%s, %s, %s, %s)', (command, response, 'Enabled', permission))
                 await connection.commit()
-            chat_logger.info(f"{ctx.author.name} has added the command !{command} with the response: {response} (permission: {permission})")
+            CH.chat_logger.info(f"{ctx.author.name} has added the command !{command} with the response: {response} (permission: {permission})")
             await send_chat_message(f'Custom command added: !{command} (permission: {permission})')
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the addcommand command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the addcommand command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11524,7 +11246,7 @@ class TwitchBot(commands.AutoBot):
     async def editcommand_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("editcommand",))
@@ -11560,10 +11282,10 @@ class TwitchBot(commands.AutoBot):
                     return
                 await cursor.execute('UPDATE custom_commands SET response = %s WHERE command = %s', (new_response, command))
                 await connection.commit()
-            chat_logger.info(f"{ctx.author.name} has edited the command !{command} to have the new response: {new_response}")
+            CH.chat_logger.info(f"{ctx.author.name} has edited the command !{command} to have the new response: {new_response}")
             await send_chat_message(f'Custom command edited: !{command}')
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the editcommand command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the editcommand command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11573,7 +11295,7 @@ class TwitchBot(commands.AutoBot):
     async def removecommand_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("removecommand",))
@@ -11608,10 +11330,10 @@ class TwitchBot(commands.AutoBot):
             if not removed:
                 await send_chat_message(f"Command !{command} not found.")
                 return
-            chat_logger.info(f"{ctx.author.name} has removed {command}")
+            CH.chat_logger.info(f"{ctx.author.name} has removed {command}")
             await send_chat_message(f'Custom command removed: !{command}')
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the removecommand command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the removecommand command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11621,7 +11343,7 @@ class TwitchBot(commands.AutoBot):
     async def enablecommand_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("enablecommand",))
@@ -11656,7 +11378,7 @@ class TwitchBot(commands.AutoBot):
                     # It's a built-in command, enable it
                     await cursor.execute('UPDATE builtin_commands SET status = %s WHERE command = %s', ('Enabled', command))
                     await connection.commit()
-                    chat_logger.info(f"{ctx.author.name} has enabled the built-in command: {command}")
+                    CH.chat_logger.info(f"{ctx.author.name} has enabled the built-in command: {command}")
                     await send_chat_message(f'Built-in command enabled: !{command}')
                 else:
                     # Check if it's a custom command
@@ -11666,13 +11388,13 @@ class TwitchBot(commands.AutoBot):
                         # It's a custom command, enable it
                         await cursor.execute('UPDATE custom_commands SET status = %s WHERE command = %s', ('Enabled', command))
                         await connection.commit()
-                        chat_logger.info(f"{ctx.author.name} has enabled the custom command: {command}")
+                        CH.chat_logger.info(f"{ctx.author.name} has enabled the custom command: {command}")
                         await send_chat_message(f'Custom command enabled: !{command}')
                     else:
                         # Command doesn't exist in either table
                         await send_chat_message(f"Command !{command} not found.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the enablecommand command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the enablecommand command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11682,7 +11404,7 @@ class TwitchBot(commands.AutoBot):
     async def disablecommand_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("disablecommand",))
@@ -11717,7 +11439,7 @@ class TwitchBot(commands.AutoBot):
                     # It's a built-in command, disable it
                     await cursor.execute('UPDATE builtin_commands SET status = %s WHERE command = %s', ('Disabled', command))
                     await connection.commit()
-                    chat_logger.info(f"{ctx.author.name} has disabled the built-in command: {command}")
+                    CH.chat_logger.info(f"{ctx.author.name} has disabled the built-in command: {command}")
                     await send_chat_message(f'Built-in command disabled: !{command}')
                 else:
                     # Check if it's a custom command
@@ -11727,13 +11449,13 @@ class TwitchBot(commands.AutoBot):
                         # It's a custom command, disable it
                         await cursor.execute('UPDATE custom_commands SET status = %s WHERE command = %s', ('Disabled', command))
                         await connection.commit()
-                        chat_logger.info(f"{ctx.author.name} has disabled the custom command: {command}")
+                        CH.chat_logger.info(f"{ctx.author.name} has disabled the custom command: {command}")
                         await send_chat_message(f'Custom command disabled: !{command}')
                     else:
                         # Command doesn't exist in either table
                         await send_chat_message(f"Command !{command} not found.")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the disablecommand command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the disablecommand command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11745,7 +11467,7 @@ class TwitchBot(commands.AutoBot):
         user_id = str(ctx.author.id)
         user_name = ctx.author.name
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("slots",))
@@ -11805,16 +11527,16 @@ class TwitchBot(commands.AutoBot):
                 # Update user's points in the database
                 # Apply only this game's change, so points earned from chat in the meantime aren't overwritten
                 # The broadcaster has unlimited points, so nothing is saved
-                if str(user_id) != str(CHANNEL_ID):
+                if str(user_id) != str(CH.CHANNEL_ID):
                     await cursor.execute("UPDATE bot_points SET points = GREATEST(points + %s, 0) WHERE user_id = %s", (user_points - starting_points, user_id))
                     await connection.commit()
                 await send_chat_message(message)
         except GeneratorExit:
             # Handle generator exit gracefully without attempting further async operations
-            chat_logger.info("Slots command cancelled due to shutdown")
+            CH.chat_logger.info("Slots command cancelled due to shutdown")
             raise
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the slots command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the slots command: {e}")
             try:
                 await send_chat_message("An unexpected error occurred. Please try again later.")
             except:
@@ -11827,7 +11549,7 @@ class TwitchBot(commands.AutoBot):
     async def kill_command(self, ctx: commands.Context, mention: str = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("kill",))
@@ -11850,17 +11572,17 @@ class TwitchBot(commands.AutoBot):
             async with httpClientSession() as session:
                 async with session.get(
                     "https://api.botofthespecter.com/v2/kill",
-                    headers={"X-API-KEY": API_TOKEN}
+                    headers={"X-API-KEY": CH.API_TOKEN}
                 ) as response:
                     if response.status == 200:
                         data = await response.json()
                         kill_message = data.get("killcommand", {})
                         if not kill_message:
-                            chat_logger.error("No 'killcommand' found in the API response.")
+                            CH.chat_logger.error("No 'killcommand' found in the API response.")
                             await send_chat_message("No kill messages found.")
                             return
                     else:
-                        chat_logger.error(f"Failed to fetch kill messages from API. Status code: {response.status}")
+                        CH.chat_logger.error(f"Failed to fetch kill messages from API. Status code: {response.status}")
                         await send_chat_message("Unable to retrieve kill messages.")
                         return
             if mention:
@@ -11872,8 +11594,8 @@ class TwitchBot(commands.AutoBot):
                     result = message.replace("$1", ctx.author.name).replace("$2", target)
                 else:
                     result = f"{ctx.author.name} tried to kill {target}, but something went wrong."
-                    chat_logger.error("No 'other' kill message found.")
-                api_logger.info(f"API - BotOfTheSpecter - KillCommand - {result}")
+                    CH.chat_logger.error("No 'other' kill message found.")
+                CH.api_logger.info(f"API - BotOfTheSpecter - KillCommand - {result}")
             else:
                 message_key = [key for key in kill_message if "self" in key]
                 if message_key:
@@ -11881,12 +11603,12 @@ class TwitchBot(commands.AutoBot):
                     result = message.replace("$1", ctx.author.name)
                 else:
                     result = f"{ctx.author.name} tried to kill themselves, but something went wrong."
-                    chat_logger.error("No 'self' kill message found.")
-                api_logger.info(f"API - BotOfTheSpecter - KillCommand - {result}")
+                    CH.chat_logger.error("No 'self' kill message found.")
+                CH.api_logger.info(f"API - BotOfTheSpecter - KillCommand - {result}")
             await send_chat_message(result)
-            chat_logger.info(f"Kill command executed by {ctx.author.name}: {result}")
+            CH.chat_logger.info(f"Kill command executed by {ctx.author.name}: {result}")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the kill command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the kill command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11898,7 +11620,7 @@ class TwitchBot(commands.AutoBot):
         user_id = str(ctx.author.id)
         user_name = ctx.author.name
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the roulette command
@@ -11945,7 +11667,7 @@ class TwitchBot(commands.AutoBot):
                     penalty = 100
                     user_points = max(0, user_points - penalty)
                     # The broadcaster has unlimited points, so nothing is saved
-                    is_broadcaster = str(user_id) == str(CHANNEL_ID)
+                    is_broadcaster = str(user_id) == str(CH.CHANNEL_ID)
                     message += f" Lost {penalty} points for hospital bills. Current points: {'unlimited' if is_broadcaster else user_points}"
                     # Update user's points in the database
                     # Apply only this game's change, so points earned from chat in the meantime aren't overwritten
@@ -11954,7 +11676,7 @@ class TwitchBot(commands.AutoBot):
                         await connection.commit()
                 await send_chat_message(message)
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the roulette command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the roulette command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -11964,7 +11686,7 @@ class TwitchBot(commands.AutoBot):
     async def rps_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the rps command
@@ -12004,7 +11726,7 @@ class TwitchBot(commands.AutoBot):
                     result = f"You lose! You chose {user_choice} and I chose {bot_choice}."
                 await send_chat_message(result)
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the RPS command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the RPS command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -12016,7 +11738,7 @@ class TwitchBot(commands.AutoBot):
         user_id = str(ctx.author.id)
         user_name = ctx.author.name
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the gamble command
@@ -12136,7 +11858,7 @@ class TwitchBot(commands.AutoBot):
                     total = saved.get("points") if saved else max(user_points, 0)
                 await send_chat_message(message.replace("{total}", str(total)))
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the gamble command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the gamble command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -12146,7 +11868,7 @@ class TwitchBot(commands.AutoBot):
     async def story_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the story command
@@ -12183,7 +11905,7 @@ class TwitchBot(commands.AutoBot):
                 response = await self.handle_ai_response(seed_prompt, ctx.author.id, ctx.author.name)
                 await send_chat_message(response)
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the story command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the story command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -12193,7 +11915,7 @@ class TwitchBot(commands.AutoBot):
     async def convert_command(self, ctx: commands.Context, *args):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the convert command
@@ -12262,16 +11984,16 @@ class TwitchBot(commands.AutoBot):
                     raise
                 except Exception as e:
                     sanitized_error = str(e).replace(EXCHANGE_RATE_API_KEY, '[API_KEY]')
-                    api_logger.error(f"An error occurred in convert command: {sanitized_error}")
+                    CH.api_logger.error(f"An error occurred in convert command: {sanitized_error}")
                     try:
                         await send_chat_message("Failed to convert. Please ensure the format is correct: !convert <amount> <unit> <to_unit> or !convert $<amount> <from_currency> <to_currency.")
                     except:
                         pass
         except GeneratorExit:
-            chat_logger.info("Convert command cancelled due to shutdown")
+            CH.chat_logger.info("Convert command cancelled due to shutdown")
             raise
         except Exception as e:
-            chat_logger.error(f"An unexpected error occurred during the execution of the convert command: {e}")
+            CH.chat_logger.error(f"An unexpected error occurred during the execution of the convert command: {e}")
             try:
                 await send_chat_message("An unexpected error occurred. Please try again later.")
             except:
@@ -12287,7 +12009,7 @@ class TwitchBot(commands.AutoBot):
         user = ctx.author
         user_id = user.id
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the todo command
@@ -12311,12 +12033,12 @@ class TwitchBot(commands.AutoBot):
                 # Record usage right away so overlapping uses can't both pass the cooldown
                 add_usage('todo', bucket_key, cooldown_bucket)
             if message_content.lower() == '!todo':
-                await send_chat_message(f"{user.name}, check the todo list at https://members.botofthespecter.com/{CHANNEL_NAME}/")
-                chat_logger.info(f"{user.name} viewed the todo list.")
+                await send_chat_message(f"{user.name}, check the todo list at https://members.botofthespecter.com/{CH.CHANNEL_NAME}/")
+                CH.chat_logger.info(f"{user.name} viewed the todo list.")
                 return
             action, *params = message_content[5:].strip().split(' ', 1)
             action = action.lower()
-            bot_logger.info(f"Action: {action}, Params: {params}")
+            CH.bot_logger.info(f"Action: {action}, Params: {params}")
             actions = {
                 'add': add_task,
                 'edit': edit_task,
@@ -12330,15 +12052,15 @@ class TwitchBot(commands.AutoBot):
                 if action in ['add', 'edit', 'remove', 'complete', 'done']:
                     if not await command_permissions("mod", user):
                         await send_chat_message(f"{user.name}, you do not have the required permissions for this action.")
-                        chat_logger.warning(f"{user.name} attempted to {action} without proper permissions.")
+                        CH.chat_logger.warning(f"{user.name} attempted to {action} without proper permissions.")
                         return
                 await actions[action](ctx, params, user_id, connection)
-                chat_logger.info(f"{user.name} executed the action {action} with params {params}.")
+                CH.chat_logger.info(f"{user.name} executed the action {action} with params {params}.")
             else:
                 await send_chat_message(f"{user.name}, unrecognized action. Please use Add, Edit, Remove, Complete, Confirm, or View.")
-                chat_logger.warning(f"{user.name} used an unrecognized action: {action}.")
+                CH.chat_logger.warning(f"{user.name} used an unrecognized action: {action}.")
         except Exception as e:
-            bot_logger.error(f"An error occurred in todo_command: {e}")
+            CH.bot_logger.error(f"An error occurred in todo_command: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -12347,7 +12069,7 @@ class TwitchBot(commands.AutoBot):
     async def subathon_command(self, ctx: commands.Context, action: str = None, minutes: int = None):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("subathon",))
@@ -12393,7 +12115,7 @@ class TwitchBot(commands.AutoBot):
             else:
                 await send_chat_message(f"{user.name}, invalid action. Use !subathon start|stop|pause|resume|addtime|status")
         except Exception as e:
-            chat_logger.error(f"An error occurred during the execution of the subathon command: {e}")
+            CH.chat_logger.error(f"An error occurred during the execution of the subathon command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -12401,9 +12123,9 @@ class TwitchBot(commands.AutoBot):
 
     @commands.command(name='heartrate')
     async def heartrate_command(self, ctx: commands.Context):
-        global bot_owner, HEARTRATE, hyperate_task
+        global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Check if the 'heartrate' command is enabled
@@ -12433,18 +12155,18 @@ class TwitchBot(commands.AutoBot):
                         await send_chat_message("Heart rate monitoring is not setup.")
                         return
                     # Start the persistent websocket connection if not already running
-                    if hyperate_task is None or hyperate_task.done():
-                        hyperate_task = create_task(hyperate_websocket_persistent())
-                        bot_logger.info("HypeRate info: Started persistent websocket connection")
+                    if CH.hyperate_task is None or CH.hyperate_task.done():
+                        CH.hyperate_task = create_task(hyperate_websocket_persistent())
+                        CH.bot_logger.info("HypeRate info: Started persistent websocket connection")
                         # Wait a moment for connection to establish and get initial data
                         await send_chat_message(f"Just a moment, scanning the heart right now.")
                         await sleep(10)
-                    if HEARTRATE is None:
+                    if CH.HEARTRATE is None:
                         await send_chat_message("The Heart Rate is not turned on right now.")
                     else:
-                        await send_chat_message(f"The current Heart Rate is: {HEARTRATE}")
+                        await send_chat_message(f"The current Heart Rate is: {CH.HEARTRATE}")
         except Exception as e:
-            chat_logger.error(f"An error occurred in the heartrate command: {e}")
+            CH.chat_logger.error(f"An error occurred in the heartrate command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -12454,7 +12176,7 @@ class TwitchBot(commands.AutoBot):
     async def puzzles_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("puzzles",))
@@ -12477,7 +12199,7 @@ class TwitchBot(commands.AutoBot):
                     suffix = "puzzle" if total_completed == 1 else "puzzles"
                     await send_chat_message(f"We've completed {total_completed} Tanggle {suffix} so far.")
         except Exception as e:
-            chat_logger.error(f"An error occurred in the puzzles command: {e}")
+            CH.chat_logger.error(f"An error occurred in the puzzles command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -12487,7 +12209,7 @@ class TwitchBot(commands.AutoBot):
     async def puzzledone_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("puzzledone",))
@@ -12520,7 +12242,7 @@ class TwitchBot(commands.AutoBot):
                     await cursor.execute("SELECT completed_count FROM tanggle_puzzle_stats WHERE id = 1")
                     stats_row = await cursor.fetchone()
                     completed_count = int((stats_row or {}).get('completed_count', 0) or 0)
-                    chat_logger.info(f"{ctx.author.name} manually marked a puzzle complete. Total completed puzzles: {completed_count}")
+                    CH.chat_logger.info(f"{ctx.author.name} manually marked a puzzle complete. Total completed puzzles: {completed_count}")
                     suffix = "puzzle" if completed_count == 1 else "puzzles"
                     await send_chat_message(f"We've completed another puzzle! That's {completed_count} {suffix} completed.")
                     safe_create_task(websocket_notice(
@@ -12531,7 +12253,7 @@ class TwitchBot(commands.AutoBot):
                         }
                     ))
         except Exception as e:
-            chat_logger.error(f"An error occurred in the puzzledone command: {e}")
+            CH.chat_logger.error(f"An error occurred in the puzzledone command: {e}")
             await send_chat_message("An unexpected error occurred. Please try again later.")
         finally:
             if connection:
@@ -12541,7 +12263,7 @@ class TwitchBot(commands.AutoBot):
     async def todolist_command(self, ctx: commands.Context, *categories):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("todolist",))
@@ -12563,7 +12285,7 @@ class TwitchBot(commands.AutoBot):
             category_ids = parse_todolist_category_ids(categories)
             await todolist_command_handler(ctx, connection, category_ids)
         except Exception as e:
-            bot_logger.error(f"An error occurred in todolist_command: {e}")
+            CH.bot_logger.error(f"An error occurred in todolist_command: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -12578,7 +12300,7 @@ class TwitchBot(commands.AutoBot):
         permissions = "everyone"
         cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(None)
         cooldown_bucket = "user"
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch the status and permissions for the note command
@@ -12604,8 +12326,8 @@ class TwitchBot(commands.AutoBot):
             parts = message_content.split(None, 1)
             rest = parts[1].strip() if len(parts) > 1 else ""
             if not rest:
-                await send_chat_message(f"{user.name}, use !notes to browse notes, !note <id|title> to read one, or visit https://members.botofthespecter.com/{CHANNEL_NAME}/")
-                chat_logger.info(f"{user.name} checked !note usage.")
+                await send_chat_message(f"{user.name}, use !notes to browse notes, !note <id|title> to read one, or visit https://members.botofthespecter.com/{CH.CHANNEL_NAME}/")
+                CH.chat_logger.info(f"{user.name} checked !note usage.")
                 return
             sub_parts = rest.split(None, 1)
             subcommand = sub_parts[0].lower()
@@ -12614,7 +12336,7 @@ class TwitchBot(commands.AutoBot):
             if subcommand in mod_actions:
                 if not await command_permissions("mod", user):
                     await send_chat_message(f"{user.name}, you do not have the required permissions for this action.")
-                    chat_logger.warning(f"{user.name} attempted !note {subcommand} without mod permissions.")
+                    CH.chat_logger.warning(f"{user.name} attempted !note {subcommand} without mod permissions.")
                     return
                 if subcommand == 'add':
                     await note_add_handler(ctx, connection, sub_arg)
@@ -12634,13 +12356,13 @@ class TwitchBot(commands.AutoBot):
                 await note_view_handler(ctx, connection, rest)
         except MySQLOtherErrors as db_err:
             if notes_schema_missing(db_err):
-                chat_logger.warning(f"Notes tables missing when {user.name} ran !note: {db_err}")
+                CH.chat_logger.warning(f"Notes tables missing when {user.name} ran !note: {db_err}")
                 await send_chat_message(f"{user.name}, notes are not set up for this channel yet. Open the Notes page in the dashboard to initialize them.")
             else:
-                bot_logger.error(f"Database error in note_command: {db_err}")
+                CH.bot_logger.error(f"Database error in note_command: {db_err}")
                 await send_chat_message("An unexpected error occurred while accessing notes.")
         except Exception as e:
-            bot_logger.error(f"An error occurred in note_command: {e}")
+            CH.bot_logger.error(f"An error occurred in note_command: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -12654,7 +12376,7 @@ class TwitchBot(commands.AutoBot):
         permissions = "everyone"
         cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(None)
         cooldown_bucket = "user"
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("notes",))
@@ -12678,13 +12400,13 @@ class TwitchBot(commands.AutoBot):
             await notes_list_handler(ctx, connection, query_text)
         except MySQLOtherErrors as db_err:
             if notes_schema_missing(db_err):
-                chat_logger.warning(f"Notes tables missing when {user.name} ran !notes: {db_err}")
+                CH.chat_logger.warning(f"Notes tables missing when {user.name} ran !notes: {db_err}")
                 await send_chat_message(f"{user.name}, notes are not set up for this channel yet. Open the Notes page in the dashboard to initialize them.")
             else:
-                bot_logger.error(f"Database error in notes_command: {db_err}")
+                CH.bot_logger.error(f"Database error in notes_command: {db_err}")
                 await send_chat_message("An unexpected error occurred while listing notes.")
         except Exception as e:
-            bot_logger.error(f"An error occurred in notes_command: {e}")
+            CH.bot_logger.error(f"An error occurred in notes_command: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -12695,7 +12417,7 @@ class TwitchBot(commands.AutoBot):
         user_id = ctx.author.id
         username = ctx.author.name
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Check if the 'watchtime' command is enabled
@@ -12764,7 +12486,7 @@ class TwitchBot(commands.AutoBot):
                         {"(user)": username},
                     ))
         except Exception as e:
-            bot_logger.error(f"Error fetching watch time for {username}: {e}")
+            CH.bot_logger.error(f"Error fetching watch time for {username}: {e}")
             await send_chat_message(f"@{username}, an error occurred while fetching your watch time.")
         finally:
             if connection:
@@ -12773,7 +12495,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='startlotto')
     async def startlotto_command(self, ctx: commands.Context):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("startlotto",))
@@ -12793,8 +12515,8 @@ class TwitchBot(commands.AutoBot):
                         return
                     # Record usage right away so overlapping uses can't both pass the cooldown
                     add_usage('startlotto', bucket_key, cooldown_bucket)
-                global lotto_drawn_this_stream
-                lotto_drawn_this_stream = False
+                pass
+                CH.lotto_drawn_this_stream = False
                 done = await generate_winning_lotto_numbers()
                 if done == True:
                     await send_chat_message("Lotto numbers have been generated. Good luck everyone!")
@@ -12803,7 +12525,7 @@ class TwitchBot(commands.AutoBot):
                 else:
                     await send_chat_message("There was an error generating the lotto numbers.")
         except Exception as e:
-            bot_logger.error(f"Error in starting lotto game: {e}")
+            CH.bot_logger.error(f"Error in starting lotto game: {e}")
             await send_chat_message("There was an error generating the lotto numbers.")
         finally:
             if connection:
@@ -12813,7 +12535,7 @@ class TwitchBot(commands.AutoBot):
     async def drawlotto_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("drawlotto",))
@@ -12904,10 +12626,10 @@ class TwitchBot(commands.AutoBot):
                 # Clear winning numbers after the draw and close the round for this stream
                 await cursor.execute("TRUNCATE TABLE stream_lotto_winning_numbers")
                 await connection.commit()
-                global lotto_drawn_this_stream
-                lotto_drawn_this_stream = True
+                pass
+                CH.lotto_drawn_this_stream = True
         except Exception as e:
-            bot_logger.error(f"Error in Drawing Lotto Winners: {e}")
+            CH.bot_logger.error(f"Error in Drawing Lotto Winners: {e}")
             await send_chat_message("Sorry, there is an error in drawing the lotto winners.")
         finally:
             if connection:
@@ -12916,7 +12638,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='createraffle')
     async def createraffle_command(self, ctx: commands.Context, *args):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "createraffle")
@@ -12952,7 +12674,7 @@ class TwitchBot(commands.AutoBot):
                 await connection.commit()
                 await send_chat_message(f"Raffle '{name}' created and scheduled! Use !startraffle to start it.")
         except Exception as e:
-            bot_logger.error(f"Error creating raffle: {e}")
+            CH.bot_logger.error(f"Error creating raffle: {e}")
             await send_chat_message("There was an error creating the raffle.")
         finally:
             if connection:
@@ -12961,7 +12683,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='startraffle')
     async def startraffle_command(self, ctx: commands.Context, raffle_id: str = None):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "startraffle")
@@ -12995,7 +12717,7 @@ class TwitchBot(commands.AutoBot):
                 await connection.commit()
                 await send_chat_message(f"Raffle '{raffle_name}' is now running! Use !joinraffle to enter.")
         except Exception as e:
-            bot_logger.error(f"Error starting raffle: {e}")
+            CH.bot_logger.error(f"Error starting raffle: {e}")
             await send_chat_message("There was an error starting the raffle.")
         finally:
             if connection:
@@ -13004,7 +12726,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='joinraffle', aliases=['rafflejoin', 'raffle'])
     async def joinraffle_command(self, ctx: commands.Context):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "joinraffle")
@@ -13078,13 +12800,13 @@ class TwitchBot(commands.AutoBot):
                         elif await is_user_vip(user_id):
                             weight = int(weight_vip * 100)
                     except Exception as e:
-                        bot_logger.error(f"Error calculating raffle weight for {username}: {e}")
+                        CH.bot_logger.error(f"Error calculating raffle weight for {username}: {e}")
                         weight = 100
                 await cursor.execute("INSERT INTO raffle_entries (raffle_id, user_id, username, weight) VALUES (%s, %s, %s, %s)", (raffle_id, user_id, username, weight))
                 await connection.commit()
                 await send_chat_message(f"@{username} has been entered into raffle '{raffle_name}'. Good luck!")
         except Exception as e:
-            bot_logger.error(f"Error joining raffle: {e}")
+            CH.bot_logger.error(f"Error joining raffle: {e}")
             await send_chat_message("There was an error entering the raffle.")
         finally:
             if connection:
@@ -13093,7 +12815,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='leaveraffle')
     async def leaveraffle_command(self, ctx: commands.Context):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "leaveraffle")
@@ -13121,7 +12843,7 @@ class TwitchBot(commands.AutoBot):
                 await connection.commit()
                 await send_chat_message(f"@{username} has been removed from the current raffle.")
         except Exception as e:
-            bot_logger.error(f"Error leaving raffle: {e}")
+            CH.bot_logger.error(f"Error leaving raffle: {e}")
             await send_chat_message("There was an error removing you from the raffle.")
         finally:
             if connection:
@@ -13130,7 +12852,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='stopraffle')
     async def stopraffle_command(self, ctx: commands.Context):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "stopraffle")
@@ -13158,7 +12880,7 @@ class TwitchBot(commands.AutoBot):
                 await connection.commit()
                 await send_chat_message(f"Raffle '{raffle_name}' has been stopped and ended without drawing winners.")
         except Exception as e:
-            bot_logger.error(f"Error stopping raffle: {e}")
+            CH.bot_logger.error(f"Error stopping raffle: {e}")
             await send_chat_message("There was an error stopping the raffle.")
         finally:
             if connection:
@@ -13167,7 +12889,7 @@ class TwitchBot(commands.AutoBot):
     @commands.command(name='drawraffle')
     async def drawraffle_command(self, ctx: commands.Context, raffle_id: str = None):
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "drawraffle")
@@ -13241,9 +12963,9 @@ class TwitchBot(commands.AutoBot):
                     for winner_name in winner_names:
                         create_task(websocket_notice(event="RAFFLE_WINNER", additional_data={"raffle_name": raffle_name, "winner": winner_name, "prize": raffle_prize}))
                 except Exception as e:
-                    websocket_logger.error(f"Failed to send RAFFLE_WINNER notify: {e}")
+                    CH.websocket_logger.error(f"Failed to send RAFFLE_WINNER notify: {e}")
         except Exception as e:
-            bot_logger.error(f"Error drawing raffle: {e}")
+            CH.bot_logger.error(f"Error drawing raffle: {e}")
             await send_chat_message("There was an error drawing the raffle.")
         finally:
             if connection:
@@ -13253,7 +12975,7 @@ class TwitchBot(commands.AutoBot):
     async def obs_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 # Fetch both the status and permissions from the database
@@ -13280,19 +13002,19 @@ class TwitchBot(commands.AutoBot):
                                 if len(message_parts) > 2:
                                     scene_name = " ".join(message_parts[2:])
                                     await websocket_notice(event="SEND_OBS_EVENT", additional_data={"command": "obs", "subcommand": "scene", "scene_name": scene_name})
-                                    chat_logger.info(f"{ctx.author.name} triggered OBS scene change to {scene_name}")
+                                    CH.chat_logger.info(f"{ctx.author.name} triggered OBS scene change to {scene_name}")
                                 else:
                                     await send_chat_message("Please specify a scene name: !obs scene <name>")
                             else:
                                 await send_chat_message("Unknown subcommand.")
                         else:
                             await websocket_notice(event="SEND_OBS_EVENT", additional_data={"command": "obs_triggered"})
-                            chat_logger.info(f"{ctx.author.name} triggered OBS event")
+                            CH.chat_logger.info(f"{ctx.author.name} triggered OBS event")
                     else:
-                        chat_logger.info(f"{ctx.author.name} tried to trigger OBS event but lacked permissions.")
+                        CH.chat_logger.info(f"{ctx.author.name} tried to trigger OBS event but lacked permissions.")
                         await send_chat_message("You do not have the required permissions to use this command.")
         except Exception as e:
-            chat_logger.error(f"Error in obs_command: {e}")
+            CH.chat_logger.error(f"Error in obs_command: {e}")
             await send_chat_message("An error occurred while sending OBS event.")
         finally:
             if connection:
@@ -13302,7 +13024,7 @@ class TwitchBot(commands.AutoBot):
     async def pet_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("pet",))
@@ -13339,7 +13061,7 @@ class TwitchBot(commands.AutoBot):
                             },
                         ))
         except Exception as e:
-            chat_logger.error(f"[PET] Error in pet_command: {e}")
+            CH.chat_logger.error(f"[PET] Error in pet_command: {e}")
             await send_chat_message("An error occurred while checking on the pet.")
         finally:
             if connection:
@@ -13349,7 +13071,7 @@ class TwitchBot(commands.AutoBot):
     async def feed_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("feed",))
@@ -13380,7 +13102,7 @@ class TwitchBot(commands.AutoBot):
                             {"(pet)": pet_name, "(user)": display_name},
                         ))
         except Exception as e:
-            chat_logger.error(f"[PET] Error in feed_command: {e}")
+            CH.chat_logger.error(f"[PET] Error in feed_command: {e}")
             await send_chat_message("An error occurred while feeding the pet.")
         finally:
             if connection:
@@ -13390,7 +13112,7 @@ class TwitchBot(commands.AutoBot):
     async def play_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("play",))
@@ -13421,7 +13143,7 @@ class TwitchBot(commands.AutoBot):
                             {"(pet)": pet_name, "(user)": display_name},
                         ))
         except Exception as e:
-            chat_logger.error(f"[PET] Error in play_command: {e}")
+            CH.chat_logger.error(f"[PET] Error in play_command: {e}")
             await send_chat_message("An error occurred while playing with the pet.")
         finally:
             if connection:
@@ -13431,7 +13153,7 @@ class TwitchBot(commands.AutoBot):
     async def sad_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("sad",))
@@ -13462,7 +13184,7 @@ class TwitchBot(commands.AutoBot):
                             {"(pet)": pet_name, "(user)": display_name},
                         ))
         except Exception as e:
-            chat_logger.error(f"[PET] Error in sad_command: {e}")
+            CH.chat_logger.error(f"[PET] Error in sad_command: {e}")
             await send_chat_message("An error occurred while checking on the pet.")
         finally:
             if connection:
@@ -13472,7 +13194,7 @@ class TwitchBot(commands.AutoBot):
     async def sleep_command(self, ctx: commands.Context):
         global bot_owner
         connection = None
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         try:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("sleep",))
@@ -13503,7 +13225,7 @@ class TwitchBot(commands.AutoBot):
                             {"(pet)": pet_name, "(user)": display_name},
                         ))
         except Exception as e:
-            chat_logger.error(f"[PET] Error in sleep_command: {e}")
+            CH.chat_logger.error(f"[PET] Error in sleep_command: {e}")
             await send_chat_message("An error occurred while letting the pet rest.")
         finally:
             if connection:
@@ -13517,59 +13239,59 @@ RERUN_NOTICE_CHECK_SECONDS = 60
 
 async def get_live_rerun_id(force=False):
     now = time.time()
-    if not force and now - rerun_notice_state["checked_at"] < RERUN_NOTICE_CHECK_SECONDS:
-        return rerun_notice_state["rerun_id"]
-    rerun_notice_state["checked_at"] = now
+    if not force and now - CH.rerun_notice_state["checked_at"] < RERUN_NOTICE_CHECK_SECONDS:
+        return CH.rerun_notice_state["rerun_id"]
+    CH.rerun_notice_state["checked_at"] = now
     rerun_id = None
     try:
-        async with await mysql_handler.get_connection(db_name="website") as connection:
+        async with await CH.mysql_handler.get_connection(db_name="website") as connection:
             async with connection.cursor(DictCursor) as cursor:
-                await cursor.execute("SELECT id FROM vod_reruns WHERE username = %s AND status = 'live' LIMIT 1", (CHANNEL_NAME,))
+                await cursor.execute("SELECT id FROM vod_reruns WHERE username = %s AND status = 'live' LIMIT 1", (CH.CHANNEL_NAME,))
                 row = await cursor.fetchone()
                 rerun_id = row["id"] if row else None
     except Exception as e:
-        chat_logger.warning(f"[RERUN NOTICE] Could not check for a live rerun: {e}")
-        rerun_id = rerun_notice_state["rerun_id"]
-    if rerun_id != rerun_notice_state["rerun_id"]:
-        rerun_notice_state["notified"] = set()
+        CH.chat_logger.warning(f"[RERUN NOTICE] Could not check for a live rerun: {e}")
+        rerun_id = CH.rerun_notice_state["rerun_id"]
+    if rerun_id != CH.rerun_notice_state["rerun_id"]:
+        CH.rerun_notice_state["notified"] = set()
         if rerun_id:
             await clear_old_rerun_notices(rerun_id)
-    rerun_notice_state["rerun_id"] = rerun_id
+    CH.rerun_notice_state["rerun_id"] = rerun_id
     return rerun_id
 
 # Drops notice rows from earlier reruns so the table only ever holds the current rerun's chatters
 async def clear_old_rerun_notices(rerun_id):
     try:
-        async with await mysql_handler.get_connection() as connection:
+        async with await CH.mysql_handler.get_connection() as connection:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("DELETE FROM rerun_notices WHERE rerun_id <> %s", (rerun_id,))
     except Exception as e:
-        chat_logger.warning(f"[RERUN NOTICE] Could not clear old rerun notices: {e}")
+        CH.chat_logger.warning(f"[RERUN NOTICE] Could not clear old rerun notices: {e}")
 
 # Records the notice in rerun_notices so it survives a bot restart; False means this chatter was already told
 async def claim_rerun_notice(rerun_id, user_id, username):
     try:
-        async with await mysql_handler.get_connection() as connection:
+        async with await CH.mysql_handler.get_connection() as connection:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("INSERT IGNORE INTO rerun_notices (rerun_id, user_id, user_name) VALUES (%s, %s, %s)", (rerun_id, str(user_id), username))
                 return cursor.rowcount == 1
     except Exception as e:
-        chat_logger.warning(f"[RERUN NOTICE] Could not record rerun notice for {username}: {e}")
+        CH.chat_logger.warning(f"[RERUN NOTICE] Could not record rerun notice for {username}: {e}")
         return True
 
 async def send_rerun_notice(user_id, username, display_name):
-    if not stream_online or not user_id or str(user_id) == str(CHANNEL_ID):
+    if not CH.stream_online or not user_id or str(user_id) == str(CH.CHANNEL_ID):
         return
     rerun_id = await get_live_rerun_id()
     if not rerun_id:
         return
-    if str(user_id) in rerun_notice_state["notified"]:
+    if str(user_id) in CH.rerun_notice_state["notified"]:
         return
-    rerun_notice_state["notified"].add(str(user_id))
+    CH.rerun_notice_state["notified"].add(str(user_id))
     if not await claim_rerun_notice(rerun_id, user_id, username):
         return
-    chat_logger.info(f"[RERUN NOTICE] Letting {username} know this is a rerun")
-    await send_chat_message(RERUN_NOTICE_MESSAGE.format(user=display_name or username, channel=CHANNEL_NAME))
+    CH.chat_logger.info(f"[RERUN NOTICE] Letting {username} know this is a rerun")
+    await send_chat_message(RERUN_NOTICE_MESSAGE.format(user=display_name or username, channel=CH.CHANNEL_NAME))
 
 # Birthdays: !addbirthday (mods), !mybirthday and !updatebirthday store a viewer's day/month in the per-user `birthdays` table (keyed by Twitch user_id). When a viewer's first chat of the stream falls on their birthday (streamer's profile timezone), a birthday wish is sent as its own chat message (after their welcome message, if one is sent).
 def parse_birthday_date(raw):
@@ -13620,7 +13342,7 @@ async def record_and_welcome_bot_creator(cursor, connection, username):
         (username,)
     )
     await connection.commit()
-    chat_logger.info(f"Sent bot-creator welcome to {username}")
+    CH.chat_logger.info(f"Sent bot-creator welcome to {username}")
     return True
 
 async def send_birthday_wish(cursor, user_id, user_name):
@@ -13646,9 +13368,9 @@ async def send_birthday_wish(cursor, user_id, user_name):
         if (today.day, today.month) != (day, month):
             return
     except Exception as e:
-        chat_logger.error(f"[BIRTHDAY] Could not check birthday for {user_name}: {e}")
+        CH.chat_logger.error(f"[BIRTHDAY] Could not check birthday for {user_name}: {e}")
         return
-    chat_logger.info(f"[BIRTHDAY] Sending birthday wish to {user_name}")
+    CH.chat_logger.info(f"[BIRTHDAY] Sending birthday wish to {user_name}")
     await send_chat_message(f"Happy Birthday, @{user_name}! 🎂")
 
 # Word Replacer (random syllable swap) Occasionally re-posts a viewer's chat line with random syllables swapped for a streamer-set word (default "fun"). Configured per channel via the `protection` table plus the word_replace_ignored_users / word_replace_ignored_words tables. Dashboard-only control; viewers self opt-out via !wordreplaceoff / !wordreplaceon.
@@ -13675,19 +13397,19 @@ VOWEL_CLUSTER_PATTERN = re.compile(
     r"[aeiouyAEIOUY]+[^aeiouyAEIOUY\s]*|[bcdfghjklmnpqrstvwxzBCDFGHJKLMNPQRSTVWXZ]+",
 )
 
-_hyphenator = None
-_word_replace_cache = None
-_word_replace_cache_time = 0.0
-_last_word_replace_echo = 0.0
+
+
+
+
 
 
 def _get_hyphenator():
-    global _hyphenator
+    pass
     if pyphen is None:
         return None
-    if _hyphenator is None:
-        _hyphenator = pyphen.Pyphen(lang="en_US")
-    return _hyphenator
+    if CH._hyphenator is None:
+        CH._hyphenator = pyphen.Pyphen(lang="en_US")
+    return CH._hyphenator
 
 
 def _syllablize(word):
@@ -13874,10 +13596,10 @@ def word_replace_transform(content, word="fun", rate=10, ignore_words=None, max_
 
 
 async def load_word_replace_settings(force=False):
-    global _word_replace_cache, _word_replace_cache_time
+    pass
     now = time.monotonic()
-    if not force and _word_replace_cache is not None and (now - _word_replace_cache_time) < WORD_REPLACE_CACHE_TTL:
-        return _word_replace_cache
+    if not force and CH._word_replace_cache is not None and (now - CH._word_replace_cache_time) < WORD_REPLACE_CACHE_TTL:
+        return CH._word_replace_cache
     settings = {
         "enabled": False,
         "word": "fun",
@@ -13925,20 +13647,20 @@ async def load_word_replace_settings(force=False):
                 except MySQLOtherErrors:
                     settings["ignored_words"] = []
     except Exception as err:
-        chat_logger.warning(f"[WORD_REPLACE] Failed to load settings: {err}")
-    _word_replace_cache = settings
-    _word_replace_cache_time = now
+        CH.chat_logger.warning(f"[WORD_REPLACE] Failed to load settings: {err}")
+    CH._word_replace_cache = settings
+    CH._word_replace_cache_time = now
     return settings
 
 
 def patch_word_replace_ignored_user(username, ignored):
-    global _word_replace_cache
+    pass
     name = (username or "").strip().lower()
     if not name:
         return
-    if _word_replace_cache is None:
-        _word_replace_cache = {"ignored_users": set()}
-    users = _word_replace_cache.setdefault("ignored_users", set())
+    if CH._word_replace_cache is None:
+        CH._word_replace_cache = {"ignored_users": set()}
+    users = CH._word_replace_cache.setdefault("ignored_users", set())
     if ignored:
         users.add(name)
     else:
@@ -13967,7 +13689,7 @@ async def word_replace_user_opt_out(username, opt_out, source="chat"):
                     changed = cursor.rowcount > 0
                 await connection.commit()
     except Exception as err:
-        chat_logger.error(f"[WORD_REPLACE] opt-out DB error for {name}: {err}")
+        CH.chat_logger.error(f"[WORD_REPLACE] opt-out DB error for {name}: {err}")
         return False
     if changed:
         patch_word_replace_ignored_user(name, opt_out)
@@ -13976,12 +13698,12 @@ async def word_replace_user_opt_out(username, opt_out, source="chat"):
 
 def word_replace_cooldown_ready(settings):
     cooldown = max(10, int(settings.get("cooldown") or 30))
-    return (time.monotonic() - _last_word_replace_echo) >= cooldown
+    return (time.monotonic() - CH._last_word_replace_echo) >= cooldown
 
 
 def word_replace_mark_echo():
-    global _last_word_replace_echo
-    _last_word_replace_echo = time.monotonic()
+    pass
+    CH._last_word_replace_echo = time.monotonic()
 
 
 async def word_replace_send_echo(content, settings):
@@ -14001,7 +13723,7 @@ async def word_replace_send_echo(content, settings):
 
 async def word_replace_maybe_echo(author, content, is_echo=False):
     if not is_word_replace_eligible(
-        author, is_echo=is_echo, channel_name=CHANNEL_NAME, bot_username=BOT_USERNAME
+        author, is_echo=is_echo, channel_name=CH.CHANNEL_NAME, bot_username=CH.BOT_USERNAME
     ):
         return
     settings = await load_word_replace_settings()
@@ -14020,29 +13742,29 @@ async def word_replace_maybe_echo(author, content, is_echo=False):
     if not word_replace_cooldown_ready(settings):
         return
     if await word_replace_send_echo(content, settings):
-        chat_logger.info(f"[WORD_REPLACE] Echoed for {author}: {content[:80]}")
+        CH.chat_logger.info(f"[WORD_REPLACE] Echoed for {author}: {content[:80]}")
 
 
 # Global known-bots registry (website.known_bots), cached. Phase 2: unioned into the per-channel exclusion lists for watch-time, points, and welcome/shoutout.
 KNOWN_BOTS_CACHE_TTL = 300  # seconds
-_known_bots_cache = {"loaded_at": 0.0, "bots": frozenset()}
+
 
 async def get_known_bots():
     # Returns a lowercased set of active global bot logins from website.known_bots. Lazy TTL cache; on any error returns the last good cache (or empty set) so callers degrade gracefully to per-channel-only exclusion (i.e. today's behaviour).
-    global _known_bots_cache
+    pass
     now = time.time()
-    if _known_bots_cache["loaded_at"] and (now - _known_bots_cache["loaded_at"]) < KNOWN_BOTS_CACHE_TTL:
-        return set(_known_bots_cache["bots"])
-    bots = set(_known_bots_cache["bots"])  # fall back to last good cache on error
+    if CH._known_bots_cache["loaded_at"] and (now - CH._known_bots_cache["loaded_at"]) < KNOWN_BOTS_CACHE_TTL:
+        return set(CH._known_bots_cache["bots"])
+    bots = set(CH._known_bots_cache["bots"])  # fall back to last good cache on error
     try:
-        async with await mysql_handler.get_connection(db_name="website") as connection:
+        async with await CH.mysql_handler.get_connection(db_name="website") as connection:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute("SELECT bot_login FROM known_bots WHERE is_active = 1")
                 rows = await cursor.fetchall()
                 bots = {str(r["bot_login"]).strip().lower() for r in rows if r.get("bot_login")}
-        _known_bots_cache = {"loaded_at": now, "bots": frozenset(bots)}
+        CH._known_bots_cache = {"loaded_at": now, "bots": frozenset(bots)}
     except Exception as e:
-        bot_logger.error(f"[KNOWN BOTS] Failed to load known_bots from website DB: {e}")
+        CH.bot_logger.error(f"[KNOWN BOTS] Failed to load known_bots from website DB: {e}")
     return set(bots)
 
 async def is_points_excluded(user_name, settings=None):
@@ -14093,19 +13815,19 @@ async def task_default_reward(cursor):
 # Function to emit the TASK_CREATE websocket event
 def emit_task_create(task, owner="user"):
     create_task(websocket_notice(event="TASK_CREATE", additional_data={
-        "channel_code": API_TOKEN, "owner": owner, "task": task
+        "channel_code": CH.API_TOKEN, "owner": owner, "task": task
     }))
 
 # Function to emit the TASK_UPDATE websocket event
 def emit_task_update(task, owner="user"):
     create_task(websocket_notice(event="TASK_UPDATE", additional_data={
-        "channel_code": API_TOKEN, "owner": owner, "task": task
+        "channel_code": CH.API_TOKEN, "owner": owner, "task": task
     }))
 
 # Function to emit the TASK_COMPLETE websocket event
 def emit_task_complete(task_id, user_id, user_name, title, project=None, owner="user"):
     create_task(websocket_notice(event="TASK_COMPLETE", additional_data={
-        "channel_code": API_TOKEN, "owner": owner,
+        "channel_code": CH.API_TOKEN, "owner": owner,
         "task_id": task_id, "user_id": user_id, "user_name": user_name, "title": title,
         "project": project,
     }))
@@ -14172,7 +13894,7 @@ async def renumber_project_backlog(cursor, user_id, project):
 # Function to emit the PROJECT_UPDATE websocket event
 def emit_project_update(user_id, user_name, change, name=None, old_name=None, task_id=None):
     payload = {
-        "channel_code": API_TOKEN, "user_id": user_id, "user_name": user_name,
+        "channel_code": CH.API_TOKEN, "user_id": user_id, "user_name": user_name,
         "change": change,
     }
     if name is not None:
@@ -14209,7 +13931,7 @@ async def project_move_subcommand(cursor, user_id, user_name, rest):
         new_status, new_pos = await file_task_into_project(cursor, user_id, task_id, target)
         promoted = await promote_backlog_head(cursor, user_id, source_project)
         emit_project_update(user_id, user_name, 'move', name=target, task_id=task_id)
-        task_owner = "streamer" if user_name.lower() == CHANNEL_NAME.lower() else "user"
+        task_owner = "streamer" if user_name.lower() == CH.CHANNEL_NAME.lower() else "user"
         emit_task_update({"id": task_id, "user_id": user_id, "user_name": user_name, "title": title,
                           "status": new_status, "backlog_position": new_pos, "project": target, "owner": task_owner}, owner=task_owner)
         if promoted:
@@ -14230,7 +13952,7 @@ async def project_move_subcommand(cursor, user_id, user_name, rest):
         if not task:
             return f"no backlog item #{n} in your current project."
         task_id, title = task.get('id'), task.get('title')
-        task_owner = "streamer" if user_name.lower() == CHANNEL_NAME.lower() else "user"
+        task_owner = "streamer" if user_name.lower() == CH.CHANNEL_NAME.lower() else "user"
         await register_user_project(cursor, user_id, user_name, target)
         new_status, new_pos = await file_task_into_project(cursor, user_id, task_id, target)
         await renumber_project_backlog(cursor, user_id, source_project)
@@ -14434,7 +14156,7 @@ def emit_completion_messages_and_events(user_id, user_name, task_id, task_title,
     emit_task_complete(task_id, user_id, user_name, task_title, project, owner=owner)
     if award_points > 0:
         create_task(websocket_notice(event="TASK_REWARD_CONFIRM", additional_data={
-            "channel_code": API_TOKEN, "task_id": task_id, "user_id": user_id,
+            "channel_code": CH.API_TOKEN, "task_id": task_id, "user_id": user_id,
             "user_name": user_name, "points_awarded": award_points, "new_total": new_total,
         }))
     if pending:
@@ -14526,7 +14248,7 @@ def _pomo_routine_key(user_id):
 
 def cancel_pomo_routine(user_id):
     key = _pomo_routine_key(user_id)
-    task = active_timer_routines.pop(key, None)
+    task = CH.active_timer_routines.pop(key, None)
     if task and not task.done():
         task.cancel()
         return True
@@ -14535,7 +14257,7 @@ def cancel_pomo_routine(user_id):
 def schedule_pomo_routine(user_id):
     cancel_pomo_routine(user_id)
     key = _pomo_routine_key(user_id)
-    active_timer_routines[key] = create_task(run_pomo_until_done(str(user_id)))
+    CH.active_timer_routines[key] = create_task(run_pomo_until_done(str(user_id)))
 
 def emit_pomo_event(event, payload):
     create_task(websocket_notice(event=event, additional_data=payload))
@@ -14547,7 +14269,7 @@ def pomo_row_to_payload(row):
     except (TypeError, ValueError):
         remaining = 0
     return {
-        "channel_code": API_TOKEN,
+        "channel_code": CH.API_TOKEN,
         "id": row.get('id'),
         "user_id": str(row.get('user_id')) if row.get('user_id') is not None else None,
         "user_name": row.get('user_name'),
@@ -14579,7 +14301,7 @@ async def fetch_active_pomo(user_id):
             )
             return await cursor.fetchone()
     except Exception as e:
-        bot_logger.error(f"[POMO] fetch_active_pomo({user_id}) error: {e}")
+        CH.bot_logger.error(f"[POMO] fetch_active_pomo({user_id}) error: {e}")
         return None
     finally:
         if connection:
@@ -14601,7 +14323,7 @@ async def fetch_pomo_by_id(pomo_id):
             )
             return await cursor.fetchone()
     except Exception as e:
-        bot_logger.error(f"[POMO] fetch_pomo_by_id({pomo_id}) error: {e}")
+        CH.bot_logger.error(f"[POMO] fetch_pomo_by_id({pomo_id}) error: {e}")
         return None
     finally:
         if connection:
@@ -14668,7 +14390,7 @@ async def start_user_pomo(user_id, user_name, label, work_minutes, break_minutes
     try:
         connection = await mysql_connection()
         async with connection.cursor(DictCursor) as cursor:
-            is_streamer = (user_name or '').lower() == (CHANNEL_NAME or '').lower()
+            is_streamer = (user_name or '').lower() == (CH.CHANNEL_NAME or '').lower()
             task_table = 'streamer_tasks' if is_streamer else 'user_tasks'
             task_owner = 'streamer' if is_streamer else 'user'
             await cursor.execute(
@@ -14684,7 +14406,7 @@ async def start_user_pomo(user_id, user_name, label, work_minutes, break_minutes
                         (old_task_id,)
                     )
                     create_task(websocket_notice(event="TASK_DELETE", additional_data={
-                        "channel_code": API_TOKEN, "id": old_task_id, "task_id": old_task_id, "owner": task_owner,
+                        "channel_code": CH.API_TOKEN, "id": old_task_id, "task_id": old_task_id, "owner": task_owner,
                         "user_id": user_id, "user_name": user_name,
                     }))
             await cursor.execute(
@@ -14694,7 +14416,7 @@ async def start_user_pomo(user_id, user_name, label, work_minutes, break_minutes
             )
             if old_pomos:
                 emit_pomo_event("USER_POMO_CANCEL", {
-                    "channel_code": API_TOKEN, "user_id": user_id, "user_name": user_name,
+                    "channel_code": CH.API_TOKEN, "user_id": user_id, "user_name": user_name,
                     "reason": "replaced",
                 })
             task_id = None
@@ -14757,7 +14479,7 @@ async def start_user_pomo(user_id, user_name, label, work_minutes, break_minutes
             )
             row = await cursor.fetchone()
             if not row:
-                bot_logger.error(f"[POMO] start_user_pomo: row missing after insert for {user_name}")
+                CH.bot_logger.error(f"[POMO] start_user_pomo: row missing after insert for {user_name}")
                 return None
             emit_pomo_event("USER_POMO_START", pomo_row_to_payload(row))
             if link_task and task_id:
@@ -14777,12 +14499,12 @@ async def start_user_pomo(user_id, user_name, label, work_minutes, break_minutes
                     "owner": task_owner,
                 }, owner=task_owner)
             mode = "pomo" if link_task else "general"
-            bot_logger.info(
+            CH.bot_logger.info(
                 f"[POMO] started {mode} timer {row.get('id')} for {user_name} "
                 f"({work_minutes}m x{total_cycles}, link_task={link_task})"
             )
     except Exception as e:
-        bot_logger.error(f"[POMO] start_user_pomo error: {e}", exc_info=True)
+        CH.bot_logger.error(f"[POMO] start_user_pomo error: {e}", exc_info=True)
         return None
     finally:
         if connection:
@@ -14797,7 +14519,7 @@ async def cancel_user_pomo(user_id, user_name):
     try:
         connection = await mysql_connection()
         async with connection.cursor(DictCursor) as cursor:
-            is_streamer = (user_name or '').lower() == (CHANNEL_NAME or '').lower()
+            is_streamer = (user_name or '').lower() == (CH.CHANNEL_NAME or '').lower()
             task_table = 'streamer_tasks' if is_streamer else 'user_tasks'
             task_owner = 'streamer' if is_streamer else 'user'
             await cursor.execute(
@@ -14820,17 +14542,17 @@ async def cancel_user_pomo(user_id, user_name):
                         (old_task_id,)
                     )
                     create_task(websocket_notice(event="TASK_DELETE", additional_data={
-                        "channel_code": API_TOKEN, "id": old_task_id, "task_id": old_task_id, "owner": task_owner,
+                        "channel_code": CH.API_TOKEN, "id": old_task_id, "task_id": old_task_id, "owner": task_owner,
                         "user_id": user_id, "user_name": user_name,
                     }))
             emit_pomo_event("USER_POMO_CANCEL", {
-                "channel_code": API_TOKEN, "user_id": user_id, "user_name": user_name,
+                "channel_code": CH.API_TOKEN, "user_id": user_id, "user_name": user_name,
                 "reason": "cancelled",
             })
-            bot_logger.info(f"[POMO] cancelled pomo for {user_name}")
+            CH.bot_logger.info(f"[POMO] cancelled pomo for {user_name}")
             return True
     except Exception as e:
-        bot_logger.error(f"[POMO] cancel_user_pomo error: {e}", exc_info=True)
+        CH.bot_logger.error(f"[POMO] cancel_user_pomo error: {e}", exc_info=True)
         return False
     finally:
         if connection:
@@ -14861,7 +14583,7 @@ async def advance_pomo_phase(row):
                     if done:
                         emit_pomo_event("USER_POMO_COMPLETE", pomo_row_to_payload(done))
                     if task_id:
-                        is_streamer = user_name.lower() == (CHANNEL_NAME or '').lower()
+                        is_streamer = user_name.lower() == (CH.CHANNEL_NAME or '').lower()
                         task_table = 'streamer_tasks' if is_streamer else 'user_tasks'
                         task_owner = 'streamer' if is_streamer else 'user'
                         await cursor.execute(
@@ -14896,7 +14618,7 @@ async def advance_pomo_phase(row):
                 emit_pomo_event("USER_POMO_PHASE", pomo_row_to_payload(fresh))
             return 'phase'
     except Exception as e:
-        bot_logger.error(f"[POMO] advance_pomo_phase({pomo_id}) error: {e}", exc_info=True)
+        CH.bot_logger.error(f"[POMO] advance_pomo_phase({pomo_id}) error: {e}", exc_info=True)
         return 'error'
     finally:
         if connection:
@@ -14919,9 +14641,9 @@ async def announce_pomo_complete(row):
             msg = f"@{user_name}, your timer has ended."
     try:
         await send_chat_message(msg)
-        bot_logger.info(f"[POMO] chat announced complete for {user_name}")
+        CH.bot_logger.info(f"[POMO] chat announced complete for {user_name}")
     except Exception as e:
-        bot_logger.error(f"[POMO] failed to announce complete for {user_name}: {e}")
+        CH.bot_logger.error(f"[POMO] failed to announce complete for {user_name}: {e}")
 
 async def run_pomo_until_done(user_id):
     # Sleep until phase_ends_at from the DB, advance phases, tag chat when fully complete.
@@ -14930,16 +14652,16 @@ async def run_pomo_until_done(user_id):
         while True:
             row = await fetch_active_pomo(user_id)
             if not row:
-                active_timer_routines.pop(_pomo_routine_key(user_id), None)
+                CH.active_timer_routines.pop(_pomo_routine_key(user_id), None)
                 return
             pomo_id = row.get('id')
             remaining = max(0, int(row.get('remaining_seconds') or 0))
             if remaining > 0:
-                bot_logger.info(f"[POMO] waiting {remaining}s for pomo {pomo_id} ({row.get('user_name')})")
+                CH.bot_logger.info(f"[POMO] waiting {remaining}s for pomo {pomo_id} ({row.get('user_name')})")
                 await sleep(remaining)
             row = await fetch_active_pomo(user_id)
             if not row or row.get('id') != pomo_id:
-                active_timer_routines.pop(_pomo_routine_key(user_id), None)
+                CH.active_timer_routines.pop(_pomo_routine_key(user_id), None)
                 return
             rem2 = max(0, int(row.get('remaining_seconds') or 0))
             if rem2 > 0:
@@ -14949,18 +14671,18 @@ async def run_pomo_until_done(user_id):
             if result == 'completed':
                 done = await fetch_pomo_by_id(pomo_id)
                 await announce_pomo_complete(done or row)
-                active_timer_routines.pop(_pomo_routine_key(user_id), None)
+                CH.active_timer_routines.pop(_pomo_routine_key(user_id), None)
                 return
             if result == 'error':
-                active_timer_routines.pop(_pomo_routine_key(user_id), None)
+                CH.active_timer_routines.pop(_pomo_routine_key(user_id), None)
                 return
             # Phase advanced (work<->break); loop for the next phase_ends_at.
     except asyncioCancelledError:
-        bot_logger.info(f"[POMO] routine cancelled for user_id={user_id}")
+        CH.bot_logger.info(f"[POMO] routine cancelled for user_id={user_id}")
         raise
     except Exception as e:
-        bot_logger.error(f"[POMO] run_pomo_until_done({user_id}) error: {e}", exc_info=True)
-        active_timer_routines.pop(_pomo_routine_key(user_id), None)
+        CH.bot_logger.error(f"[POMO] run_pomo_until_done({user_id}) error: {e}", exc_info=True)
+        CH.active_timer_routines.pop(_pomo_routine_key(user_id), None)
 
 async def resume_active_pomos():
     # On bot ready: re-schedule any still-active personal timers from the DB.
@@ -14979,9 +14701,9 @@ async def resume_active_pomos():
                 continue
             schedule_pomo_routine(str(uid))
             count += 1
-        bot_logger.info(f"[POMO] resumed {count} active personal timer(s) from DB")
+        CH.bot_logger.info(f"[POMO] resumed {count} active personal timer(s) from DB")
     except Exception as e:
-        bot_logger.error(f"[POMO] resume_active_pomos error: {e}", exc_info=True)
+        CH.bot_logger.error(f"[POMO] resume_active_pomos error: {e}", exc_info=True)
     finally:
         if connection:
             await connection.close()
@@ -15032,7 +14754,7 @@ async def resolve_spotify_short_link(short_url):
                 final_url = str(response.url)
                 body = await response.text()
     except Exception as e:
-        api_logger.error(f"[SONG REQUEST] Could not resolve Spotify short link {short_url}: {e}")
+        CH.api_logger.error(f"[SONG REQUEST] Could not resolve Spotify short link {short_url}: {e}")
         return None
     if re.search(r'open\.spotify\.com/', final_url):
         return final_url
@@ -15054,7 +14776,7 @@ def resolve_profile_timezone(tz_name):
     try:
         return pytz_timezone(tz_name)
     except Exception:
-        bot_logger.warning(f"[TIMEZONE] Unknown profile timezone {tz_name!r}, using UTC")
+        CH.bot_logger.warning(f"[TIMEZONE] Unknown profile timezone {tz_name!r}, using UTC")
         return set_timezone.UTC
 
 # Function to move a date or date-time to the same day next year (29 Feb becomes 28 Feb when next year isn't a leap year)
@@ -15173,11 +14895,11 @@ def format_lurk_time(elapsed_time):
 
 # Function  to check if the user is a real user on Twitch
 async def is_valid_twitch_user(user_name):
-    global CLIENT_ID, CHANNEL_AUTH
+    global CLIENT_ID
     url = f"https://api.twitch.tv/helix/users?login={quote(str(user_name), safe='')}"
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     async with httpClientSession() as session:
         async with session.get(url, headers=headers) as response:
@@ -15193,12 +14915,12 @@ async def is_valid_twitch_user(user_name):
 
 # Function to get the diplay name of the user from their user id
 async def get_display_name(user_id):
-    global CLIENT_ID, CHANNEL_AUTH
+    global CLIENT_ID
     # Replace with actual method to get display name from Twitch API
     url = f"https://api.twitch.tv/helix/users?id={quote(str(user_id), safe='')}"
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     async with httpClientSession() as session:
         async with session.get(url, headers=headers) as response:
@@ -15210,11 +14932,11 @@ async def get_display_name(user_id):
 
 # Fetch both the display name and avatar (profile image) for a user id in one Helix call. Used by the WALKON "sound + overlay" mode to show the joining viewer's picture and name.
 async def get_user_display_and_avatar(user_id):
-    global CLIENT_ID, CHANNEL_AUTH
+    global CLIENT_ID
     url = f"https://api.twitch.tv/helix/users?id={quote(str(user_id), safe='')}"
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     try:
         async with httpClientSession() as session:
@@ -15230,55 +14952,55 @@ async def get_user_display_and_avatar(user_id):
 
 # Function to check if the user running the task is a mod to the channel or the channel broadcaster.
 async def command_permissions(setting, user):
-    global bot_owner, CHANNEL_NAME, CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global bot_owner, CLIENT_ID
     # Check if the setting allows everyone
     if setting == "everyone":
-        chat_logger.info(f"Command Permission granted to {user.name}. (Everyone allowed)")
+        CH.chat_logger.info(f"Command Permission granted to {user.name}. (Everyone allowed)")
         return True
     # Check if the user is the bot owner
     if user.name == bot_owner:
-        chat_logger.info(f"Command Permission checked, {user.name}. (Bot owner)")
+        CH.chat_logger.info(f"Command Permission checked, {user.name}. (Bot owner)")
         return True
     # Check if the user is the broadcaster (general broadcaster access)
-    elif user.name == CHANNEL_NAME:
-        chat_logger.info(f"Command Permission checked, {user.name} is the Broadcaster")
+    elif user.name == CH.CHANNEL_NAME:
+        CH.chat_logger.info(f"Command Permission checked, {user.name} is the Broadcaster")
         return True
     # Check if the setting specifically requires broadcaster permission
     elif setting == "broadcaster":
-        if user.name == CHANNEL_NAME:
-            chat_logger.info(f"Command Permission checked, {user.name} is the Broadcaster (broadcaster-only command)")
+        if user.name == CH.CHANNEL_NAME:
+            CH.chat_logger.info(f"Command Permission checked, {user.name} is the Broadcaster (broadcaster-only command)")
             return True
         else:
-            chat_logger.info(f"Command Permission denied to {user.name}. Command requires broadcaster permission.")
+            CH.chat_logger.info(f"Command Permission denied to {user.name}. Command requires broadcaster permission.")
             return False
     # Check if the user is a moderator and the setting is "mod"
     elif setting == "mod" and user.moderator:
-        chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
+        CH.chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
         return True
     # Check if the user is a VIP and the setting is "vip"
     elif setting == "vip" and user.vip or user.moderator:
         if user.moderator:
-            chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
+            CH.chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
         else:
-            chat_logger.info(f"Command Permission checked, {user.name} is a VIP")
+            CH.chat_logger.info(f"Command Permission checked, {user.name} is a VIP")
         return True
     # Check if the user is a subscriber for all-subs or t1-sub
     elif setting in ["all-subs", "t1-sub"]:
         if user.subscriber or user.moderator:
             if user.moderator:
-                chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
+                CH.chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
             else:
-                chat_logger.info(f"Command Permission checked, {user.name} is a Subscriber")
+                CH.chat_logger.info(f"Command Permission checked, {user.name} is a Subscriber")
             return True
     # Check for Tier 2 or Tier 3 subscription using the Twitch API
     elif setting in ["t2-sub", "t3-sub"]:
         user_id = user.id
         headers = {
             "Client-ID": CLIENT_ID,
-            "Authorization": f"Bearer {CHANNEL_AUTH}"
+            "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
         }
         params = {
-            "broadcaster_id": CHANNEL_ID,
+            "broadcaster_id": CH.CHANNEL_ID,
             "user_id": user_id
         }
         async with httpClientSession() as session:
@@ -15292,23 +15014,23 @@ async def command_permissions(setting, user):
                             # Higher tiers count too: a Tier 3 sub can use Tier 2 commands
                             if int(tier or 0) >= (2000 if setting == "t2-sub" else 3000) or user.moderator:
                                 if user.moderator:
-                                    chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
+                                    CH.chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
                                 else:
-                                    chat_logger.info(f"Command Permission checked, {user.name} has the required subscription tier ({tier}).")
+                                    CH.chat_logger.info(f"Command Permission checked, {user.name} has the required subscription tier ({tier}).")
                                 return True
     # If none of the above, the user does not have required permissions
-    twitch_logger.info(f"User {user.name} does not have required permissions for the command that requires {setting} permission.")
+    CH.twitch_logger.info(f"User {user.name} does not have required permissions for the command that requires {setting} permission.")
     return False
 
 # Function to check if a user is a mod of the channel using the Twitch API
 async def is_user_mod(user_id):
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     params = {
-        "broadcaster_id": CHANNEL_ID,
+        "broadcaster_id": CH.CHANNEL_ID,
         "user_id": user_id
     }
     async with httpClientSession() as session:
@@ -15320,18 +15042,18 @@ async def is_user_mod(user_id):
                 else:
                     return False  # User is not a moderator
             else:
-                twitch_logger.error(f"Failed to check mod status for user_id {user_id}. Status Code: {response.status}")
+                CH.twitch_logger.error(f"Failed to check mod status for user_id {user_id}. Status Code: {response.status}")
                 return False
 
 # Function to check if a user is a VIP of the channel using the Twitch API
 async def is_user_vip(user_id):
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     params = {
-        "broadcaster_id": CHANNEL_ID,
+        "broadcaster_id": CH.CHANNEL_ID,
         "user_id": user_id
     }
     async with httpClientSession() as session:
@@ -15343,18 +15065,18 @@ async def is_user_vip(user_id):
                 else:
                     return False  # User is not a VIP
             else:
-                twitch_logger.error(f"Failed to check VIP status for user_id {user_id}. Status Code: {response.status}")
+                CH.twitch_logger.error(f"Failed to check VIP status for user_id {user_id}. Status Code: {response.status}")
                 return False
 
 # Function to check if a user is a subscriber of the channel
 async def is_user_subscribed(user_id):
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     params = {
-        "broadcaster_id": CHANNEL_ID,
+        "broadcaster_id": CH.CHANNEL_ID,
         "user_id": user_id
     }
     tier_mapping = {
@@ -15376,13 +15098,13 @@ async def is_user_subscribed(user_id):
 
 # Function to get when a user started following the channel
 async def get_user_followed_since(user_id):
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     params = {
-        "broadcaster_id": CHANNEL_ID,
+        "broadcaster_id": CH.CHANNEL_ID,
         "user_id": user_id
     }
     async with httpClientSession() as session:
@@ -15398,9 +15120,9 @@ async def get_user_followed_since(user_id):
                 try:
                     return datetime.fromisoformat(followed_at.replace('Z', '+00:00'))
                 except Exception:
-                    twitch_logger.error(f"Failed to parse followed_at value for user_id {user_id}: {followed_at}")
+                    CH.twitch_logger.error(f"Failed to parse followed_at value for user_id {user_id}: {followed_at}")
                     return None
-            twitch_logger.error(f"Failed to check follower status for user_id {user_id}. Status Code: {response.status}")
+            CH.twitch_logger.error(f"Failed to check follower status for user_id {user_id}. Status Code: {response.status}")
             return None
 
 # Function to check if a user follows the channel
@@ -15426,13 +15148,13 @@ def has_followed_minimum_duration(followed_since, minimum_value, minimum_unit):
 # Function to add user to the table of known users
 async def user_is_seen(username):
     connection = None
-    connection = await mysql_handler.get_connection()
+    connection = await CH.mysql_handler.get_connection()
     try:
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('INSERT INTO seen_users (username, status) VALUES (%s, %s)', (username, "True"))
             await connection.commit()
     except Exception as e:
-        bot_logger.error(f"Error occurred while adding user '{username}' to seen_users table: {e}")
+        CH.bot_logger.error(f"Error occurred while adding user '{username}' to seen_users table: {e}")
     finally:
         if connection:
             await connection.release()
@@ -15490,7 +15212,7 @@ async def fetch_api_response(url, json_flag=False, return_json_obj=False):
             current_url = url
             for _ in range(max_redirects + 1):
                 if not customapi_url_allowed(current_url):
-                    api_logger.warning(f"Refused (customapi.) fetch of {current_url}: not a public http/https address")
+                    CH.api_logger.warning(f"Refused (customapi.) fetch of {current_url}: not a public http/https address")
                     return "Error"
                 async with session.get(current_url, allow_redirects=False) as resp:
                     if resp.status in (301, 302, 303, 307, 308):
@@ -15506,20 +15228,20 @@ async def fetch_api_response(url, json_flag=False, return_json_obj=False):
                         return json.dumps(data, ensure_ascii=False)
                     else:
                         return await resp.text()
-            api_logger.warning(f"Refused (customapi.) fetch of {url}: too many redirects")
+            CH.api_logger.warning(f"Refused (customapi.) fetch of {url}: too many redirects")
             return "Error"
     except BlockedAddressError as e:
-        api_logger.warning(f"Refused (customapi.) fetch of {url}: {e}")
+        CH.api_logger.warning(f"Refused (customapi.) fetch of {url}: {e}")
         return "Error"
     except Exception:
         return "Error"
 
 async def get_twitch_user_by_login(login_name):
-    global CLIENT_ID, CHANNEL_AUTH
+    global CLIENT_ID
     url = f"https://api.twitch.tv/helix/users?login={quote(str(login_name), safe='')}"
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     try:
         async with httpClientSession() as session:
@@ -15559,7 +15281,7 @@ def extract_customapi_placeholders(text: str):
                     end_index = i
                     break
         if end_index is None:
-            chat_logger.warning(f"Malformed customapi placeholder in response: {text[start_index:start_index + 120]}")
+            CH.chat_logger.warning(f"Malformed customapi placeholder in response: {text[start_index:start_index + 120]}")
             search_start = start_index + len(token)
             continue
         full_placeholder = text[start_index:end_index + 1]
@@ -15695,7 +15417,7 @@ async def process_dynamic_variables(
     _visited_commands.add(command)
     json_context = None
     connection = None
-    connection = await mysql_handler.get_connection()
+    connection = await CH.mysql_handler.get_connection()
     try:
         async with connection.cursor(DictCursor) as cursor:
             # Get timezone
@@ -15726,7 +15448,7 @@ async def process_dynamic_variables(
                                 str(item).strip() for item in parsed_options if str(item).strip()
                             ]
             except Exception as e:
-                chat_logger.error(f"Error loading many random pick options for command '{command}': {e}")
+                CH.chat_logger.error(f"Error loading many random pick options for command '{command}': {e}")
             # Process variables in a loop until none remain
             responses_to_send = []
             pending_calls = []  # (call.) commands deferred until after the main message is sent
@@ -15734,7 +15456,7 @@ async def process_dynamic_variables(
             while has_dynamic_variables(response):
                 variable_passes += 1
                 if variable_passes > MAX_DYNAMIC_VARIABLE_PASSES:
-                    chat_logger.warning(f"Stopped processing variables for '{command}' after {MAX_DYNAMIC_VARIABLE_PASSES} passes")
+                    CH.chat_logger.warning(f"Stopped processing variables for '{command}' after {MAX_DYNAMIC_VARIABLE_PASSES} passes")
                     break
                 response_at_pass_start = response
                 # Handle (count)
@@ -15750,10 +15472,10 @@ async def process_dynamic_variables(
                         else:
                             new_count = count_increment
                             await cursor.execute('INSERT INTO custom_counts (command, count) VALUES (%s, %s)', (command, new_count))
-                        chat_logger.info(f"Updated count for command '{command}' to {new_count}.")
+                        CH.chat_logger.info(f"Updated count for command '{command}' to {new_count}.")
                         response = response.replace('(count)', str(new_count))
                     except Exception as e:
-                        chat_logger.error(f"Error processing (count): {e}")
+                        CH.chat_logger.error(f"Error processing (count): {e}")
                         response = response.replace('(count)', "Error")
                 # Handle (count.name) - named counter shared across commands
                 if '(count.' in response:
@@ -15771,10 +15493,10 @@ async def process_dynamic_variables(
                             else:
                                 new_count = count_increment
                                 await cursor.execute('INSERT INTO custom_counts (command, count) VALUES (%s, %s)', (count_key, new_count))
-                            chat_logger.info(f"Updated named count '{count_key}' to {new_count}.")
+                            CH.chat_logger.info(f"Updated named count '{count_key}' to {new_count}.")
                             response = response.replace(f"(count.{count_key})", str(new_count))
                         except Exception as e:
-                            chat_logger.error(f"Error processing (count.{count_key}): {e}")
+                            CH.chat_logger.error(f"Error processing (count.{count_key}): {e}")
                             response = response.replace(f"(count.{count_key})", "Error")
                 # Handle (clearcount.name) - reset a named counter to 0
                 if '(clearcount.' in response:
@@ -15783,10 +15505,10 @@ async def process_dynamic_variables(
                         clear_key = clearcount_match.group(1)
                         try:
                             await cursor.execute('UPDATE custom_counts SET count = 0 WHERE command = %s', (clear_key,))
-                            chat_logger.info(f"Cleared named count '{clear_key}'.")
+                            CH.chat_logger.info(f"Cleared named count '{clear_key}'.")
                             response = response.replace(f"(clearcount.{clear_key})", "")
                         except Exception as e:
-                            chat_logger.error(f"Error processing (clearcount.{clear_key}): {e}")
+                            CH.chat_logger.error(f"Error processing (clearcount.{clear_key}): {e}")
                             response = response.replace(f"(clearcount.{clear_key})", "")
                 # Handle (usercount) - regular commands only; channel points use reward_counts below
                 if '(usercount)' in response and not channel_point_data:
@@ -15801,10 +15523,10 @@ async def process_dynamic_variables(
                         else:
                             new_count = count_increment
                             await cursor.execute('INSERT INTO user_counts (command, user, count) VALUES (%s, %s, %s)', (command, user, new_count))
-                        chat_logger.info(f"Updated user count for command '{command}' and user '{user}' to {new_count}.")
+                        CH.chat_logger.info(f"Updated user count for command '{command}' and user '{user}' to {new_count}.")
                         response = response.replace('(usercount)', str(new_count))
                     except Exception as e:
-                        chat_logger.error(f"Error processing (usercount): {e}")
+                        CH.chat_logger.error(f"Error processing (usercount): {e}")
                         response = response.replace('(usercount)', "Error")
                 # Handle (daysuntil.)
                 if '(daysuntil.' in response:
@@ -15865,7 +15587,7 @@ async def process_dynamic_variables(
                             user_count = rc_result.get("count", 1) if rc_result else 1
                             response = response.replace('(usercount)', str(user_count))
                         except Exception as e:
-                            chat_logger.error(f"Error processing channel point (usercount): {e}")
+                            CH.chat_logger.error(f"Error processing channel point (usercount): {e}")
                             response = response.replace('(usercount)', "Error")
                     if '(userstreak)' in response:
                         try:
@@ -15881,14 +15603,14 @@ async def process_dynamic_variables(
                             current_streak = streak_row['streak'] if streak_row else 1
                             response = response.replace('(userstreak)', str(current_streak))
                         except Exception as e:
-                            chat_logger.error(f"Error processing (userstreak): {e}\n{traceback.format_exc()}")
+                            CH.chat_logger.error(f"Error processing (userstreak): {e}\n{traceback.format_exc()}")
                             response = response.replace('(userstreak)', "Error")
                     if '(track)' in response:
                         try:
                             await cursor.execute("UPDATE channel_point_rewards SET usage_count = COALESCE(usage_count, 0) + 1 WHERE reward_id = %s", (cp_reward_id,))
                             response = response.replace('(track)', '')
                         except Exception as e:
-                            chat_logger.error(f"Error processing (track): {e}")
+                            CH.chat_logger.error(f"Error processing (track): {e}")
                             response = response.replace('(track)', '')
                     if '(tts)' in response:
                         create_task(websocket_notice(event="TTS", text=cp_user_input))
@@ -15908,9 +15630,9 @@ async def process_dynamic_variables(
                             async with httpClientSession() as vip_session:
                                 headers_vip = {
                                     'Client-Id': CLIENT_ID,
-                                    'Authorization': f'Bearer {CHANNEL_AUTH}'
+                                    'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
                                 }
-                                params_vip = {'broadcaster_id': CHANNEL_ID, 'user_id': cp_user_id}
+                                params_vip = {'broadcaster_id': CH.CHANNEL_ID, 'user_id': cp_user_id}
                                 add_vip_url = 'https://api.twitch.tv/helix/channels/vips'
                                 async with vip_session.post(add_vip_url, headers=headers_vip, params=params_vip) as vip_resp:
                                     if vip_resp.status == 204:
@@ -15920,16 +15642,16 @@ async def process_dynamic_variables(
                                             try:
                                                 await cursor.execute("INSERT INTO vip_today (user_id, username) VALUES (%s, %s) ON DUPLICATE KEY UPDATE username = VALUES(username)", (cp_user_id, user))
                                             except Exception as _e:
-                                                chat_logger.error(f"Failed to record vip_today for {user}: {_e}")
+                                                CH.chat_logger.error(f"Failed to record vip_today for {user}: {_e}")
                                         create_task(websocket_notice(event='VIP_ADDED', user=user))
                                     else:
                                         txt = await vip_resp.text()
-                                        chat_logger.error(f"Failed to add VIP for {user}: {vip_resp.status} {txt}")
+                                        CH.chat_logger.error(f"Failed to add VIP for {user}: {vip_resp.status} {txt}")
                                         response = response.replace('(vip)', '')
                                         response = response.replace('(vip.today)', '')
                                         create_task(send_chat_message(f"@{user} I couldn't grant VIP (Twitch API returned {vip_resp.status})."))
                         except Exception as e:
-                            chat_logger.error(f"Error processing (vip)/(vip.today): {e}")
+                            CH.chat_logger.error(f"Error processing (vip)/(vip.today): {e}")
                             response = response.replace('(vip)', '')
                             response = response.replace('(vip.today)', '')
                     if '(storeredeem)' in response:
@@ -15938,9 +15660,9 @@ async def process_dynamic_variables(
                                 "INSERT INTO stored_redeems (reward_id, username) VALUES (%s, %s)",
                                 (cp_reward_id, user)
                             )
-                            chat_logger.info(f"Stored redeem for reward {cp_reward_id} by {user}")
+                            CH.chat_logger.info(f"Stored redeem for reward {cp_reward_id} by {user}")
                         except Exception as e:
-                            chat_logger.error(f"Error processing (storeredeem): {e}")
+                            CH.chat_logger.error(f"Error processing (storeredeem): {e}")
                         response = response.replace('(storeredeem)', '')
                 # Handle (pronouns), (pronouns.they), (pronouns.them)
                 if '(pronouns)' in response or '(pronouns.they)' in response or '(pronouns.them)' in response:
@@ -15951,7 +15673,7 @@ async def process_dynamic_variables(
                         response = response.replace('(pronouns.they)', p_subject)
                         response = response.replace('(pronouns.them)', p_object)
                     except Exception as e:
-                        chat_logger.error(f"Error processing (pronouns): {e}")
+                        CH.chat_logger.error(f"Error processing (pronouns): {e}")
                         response = response.replace('(pronouns)', 'they/them')
                         response = response.replace('(pronouns.they)', 'they')
                         response = response.replace('(pronouns.them)', 'them')
@@ -15973,9 +15695,9 @@ async def process_dynamic_variables(
                                 so_message = await get_shoutout_message(so_user_id, so_display_name or so_username, "variable")
                                 await add_shoutout(so_display_name or so_username, so_user_id, is_automated=True, shoutout_message=so_message, source="variable")
                             else:
-                                chat_logger.warning(f"(shoutout.{so_username}): user not found on Twitch, shoutout skipped")
+                                CH.chat_logger.warning(f"(shoutout.{so_username}): user not found on Twitch, shoutout skipped")
                         except Exception as so_err:
-                            chat_logger.error(f"Error processing (shoutout.{so_username}): {so_err}")
+                            CH.chat_logger.error(f"Error processing (shoutout.{so_username}): {so_err}")
                 # Handle (todo.add.category.[description])
                 if '(todo.add.' in response:
                     todo_match = re.search(r'\(todo\.add\.(\w+)\.\[([^\]]*)\]\)', response)
@@ -15992,10 +15714,10 @@ async def process_dynamic_variables(
                                 'INSERT INTO todos (objective, category, private) VALUES (%s, %s, %s)',
                                 (todo_desc, todo_cat_id, 0)
                             )
-                            chat_logger.info(f"Added todo item via variable: '{todo_desc}' in category {todo_cat_id}.")
+                            CH.chat_logger.info(f"Added todo item via variable: '{todo_desc}' in category {todo_cat_id}.")
                             response = response.replace(todo_full, "")
                         except Exception as e:
-                            chat_logger.error(f"Error processing (todo.add.): {e}")
+                            CH.chat_logger.error(f"Error processing (todo.add.): {e}")
                             response = response.replace(todo_full, "")
                 # Handle (note.add.folder.[content])
                 if '(note.add.' in response:
@@ -16032,14 +15754,14 @@ async def process_dynamic_variables(
                                 )
                                 new_note_id = cursor.lastrowid
                                 await connection.commit()
-                                chat_logger.info(f"Added note #{new_note_id} via variable in folder {resolved_folder_id}: '{note_title}'.")
+                                CH.chat_logger.info(f"Added note #{new_note_id} via variable in folder {resolved_folder_id}: '{note_title}'.")
                                 await emit_notes_updated("create", note_id=new_note_id, folder_id=resolved_folder_id, source="chat")
                             response = response.replace(note_full, "")
                         except Exception as e:
                             if notes_schema_missing(e):
-                                chat_logger.warning(f"Notes tables missing when processing (note.add.): {e}")
+                                CH.chat_logger.warning(f"Notes tables missing when processing (note.add.): {e}")
                             else:
-                                chat_logger.error(f"Error processing (note.add.): {e}")
+                                CH.chat_logger.error(f"Error processing (note.add.): {e}")
                             response = response.replace(note_full, "")
                 # Handle (command.) - reference other commands
                 if '(command.' in response:
@@ -16047,7 +15769,7 @@ async def process_dynamic_variables(
                     if command_match:
                         sub_command = command_match.group(1)
                         if sub_command in _visited_commands:
-                            chat_logger.warning(f"Detected command recursion while processing '{command}' -> '{sub_command}'")
+                            CH.chat_logger.warning(f"Detected command recursion while processing '{command}' -> '{sub_command}'")
                             response = response.replace(f"(command.{sub_command})", "[Command Loop Detected]")
                             continue
                         await cursor.execute('SELECT response FROM custom_commands WHERE command = %s', (sub_command,))
@@ -16075,7 +15797,7 @@ async def process_dynamic_variables(
                                     if isinstance(additional_response, str) and additional_response.strip():
                                         responses_to_send.append(additional_response)
                         else:
-                            chat_logger.warning(f"Command {sub_command} referenced but not found")
+                            CH.chat_logger.warning(f"Command {sub_command} referenced but not found")
                             response = response.replace(f"(command.{sub_command})", "[Command Not Found]")
                 # Handle (random.pick.list.<cmd>)
                 if '(random.pick.list.' in response:
@@ -16101,7 +15823,7 @@ async def process_dynamic_variables(
                             else:
                                 list_str = ""
                         except Exception as e:
-                            chat_logger.error(f"Error processing (random.pick.list.{ref_command}): {e}")
+                            CH.chat_logger.error(f"Error processing (random.pick.list.{ref_command}): {e}")
                             list_str = ""
                         response = response.replace(list_match.group(0), list_str)
                 # Handle random replacements
@@ -16139,7 +15861,7 @@ async def process_dynamic_variables(
                             math_result = safe_math(math_expression)
                             response = response.replace(f'(math.{math_expression})', str(math_result))
                         except Exception as e:
-                            chat_logger.error(f"Math expression error: {e}")
+                            CH.chat_logger.error(f"Math expression error: {e}")
                             response = response.replace(f'(math.{math_expression})', "Error")
                 # Handle (game)
                 if '(game)' in response:
@@ -16147,7 +15869,7 @@ async def process_dynamic_variables(
                         game_name = await get_current_game()
                         response = response.replace('(game)', game_name)
                     except Exception as e:
-                        chat_logger.error(f"Error getting current game: {e}")
+                        CH.chat_logger.error(f"Error getting current game: {e}")
                         response = response.replace('(game)', "Error")
                 # Handle (customapi.)
                 if '(customapi.' in response:
@@ -16195,7 +15917,7 @@ async def process_dynamic_variables(
                             re.IGNORECASE,
                         )
                         if not cond_match:
-                            chat_logger.warning(f"(if.) could not parse condition: {condition_str!r}")
+                            CH.chat_logger.warning(f"(if.) could not parse condition: {condition_str!r}")
                             response = response.replace(full_placeholder, false_val, 1)
                             continue
                         left = cond_match.group(1).strip()
@@ -16235,12 +15957,12 @@ async def process_dynamic_variables(
                             else:
                                 result = False
                         except Exception as e:
-                            chat_logger.error(f"(if.) evaluation error for condition {condition_str!r}: {e}")
+                            CH.chat_logger.error(f"(if.) evaluation error for condition {condition_str!r}: {e}")
                             result = False
                         response = response.replace(full_placeholder, true_val if result else false_val, 1)
                 # A pass that changes nothing means the remaining tokens can't be resolved here; send them as plain text
                 if response == response_at_pass_start:
-                    chat_logger.warning(f"Unresolved variables left as text in '{command}': {response[:200]!r}")
+                    CH.chat_logger.warning(f"Unresolved variables left as text in '{command}': {response[:200]!r}")
                     break
             response = restore_viewer_text(response)
             responses_to_send = [restore_viewer_text(resp) for resp in responses_to_send]
@@ -16250,13 +15972,13 @@ async def process_dynamic_variables(
             # Fire any deferred (call.) commands after the main message
             for call_cmd, call_args in pending_calls:
                 try:
-                    bot_ref = BOTS_TWITCH_BOT
+                    bot_ref = CH.BOTS_TWITCH_BOT
                     if bot_ref and hasattr(bot_ref, 'call_command'):
                         await bot_ref.call_command(call_cmd, None, restore_viewer_text(call_args) if call_args else None)
                     else:
-                        chat_logger.warning(f"Cannot call command '{call_cmd}': bot not available")
+                        CH.chat_logger.warning(f"Cannot call command '{call_cmd}': bot not available")
                 except Exception as e:
-                    chat_logger.error(f"Error calling command '{call_cmd}': {e}")
+                    CH.chat_logger.error(f"Error calling command '{call_cmd}': {e}")
             # Send any additional responses from (command.) references
             if emit_additional:
                 for resp in responses_to_send:
@@ -16265,7 +15987,7 @@ async def process_dynamic_variables(
                 return response, responses_to_send
             return response
     except Exception as e:
-        chat_logger.error(f"Error processing dynamic message variables: {e}")
+        CH.chat_logger.error(f"Error processing dynamic message variables: {e}")
         return restore_viewer_text(response)
     finally:
         if connection:
@@ -16298,7 +16020,7 @@ def safe_math(expr: str):
 async def update_custom_count(command, count):
     count = int(count)
     connection = None
-    connection = await mysql_handler.get_connection()
+    connection = await CH.mysql_handler.get_connection()
     try:
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('SELECT count FROM custom_counts WHERE command = %s', (command,))
@@ -16307,13 +16029,13 @@ async def update_custom_count(command, count):
                 current_count = result.get("count")
                 new_count = current_count + count
                 await cursor.execute('UPDATE custom_counts SET count = %s WHERE command = %s', (new_count, command))
-                chat_logger.info(f"Updated count for command '{command}' to {new_count}.")
+                CH.chat_logger.info(f"Updated count for command '{command}' to {new_count}.")
             else:
                 await cursor.execute('INSERT INTO custom_counts (command, count) VALUES (%s, %s)', (command, count))
-                chat_logger.info(f"Inserted new command '{command}' with count {count}.")
+                CH.chat_logger.info(f"Inserted new command '{command}' with count {count}.")
         await connection.commit()
     except Exception as e:
-        chat_logger.error(f"Error updating count for command '{command}': {e}")
+        CH.chat_logger.error(f"Error updating count for command '{command}': {e}")
         await connection.rollback()
     finally:
         if connection:
@@ -16322,20 +16044,20 @@ async def update_custom_count(command, count):
 
 async def get_custom_count(command):
     connection = None
-    connection = await mysql_handler.get_connection()
+    connection = await CH.mysql_handler.get_connection()
     try:
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('SELECT count FROM custom_counts WHERE command = %s', (command,))
             result = await cursor.fetchone()
             if result:
                 count = result.get("count")
-                chat_logger.info(f"Retrieved count for command '{command}': {count}")
+                CH.chat_logger.info(f"Retrieved count for command '{command}': {count}")
                 return count
             else:
-                chat_logger.info(f"No count found for command '{command}', returning 0.")
+                CH.chat_logger.info(f"No count found for command '{command}', returning 0.")
                 return 0
     except Exception as e:
-        chat_logger.error(f"Error retrieving count for command '{command}': {e}")
+        CH.chat_logger.error(f"Error retrieving count for command '{command}': {e}")
         return 0
     finally:
         if connection:
@@ -16345,7 +16067,7 @@ async def get_custom_count(command):
 async def update_user_count(command, user, count):
     count = int(count)
     connection = None
-    connection = await mysql_handler.get_connection()
+    connection = await CH.mysql_handler.get_connection()
     try:
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('SELECT count FROM user_counts WHERE command = %s AND user = %s', (command, user))
@@ -16354,13 +16076,13 @@ async def update_user_count(command, user, count):
                 current_count = result.get("count")
                 new_count = current_count + count
                 await cursor.execute('UPDATE user_counts SET count = %s WHERE command = %s AND user = %s', (new_count, command, user))
-                chat_logger.info(f"Updated user count for command '{command}' and user '{user}' to {new_count}.")
+                CH.chat_logger.info(f"Updated user count for command '{command}' and user '{user}' to {new_count}.")
             else:
                 await cursor.execute('INSERT INTO user_counts (command, user, count) VALUES (%s, %s, %s)', (command, user, count))
-                chat_logger.info(f"Inserted new user count for command '{command}' and user '{user}' with count {count}.")
+                CH.chat_logger.info(f"Inserted new user count for command '{command}' and user '{user}' with count {count}.")
         await connection.commit()
     except Exception as e:
-        chat_logger.error(f"Error updating user count for command '{command}' and user '{user}': {e}")
+        CH.chat_logger.error(f"Error updating user count for command '{command}' and user '{user}': {e}")
         await connection.rollback()
     finally:
         if connection:
@@ -16369,20 +16091,20 @@ async def update_user_count(command, user, count):
 
 async def get_user_count(command, user):
     connection = None
-    connection = await mysql_handler.get_connection()
+    connection = await CH.mysql_handler.get_connection()
     try:
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('SELECT count FROM user_counts WHERE command = %s AND user = %s', (command, user))
             result = await cursor.fetchone()
             if result:
                 count = result.get("count")
-                chat_logger.info(f"Retrieved user count for command '{command}' and user '{user}': {count}")
+                CH.chat_logger.info(f"Retrieved user count for command '{command}' and user '{user}': {count}")
                 return count
             else:
-                chat_logger.info(f"No user count found for command '{command}' and user '{user}', returning 0.")
+                CH.chat_logger.info(f"No user count found for command '{command}' and user '{user}', returning 0.")
                 return 0
     except Exception as e:
-        chat_logger.error(f"Error retrieving user count for command '{command}' and user '{user}': {e}")
+        CH.chat_logger.error(f"Error retrieving user count for command '{command}' and user '{user}': {e}")
         return 0
     finally:
         if connection:
@@ -16391,14 +16113,14 @@ async def get_user_count(command, user):
 # Functions for weather
 async def get_streamer_weather():
     connection = None
-    connection = await mysql_handler.get_connection()
+    connection = await CH.mysql_handler.get_connection()
     try:
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT weather_location FROM profile")
             info = await cursor.fetchone()
             if info:
                 location = info["weather_location"]
-                chat_logger.info(f"Got {location} weather info.")
+                CH.chat_logger.info(f"Got {location} weather info.")
                 return location
             else:
                 return None
@@ -16408,34 +16130,34 @@ async def get_streamer_weather():
 
 # Function to udpate the stream title
 async def trigger_twitch_title_update(new_title):
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     # Twitch API
     url = "https://api.twitch.tv/helix/channels"
     headers = {
-        "Authorization": f"Bearer {CHANNEL_AUTH}",
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}",
         "Client-ID": CLIENT_ID,
     }
     params = {
-        "broadcaster_id": CHANNEL_ID,
+        "broadcaster_id": CH.CHANNEL_ID,
         "title": new_title
     }
     async with httpClientSession() as session:
         async with session.patch(url, headers=headers, json=params) as response:
             if response.status in (200, 204):
-                twitch_logger.info(f'Stream title updated to: {new_title}')
+                CH.twitch_logger.info(f'Stream title updated to: {new_title}')
                 return True
-            twitch_logger.error(f'Failed to update stream title (HTTP {response.status}): {await response.text()}')
+            CH.twitch_logger.error(f'Failed to update stream title (HTTP {response.status}): {await response.text()}')
             return False
 
 # Function to update the current stream category
 async def update_twitch_game(game_name: str):
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     # Twitch API URLs
     twitch_game_lookup_url = "https://api.twitch.tv/helix/games"
     twitch_game_update_url = "https://api.twitch.tv/helix/channels"
     # Headers for Twitch API
     twitch_headers = {
-        "Authorization": f"Bearer {CHANNEL_AUTH}",
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}",
         "Client-ID": CLIENT_ID,
         "Content-Type": "application/json",
     }
@@ -16456,13 +16178,13 @@ async def update_twitch_game(game_name: str):
                 raise GameNotFoundException(f"Failed to fetch game ID from Twitch API: {error_message}")
         # Update the Twitch stream game/category
         payload = {
-            "broadcaster_id": CHANNEL_ID,
+            "broadcaster_id": CH.CHANNEL_ID,
             "game_id": game_id
         }
         # Update the Twitch stream game/category
         async with session.patch(twitch_game_update_url, headers=twitch_headers, json=payload) as twitch_response:
             if twitch_response.status in (200, 204):
-                twitch_logger.info(f"Stream game updated to: {game_name}")
+                CH.twitch_logger.info(f"Stream game updated to: {game_name}")
                 return game_name
             else:
                 error_message = await twitch_response.text()
@@ -16472,14 +16194,14 @@ async def update_twitch_game(game_name: str):
 async def get_automated_shoutout_cooldown():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT cooldown_minutes FROM automated_shoutout_settings LIMIT 1")
             result = await cursor.fetchone()
             if result:
                 return max(60, int(result['cooldown_minutes']))  # Enforce minimum of 60 minutes
     except Exception as e:
-        twitch_logger.error(f"Error fetching automated shoutout cooldown: {e}")
+        CH.twitch_logger.error(f"Error fetching automated shoutout cooldown: {e}")
     finally:
         if connection:
             await connection.release()
@@ -16493,9 +16215,9 @@ def normalize_shoutout_user_id(user_id):
 async def get_shoutout_cooldown_state(user_id):
     normalized_user_id = normalize_shoutout_user_id(user_id)
     cooldown_minutes = await get_automated_shoutout_cooldown()
-    if not normalized_user_id or normalized_user_id not in recent_shoutouts:
+    if not normalized_user_id or normalized_user_id not in CH.recent_shoutouts:
         return False, cooldown_minutes, 0
-    last_shoutout_time = recent_shoutouts[normalized_user_id]
+    last_shoutout_time = CH.recent_shoutouts[normalized_user_id]
     cooldown_duration = timedelta(minutes=cooldown_minutes)
     time_since_shoutout = time_right_now() - last_shoutout_time
     if time_since_shoutout >= cooldown_duration:
@@ -16513,12 +16235,12 @@ async def has_automated_shoutout_cooldown(user_id):
 async def record_automated_shoutout(user_id, user_name):
     now = time_right_now()
     normalized_user_id = normalize_shoutout_user_id(user_id)
-    recent_shoutouts[normalized_user_id] = now
-    twitch_logger.info(f"Recorded automated shoutout for {user_name} (user_id: {user_id}) at {now}")
+    CH.recent_shoutouts[normalized_user_id] = now
+    CH.twitch_logger.info(f"Recorded automated shoutout for {user_name} (user_id: {user_id}) at {now}")
     # Store in database
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute(
                 """INSERT INTO automated_shoutout_tracking (user_id, user_name, shoutout_time) 
@@ -16528,7 +16250,7 @@ async def record_automated_shoutout(user_id, user_name):
             )
             await connection.commit()
     except Exception as e:
-        twitch_logger.error(f"Error storing automated shoutout in database: {e}")
+        CH.twitch_logger.error(f"Error storing automated shoutout in database: {e}")
     finally:
         if connection:
             await connection.release()
@@ -16537,7 +16259,7 @@ async def record_automated_shoutout(user_id, user_name):
 async def log_shoutout_history(user_id, user_name, via=None):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute(
                 "INSERT INTO shoutout_history (user_id, user_name, via) VALUES (%s, %s, %s)",
@@ -16545,7 +16267,7 @@ async def log_shoutout_history(user_id, user_name, via=None):
             )
             await connection.commit()
     except Exception as e:
-        twitch_logger.error(f"Error logging shoutout history: {e}")
+        CH.twitch_logger.error(f"Error logging shoutout history: {e}")
     finally:
         if connection:
             await connection.release()
@@ -16553,15 +16275,15 @@ async def log_shoutout_history(user_id, user_name, via=None):
 async def load_automated_shoutout_tracking():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT user_id, shoutout_time FROM automated_shoutout_tracking")
             results = await cursor.fetchall()
             for row in results:
-                recent_shoutouts[normalize_shoutout_user_id(row['user_id'])] = row['shoutout_time']
-            twitch_logger.info(f"Loaded {len(results)} automated shoutout tracking entries from database")
+                CH.recent_shoutouts[normalize_shoutout_user_id(row['user_id'])] = row['shoutout_time']
+            CH.twitch_logger.info(f"Loaded {len(results)} automated shoutout tracking entries from database")
     except Exception as e:
-        twitch_logger.error(f"Error loading automated shoutout tracking: {e}")
+        CH.twitch_logger.error(f"Error loading automated shoutout tracking: {e}")
 
 # Helper function to clear automated shoutout tracking
     finally:
@@ -16571,14 +16293,14 @@ async def load_automated_shoutout_tracking():
 async def clear_automated_shoutout_tracking():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("DELETE FROM automated_shoutout_tracking")
             await connection.commit()
-        recent_shoutouts.clear()
-        twitch_logger.info("Cleared automated shoutout tracking")
+        CH.recent_shoutouts.clear()
+        CH.twitch_logger.info("Cleared automated shoutout tracking")
     except Exception as e:
-        twitch_logger.error(f"Error clearing automated shoutout tracking: {e}")
+        CH.twitch_logger.error(f"Error clearing automated shoutout tracking: {e}")
 
 # Background task to cleanup expired shoutout entries
     finally:
@@ -16593,14 +16315,14 @@ async def cleanup_expired_shoutouts():
             cooldown_duration = timedelta(minutes=cooldown_minutes)
             cutoff_time = time_right_now() - cooldown_duration
             expired_user_ids = [
-                user_id for user_id, shoutout_time in recent_shoutouts.items()
+                user_id for user_id, shoutout_time in CH.recent_shoutouts.items()
                 if shoutout_time < cutoff_time
             ]
             for user_id in expired_user_ids:
-                del recent_shoutouts[user_id]
+                del CH.recent_shoutouts[user_id]
             if expired_user_ids:
-                twitch_logger.info(f"Removed {len(expired_user_ids)} expired shoutout entries from memory")
-            async with await mysql_handler.get_connection() as connection, connection.cursor(DictCursor) as cursor:
+                CH.twitch_logger.info(f"Removed {len(expired_user_ids)} expired shoutout entries from memory")
+            async with await CH.mysql_handler.get_connection() as connection, connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
                     "DELETE FROM automated_shoutout_tracking WHERE shoutout_time < %s",
                     (cutoff_time,)
@@ -16608,44 +16330,44 @@ async def cleanup_expired_shoutouts():
                 deleted_count = cursor.rowcount
                 await connection.commit()
                 if deleted_count > 0:
-                    twitch_logger.info(f"Removed {deleted_count} expired shoutout entries from database")
+                    CH.twitch_logger.info(f"Removed {deleted_count} expired shoutout entries from database")
         except Exception as e:
-            twitch_logger.error(f"Error in cleanup_expired_shoutouts: {e}")
+            CH.twitch_logger.error(f"Error in cleanup_expired_shoutouts: {e}")
             await sleep(60)
 
 # Function to check if a user is already waiting in or being processed by the shoutout queue
 def is_shoutout_queued(user_id):
     if user_id is None:
         return False
-    return str(user_id) in shoutout_queued_ids
+    return str(user_id) in CH.shoutout_queued_ids
 
 # Enqueue shoutout requests (the chat line rides in the queue so it goes out in order with the API call)
 async def add_shoutout(user_to_shoutout, user_id, is_automated=True, skip_if_queued=True, shoutout_message=None, source="unknown", trigger_api=True):
     queued_id = str(user_id) if user_id is not None else None
-    if skip_if_queued and queued_id and queued_id in shoutout_queued_ids:
-        twitch_logger.info(f"[SHOUTOUT] Skipping shoutout for {user_to_shoutout} (user_id: {user_id}) - already in the shoutout queue. [source={source}]")
+    if skip_if_queued and queued_id and queued_id in CH.shoutout_queued_ids:
+        CH.twitch_logger.info(f"[SHOUTOUT] Skipping shoutout for {user_to_shoutout} (user_id: {user_id}) - already in the shoutout queue. [source={source}]")
         return "already_queued"
     # Per-user cooldown (any source) only blocks the Twitch API call; the chat line still goes out
     in_cooldown, cooldown_minutes, remaining_minutes = await get_shoutout_cooldown_state(user_id)
     if in_cooldown and trigger_api:
-        twitch_logger.info(f"[SHOUTOUT] Per-user cooldown active for {user_to_shoutout} (user_id: {user_id}) - skipping Twitch API only ({cooldown_minutes} min window, {remaining_minutes} min remaining); chat message will still send if present. [source={source}]")
+        CH.twitch_logger.info(f"[SHOUTOUT] Per-user cooldown active for {user_to_shoutout} (user_id: {user_id}) - skipping Twitch API only ({cooldown_minutes} min window, {remaining_minutes} min remaining); chat message will still send if present. [source={source}]")
         trigger_api = False
     if not trigger_api and not shoutout_message:
         if in_cooldown:
-            twitch_logger.info(f"[SHOUTOUT] Skipping shoutout for {user_to_shoutout} (user_id: {user_id}) - within cooldown and no chat message to send. [source={source}]")
+            CH.twitch_logger.info(f"[SHOUTOUT] Skipping shoutout for {user_to_shoutout} (user_id: {user_id}) - within cooldown and no chat message to send. [source={source}]")
         return False
     if skip_if_queued and queued_id:
-        shoutout_queued_ids.add(queued_id)
-    await shoutout_queue.put((user_to_shoutout, user_id, is_automated, skip_if_queued, shoutout_message, source, trigger_api))
-    twitch_logger.info(f"[SHOUTOUT] Added shoutout request for {user_to_shoutout} to the queue. [source={source}, trigger_api={trigger_api}]")
+        CH.shoutout_queued_ids.add(queued_id)
+    await CH.shoutout_queue.put((user_to_shoutout, user_id, is_automated, skip_if_queued, shoutout_message, source, trigger_api))
+    CH.twitch_logger.info(f"[SHOUTOUT] Added shoutout request for {user_to_shoutout} to the queue. [source={source}, trigger_api={trigger_api}]")
     return True
 
 # Worker to process shoutout queue
 async def shoutout_worker():
-    global last_shoutout_time, shoutout_in_flight
+    pass
     while True:
-        item = await shoutout_queue.get()
-        shoutout_in_flight = True
+        item = await CH.shoutout_queue.get()
+        CH.shoutout_in_flight = True
         # Older tuple shapes stay compatible if a process is mid-upgrade
         shoutout_message, source, trigger_api = None, "unknown", True
         if len(item) == 7:
@@ -16660,28 +16382,28 @@ async def shoutout_worker():
             # Per-user cooldown only blocks the Twitch API call; the chat line still goes out
             in_cooldown, cooldown_minutes, remaining_minutes = await get_shoutout_cooldown_state(user_id)
             if in_cooldown and trigger_api:
-                twitch_logger.info(f"[SHOUTOUT] Skipping Twitch API for {user_to_shoutout} - user cooldown in effect ({cooldown_minutes} minute window, {remaining_minutes} minute(s) remaining); chat message will still send if present. [source={source}]")
+                CH.twitch_logger.info(f"[SHOUTOUT] Skipping Twitch API for {user_to_shoutout} - user cooldown in effect ({cooldown_minutes} minute window, {remaining_minutes} minute(s) remaining); chat message will still send if present. [source={source}]")
                 trigger_api = False
             if not trigger_api and not shoutout_message:
-                twitch_logger.info(f"[SHOUTOUT] Nothing to process for {user_to_shoutout} (API off, no chat message). [source={source}]")
+                CH.twitch_logger.info(f"[SHOUTOUT] Nothing to process for {user_to_shoutout} (API off, no chat message). [source={source}]")
                 continue
             # Global cooldown only matters when calling the Twitch API; chat-only items skip the wait
-            if trigger_api and last_shoutout_time and now - last_shoutout_time < TWITCH_SHOUTOUT_GLOBAL_COOLDOWN:
-                wait_time = (TWITCH_SHOUTOUT_GLOBAL_COOLDOWN - (now - last_shoutout_time)).total_seconds()
-                twitch_logger.info(f"[SHOUTOUT] Waiting {wait_time} seconds for global cooldown.")
+            if trigger_api and CH.last_shoutout_time and now - CH.last_shoutout_time < TWITCH_SHOUTOUT_GLOBAL_COOLDOWN:
+                wait_time = (TWITCH_SHOUTOUT_GLOBAL_COOLDOWN - (now - CH.last_shoutout_time)).total_seconds()
+                CH.twitch_logger.info(f"[SHOUTOUT] Waiting {wait_time} seconds for global cooldown.")
                 await sleep(wait_time)
             if trigger_api:
                 # Set the dedupe marker before the API call so the channel.shoutout.create event sees it
                 shoutout_user_key = (user_to_shoutout or "").lower()
                 if shoutout_user_key:
-                    shoutout_user[shoutout_user_key] = {"timestamp": time.time()}
+                    CH.shoutout_user[shoutout_user_key] = {"timestamp": time.time()}
                     safe_create_task(remove_shoutout_user(shoutout_user_key, 60))
                 shoutout_sent = await trigger_twitch_shoutout(user_to_shoutout, user_id)
                 if not shoutout_sent:
-                    twitch_logger.info(f"[SHOUTOUT] Twitch API shoutout failed for {user_to_shoutout}; still sending chat message. [source={source}]")
+                    CH.twitch_logger.info(f"[SHOUTOUT] Twitch API shoutout failed for {user_to_shoutout}; still sending chat message. [source={source}]")
             if shoutout_message:
                 await send_chat_message(shoutout_message)
-            twitch_logger.info(f"[SHOUTOUT] Shoutout processed for {user_to_shoutout}. [source={source}, trigger_api={trigger_api}]")
+            CH.twitch_logger.info(f"[SHOUTOUT] Shoutout processed for {user_to_shoutout}. [source={source}, trigger_api={trigger_api}]")
             # Record the per-user cooldown only when the Twitch API was called (chat-only does not extend it)
             if trigger_api:
                 await record_automated_shoutout(user_id, user_to_shoutout)
@@ -16689,24 +16411,24 @@ async def shoutout_worker():
             await log_shoutout_history(user_id, user_to_shoutout, source)
             # Only bump the global cooldown when the Twitch API was called
             if trigger_api:
-                last_shoutout_time = time_right_now()
-                shoutout_tracker[user_id] = last_shoutout_time
+                CH.last_shoutout_time = time_right_now()
+                CH.shoutout_tracker[user_id] = CH.last_shoutout_time
         except Exception as e:
-            twitch_logger.error(f"[SHOUTOUT] Unhandled error in shoutout_worker while processing shoutout for {user_to_shoutout}: {e}")
+            CH.twitch_logger.error(f"[SHOUTOUT] Unhandled error in shoutout_worker while processing shoutout for {user_to_shoutout}: {e}")
         finally:
             # Always mark the task done so the queue doesn't stall
-            shoutout_in_flight = False
+            CH.shoutout_in_flight = False
             if skip_if_queued and user_id is not None:
-                shoutout_queued_ids.discard(str(user_id))
-            shoutout_queue.task_done()
+                CH.shoutout_queued_ids.discard(str(user_id))
+            CH.shoutout_queue.task_done()
 
 # Function to trigger a Twitch shoutout via Twitch API; returns True when Twitch accepted it
 async def trigger_twitch_shoutout(user_to_shoutout, user_id):
     connection = None
     try:
-        connection = await mysql_handler.get_connection(db_name="website")
+        connection = await CH.mysql_handler.get_connection(db_name="website")
     except Exception as e:
-        twitch_logger.error(f"[SHOUTOUT] Database connection error while fetching bot access token: {e}")
+        CH.twitch_logger.error(f"[SHOUTOUT] Database connection error while fetching bot access token: {e}")
         return False
     try:
         async with connection.cursor(DictCursor) as cursor:
@@ -16715,13 +16437,13 @@ async def trigger_twitch_shoutout(user_to_shoutout, user_id):
             result = await cursor.fetchone()
         bot_auth = result.get('twitch_access_token') if result else None
     except Exception as e:
-        twitch_logger.error(f"[SHOUTOUT] Failed to load bot access token: {e}")
+        CH.twitch_logger.error(f"[SHOUTOUT] Failed to load bot access token: {e}")
         return False
     finally:
         if connection:
             await connection.release()
     if not bot_auth:
-        twitch_logger.error(f"[SHOUTOUT] No bot access token found for bot_id={bot_id}")
+        CH.twitch_logger.error(f"[SHOUTOUT] No bot access token found for bot_id={bot_id}")
         return False
     url = 'https://api.twitch.tv/helix/chat/shoutouts'
     headers = {
@@ -16729,7 +16451,7 @@ async def trigger_twitch_shoutout(user_to_shoutout, user_id):
         "Client-ID": CLIENT_ID,
     }
     payload = {
-        "from_broadcaster_id": CHANNEL_ID,
+        "from_broadcaster_id": CH.CHANNEL_ID,
         "to_broadcaster_id": user_id,
         "moderator_id": bot_id
     }
@@ -16737,21 +16459,21 @@ async def trigger_twitch_shoutout(user_to_shoutout, user_id):
         async with httpClientSession() as session:
             async with session.post(url, headers=headers, json=payload) as response:
                 if response.status in (200, 204):
-                    twitch_logger.info(f"[SHOUTOUT] Shoutout triggered successfully for {user_to_shoutout}.")
+                    CH.twitch_logger.info(f"[SHOUTOUT] Shoutout triggered successfully for {user_to_shoutout}.")
                     return True
-                twitch_logger.error(f"[SHOUTOUT] Failed to trigger shoutout. Status: {response.status}. Message: {await response.text()}")
+                CH.twitch_logger.error(f"[SHOUTOUT] Failed to trigger shoutout. Status: {response.status}. Message: {await response.text()}")
                 return False
     except aiohttpClientError as e:
-        twitch_logger.error(f"[SHOUTOUT] Error triggering shoutout: {e}")
+        CH.twitch_logger.error(f"[SHOUTOUT] Error triggering shoutout: {e}")
         return False
 
 # Function to get the last stream category for a user to shoutout
 # Returns (game_name, broadcaster_login); either can be None
 async def get_latest_stream_game(broadcaster_id, user_to_shoutout):
-    global CLIENT_ID, CHANNEL_AUTH
+    global CLIENT_ID
     headers = {
         'Client-ID': CLIENT_ID,
-        'Authorization': f'Bearer {CHANNEL_AUTH}'
+        'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
     }
     params = {
         'broadcaster_id': broadcaster_id
@@ -16764,16 +16486,16 @@ async def get_latest_stream_game(broadcaster_id, user_to_shoutout):
                     game_name = data["data"][0].get("game_name")
                     login = data["data"][0].get("broadcaster_login")
                     if game_name:
-                        twitch_logger.info(f"Got game for {user_to_shoutout}: {game_name}.")
+                        CH.twitch_logger.info(f"Got game for {user_to_shoutout}: {game_name}.")
                         return game_name, login
                     else:
-                        api_logger.error(f"Game name not found in Twitch API response for {user_to_shoutout}.")
+                        CH.api_logger.error(f"Game name not found in Twitch API response for {user_to_shoutout}.")
                         return None, login
                 else:
-                    api_logger.error(f"Empty response data from Twitch API for {user_to_shoutout}.")
+                    CH.api_logger.error(f"Empty response data from Twitch API for {user_to_shoutout}.")
                     return None, None
             else:
-                api_logger.error(f"Failed to get game for {user_to_shoutout}. Status code: {response.status}")
+                CH.api_logger.error(f"Failed to get game for {user_to_shoutout}. Status code: {response.status}")
                 return None, None
 
 # Function to process JSON requests
@@ -16787,19 +16509,19 @@ async def fetch_json(url, headers=None):
                     else:
                         return await response.text()
     except Exception as e:
-        api_logger.error(f"Error fetching data: {e}")
+        CH.api_logger.error(f"Error fetching data: {e}")
     return None
 
 # Function to process fourthwall events
 async def process_fourthwall_event(data):
-    event_logger.info(f"Fourthwall event received: {redact_for_log(data)}")
+    CH.event_logger.info(f"Fourthwall event received: {redact_for_log(data)}")
     # Check if 'data' is a string and needs to be parsed
     if isinstance(data.get('data'), str):
         try:
             # Parse the string to convert it to a dictionary
             data['data'] = ast.literal_eval(data['data'])
         except (ValueError, SyntaxError) as e:
-            event_logger.error(f"Failed to parse data: {e}")
+            CH.event_logger.error(f"Failed to parse data: {e}")
             return
     # Extract the event type and the nested event data
     event_type = data.get('data', {}).get('type')
@@ -16814,7 +16536,7 @@ async def process_fourthwall_event(data):
             total_price = event_data['amounts']['total']['value']
             currency = event_data['amounts']['total']['currency']
             # Log the order details
-            event_logger.info(f"New Order: {purchaser_name} bought {item_quantity} x {item_name} for {total_price} {currency}")
+            CH.event_logger.info(f"New Order: {purchaser_name} bought {item_quantity} x {item_name} for {total_price} {currency}")
             # Prepare the message to send
             message = f"🎉 {purchaser_name} just bought {item_quantity} x {item_name} for {total_price} {currency}!"
             await send_chat_message(message)
@@ -16825,10 +16547,10 @@ async def process_fourthwall_event(data):
             message_from_supporter = event_data.get('message', '')
             # Log the donation details and prepare the message
             if message_from_supporter:
-                event_logger.info(f"New Donation: {donor_username} donated {donation_amount} {currency} with message: {message_from_supporter}")
+                CH.event_logger.info(f"New Donation: {donor_username} donated {donation_amount} {currency} with message: {message_from_supporter}")
                 message = f"💰 {donor_username} just donated {donation_amount} {currency}! Message: {message_from_supporter}"
             else:
-                event_logger.info(f"New Donation: {donor_username} donated {donation_amount} {currency}")
+                CH.event_logger.info(f"New Donation: {donor_username} donated {donation_amount} {currency}")
                 message = f"💰 {donor_username} just donated {donation_amount} {currency}! Thank you!"
             await send_chat_message(message)
         elif event_type == 'GIVEAWAY_PURCHASED':
@@ -16837,7 +16559,7 @@ async def process_fourthwall_event(data):
             total_price = event_data['amounts']['total']['value']
             currency = event_data['amounts']['total']['currency']
             # Log the giveaway purchase details
-            event_logger.info(f"New Giveaway Purchase: {purchaser_username} purchased giveaway '{item_name}' for {total_price} {currency}")
+            CH.event_logger.info(f"New Giveaway Purchase: {purchaser_username} purchased giveaway '{item_name}' for {total_price} {currency}")
             # Prepare and send the message
             message = f"🎁 {purchaser_username} just purchased a giveaway: {item_name} for {total_price} {currency}!"
             await send_chat_message(message)
@@ -16847,7 +16569,7 @@ async def process_fourthwall_event(data):
                 winner = gift.get('winner', {})
                 winner_username = winner.get('username', "No winner yet")
                 # Log each gift's status and winner details
-                event_logger.info(f"Gift {idx} is {gift_status} with winner: {winner_username}")
+                CH.event_logger.info(f"Gift {idx} is {gift_status} with winner: {winner_username}")
                 # Prepare and send the gift status message
                 gift_message = f"🎁 Gift {idx}: Status - {gift_status}. Winner: {winner_username}."
                 await send_chat_message(gift_message)
@@ -16858,16 +16580,16 @@ async def process_fourthwall_event(data):
             amount = subscription_variant['amount']['value']
             currency = subscription_variant['amount']['currency']
             # Log the subscription purchase details
-            event_logger.info(f"New Subscription: {subscriber_nickname} subscribed {interval} for {amount} {currency}")
+            CH.event_logger.info(f"New Subscription: {subscriber_nickname} subscribed {interval} for {amount} {currency}")
             # Prepare and send the message
             message = f"🎉 {subscriber_nickname} just subscribed for {interval}, paying {amount} {currency}!"
             await send_chat_message(message)
         else:
-            event_logger.info(f"Unhandled Fourthwall event: {event_type}")
+            CH.event_logger.info(f"Unhandled Fourthwall event: {event_type}")
     except KeyError as e:
-        event_logger.error(f"Error processing event '{event_type}': Missing key {e}")
+        CH.event_logger.error(f"Error processing event '{event_type}': Missing key {e}")
     except Exception as e:
-        event_logger.error(f"Unexpected error processing event '{event_type}': {e}")
+        CH.event_logger.error(f"Unexpected error processing event '{event_type}': {e}")
 
 # Function to process KOFI events
 async def process_kofi_event(data):
@@ -16875,17 +16597,17 @@ async def process_kofi_event(data):
         try:
             data['data'] = ast.literal_eval(data['data'])
         except (ValueError, SyntaxError) as e:
-            event_logger.error(f"Failed to parse data: {e}")
+            CH.event_logger.error(f"Failed to parse data: {e}")
             return
     if not isinstance(data.get('data'), dict):
-        event_logger.error(f"Unexpected data structure: {redact_for_log(data)}")
+        CH.event_logger.error(f"Unexpected data structure: {redact_for_log(data)}")
         return
     # Extract event type and data
     event_type = data.get('data', {}).get('type', None)
     event_data = data.get('data', {})
     message_to_send = None
     if event_type is None:
-        event_logger.info(f"Unhandled KOFI event: {event_type}")
+        CH.event_logger.info(f"Unhandled KOFI event: {event_type}")
         return
     # Process the event based on type
     try:
@@ -16896,10 +16618,10 @@ async def process_kofi_event(data):
             message = event_data.get('message', None)
             # Log the donation details and build the message to send to chat
             if message:
-                event_logger.info(f"Donation: {donor_name} donated {amount} {currency} with message: {message}")
+                CH.event_logger.info(f"Donation: {donor_name} donated {amount} {currency} with message: {message}")
                 message_to_send = f"💰 {donor_name} donated {amount} {currency}. Message: {message}"
             else:
-                event_logger.info(f"Donation: {donor_name} donated {amount} {currency}")
+                CH.event_logger.info(f"Donation: {donor_name} donated {amount} {currency}")
                 message_to_send = f"💰 {donor_name} donated {amount} {currency}. Thank you!"
         elif event_type == 'Subscription':
             subscriber_name = event_data.get('from_name', 'Unknown')
@@ -16909,10 +16631,10 @@ async def process_kofi_event(data):
             tier_name = event_data.get('tier_name', 'None')
             # Log the subscription details and build the message to send to chat
             if is_first_payment:
-                event_logger.info(f"Subscription: {subscriber_name} subscribed to {tier_name} for {amount} {currency} (First payment)")
+                CH.event_logger.info(f"Subscription: {subscriber_name} subscribed to {tier_name} for {amount} {currency} (First payment)")
                 message_to_send = f"🎉 {subscriber_name} subscribed to {tier_name} for {amount} {currency} (First payment)!"
             else:
-                event_logger.info(f"Subscription: {subscriber_name} renewed {tier_name} for {amount} {currency}")
+                CH.event_logger.info(f"Subscription: {subscriber_name} renewed {tier_name} for {amount} {currency}")
                 message_to_send = f"🎉 {subscriber_name} renewed {tier_name} for {amount} {currency}!"
         elif event_type == 'Shop Order':
             purchaser_name = event_data.get('from_name', 'Unknown')
@@ -16922,17 +16644,17 @@ async def process_kofi_event(data):
             item_summary = ", ".join([f"{item['quantity']} x {item['variation_name']}" for item in shop_items])
             message_to_send = f"🛒 {purchaser_name} purchased items for {amount} {currency}. Items: {item_summary}"
             # Log the shop order details
-            event_logger.info(f"Shop Order: {purchaser_name} ordered items for {amount} {currency}. Items: {item_summary}")
+            CH.event_logger.info(f"Shop Order: {purchaser_name} ordered items for {amount} {currency}. Items: {item_summary}")
         else:
-            event_logger.info(f"Unhandled KOFI event: {event_type}")
+            CH.event_logger.info(f"Unhandled KOFI event: {event_type}")
             return
         # Only send a message if it was successfully created
         if message_to_send:
             await send_chat_message(message_to_send)
     except KeyError as e:
-        event_logger.error(f"Error processing event '{event_type}': Missing key {e}")
+        CH.event_logger.error(f"Error processing event '{event_type}': Missing key {e}")
     except Exception as e:
-        event_logger.error(f"Unexpected error processing event '{event_type}': {e}")
+        CH.event_logger.error(f"Unexpected error processing event '{event_type}': {e}")
 
 async def process_patreon_event(data):
     # Extract the data from the event
@@ -16991,7 +16713,7 @@ async def process_weather_websocket(data):
         try:
             weather_data = ast.literal_eval(raw)
         except (ValueError, SyntaxError) as e:
-            event_logger.error(f"Error parsing weather data: {e}")
+            CH.event_logger.error(f"Error parsing weather data: {e}")
             return
     # Extract weather information from the weather_data
     location = weather_data.get('location', 'Unknown location')
@@ -17008,38 +16730,38 @@ async def process_weather_websocket(data):
                f"{temperature_c}°C ({temperature_f}°F). Wind is blowing from the {wind_direction} at "
                f"{wind_speed_kph} kph ({wind_speed_mph} mph) with {humidity}% humidity.")
     # Log and send message
-    event_logger.info(f"Sending weather update: {message}")
+    CH.event_logger.info(f"Sending weather update: {message}")
     await send_chat_message(message)
 
 # Function to process the stream being online
 async def process_stream_online_websocket():
-    global stream_online, current_game, current_game_id, stream_title, CLIENT_ID, CHANNEL_AUTH, CHANNEL_NAME, CHANNEL_ID
-    global ad_upcoming_notified, ad_upcoming_last_notified_next_ad_at, stream_session_started_at, ad_1min_last_notified_next_ad_at, ad_1min_last_notified_ts, lotto_drawn_this_stream
-    was_offline = not stream_online
+    global CLIENT_ID
+    pass
+    was_offline = not CH.stream_online
     if was_offline:
         pet_mark_new_stream()
-    stream_online = True
+    CH.stream_online = True
     if was_offline:
         await pet_reset_for_new_stream()
-        stream_session_started_at = datetime.now(timezone.utc).timestamp()
+        CH.stream_session_started_at = datetime.now(timezone.utc).timestamp()
         # New stream, so a new lotto round can start
-        lotto_drawn_this_stream = False
+        CH.lotto_drawn_this_stream = False
         # New stream, so per-stream song request counts start again
         try:
             async with await mysql_connection() as reset_conn:
                 await reset_stream_requests(reset_conn)
         except Exception as reset_err:
-            bot_logger.error(f"[SONG REQUEST] Failed to reset stream request counts: {reset_err}")
-    if not lotto_drawn_this_stream:
+            CH.bot_logger.error(f"[SONG REQUEST] Failed to reset stream request counts: {reset_err}")
+    if not CH.lotto_drawn_this_stream:
         await generate_winning_lotto_numbers()
     # Reach out to the Twitch API to get stream data
     async with httpClientSession() as session:
         headers = {
             'Client-ID': CLIENT_ID,
-            'Authorization': f'Bearer {CHANNEL_AUTH}'
+            'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
         }
         params = {
-            'user_login': CHANNEL_NAME,
+            'user_login': CH.CHANNEL_NAME,
             'type': 'live'
         }
         async with session.get('https://api.twitch.tv/helix/streams', headers=headers, params=params) as response:
@@ -17047,30 +16769,30 @@ async def process_stream_online_websocket():
         is_live = bool(data.get('data'))
         if is_live:
             stream_data = data['data'][0]
-            current_game = (stream_data.get('game_name') or '').strip() or None
-            current_game_id = str(stream_data.get('game_id') or '').strip() or None
-            stream_title = (stream_data.get('title') or '').strip() or None
+            CH.current_game = (stream_data.get('game_name') or '').strip() or None
+            CH.current_game_id = str(stream_data.get('game_id') or '').strip() or None
+            CH.stream_title = (stream_data.get('title') or '').strip() or None
             started_at_str = stream_data.get('started_at')
             if started_at_str:
                 try:
                     started_at_dt = datetime.strptime(started_at_str.replace('Z', '+00:00'), "%Y-%m-%dT%H:%M:%S%z")
-                    stream_session_started_at = started_at_dt.timestamp()
-                    chat_logger.info(f"Stream started_at from Twitch API: {started_at_str}")
+                    CH.stream_session_started_at = started_at_dt.timestamp()
+                    CH.chat_logger.info(f"Stream started_at from Twitch API: {started_at_str}")
                 except Exception as e:
-                    bot_logger.warning(f"Could not parse started_at '{started_at_str}', using bot-detected time: {e}")
+                    CH.bot_logger.warning(f"Could not parse started_at '{started_at_str}', using bot-detected time: {e}")
         else:
-            current_game = None
-            current_game_id = None
-            stream_title = None
+            CH.current_game = None
+            CH.current_game_id = None
+            CH.stream_title = None
         if was_offline:
-            ad_upcoming_notified = False
-            ad_upcoming_last_notified_next_ad_at = None
-            ad_1min_last_notified_next_ad_at = None
-            ad_1min_last_notified_ts = 0.0
+            CH.ad_upcoming_notified = False
+            CH.ad_upcoming_last_notified_next_ad_at = None
+            CH.ad_1min_last_notified_next_ad_at = None
+            CH.ad_1min_last_notified_ts = 0.0
         # Fallback lookup: if game is unknown/missing, query channels endpoint
-        if is_live and (not current_game or str(current_game).strip().lower() == "unknown"):
+        if is_live and (not CH.current_game or str(CH.current_game).strip().lower() == "unknown"):
             try:
-                channel_params = {'broadcaster_id': CHANNEL_ID}
+                channel_params = {'broadcaster_id': CH.CHANNEL_ID}
                 async with session.get('https://api.twitch.tv/helix/channels', headers=headers, params=channel_params) as channel_response:
                     if channel_response.status == 200:
                         channel_payload = await channel_response.json()
@@ -17080,27 +16802,27 @@ async def process_stream_online_websocket():
                             fallback_title = (channel_data.get('title') or '').strip()
                             fallback_id = str(channel_data.get('game_id') or '').strip()
                             if fallback_game:
-                                current_game = fallback_game
+                                CH.current_game = fallback_game
                             if fallback_id:
-                                current_game_id = fallback_id
+                                CH.current_game_id = fallback_id
                             if fallback_title:
-                                stream_title = fallback_title
+                                CH.stream_title = fallback_title
                     else:
-                        api_logger.error(f"Failed channel metadata fallback during stream online: {channel_response.status}")
+                        CH.api_logger.error(f"Failed channel metadata fallback during stream online: {channel_response.status}")
             except Exception as e:
-                api_logger.error(f"Error during channel metadata fallback during stream online: {e}")
-    if not current_game:
-        current_game = "Unknown"
+                CH.api_logger.error(f"Error during channel metadata fallback during stream online: {e}")
+    if not CH.current_game:
+        CH.current_game = "Unknown"
     # Send a message to the chat announcing the stream is online
-    message = f"Stream is now online! Streaming {current_game}" if current_game else "Stream is now online!"
+    message = f"Stream is now online! Streaming {CH.current_game}" if CH.current_game else "Stream is now online!"
     await send_chat_message(message)
     # Log the status to the file
     os.makedirs(f'/home/botofthespecter/logs/online', exist_ok=True)
-    with open(f'/home/botofthespecter/logs/online/{CHANNEL_NAME}.txt', 'w') as file:
+    with open(f'/home/botofthespecter/logs/online/{CH.CHANNEL_NAME}.txt', 'w') as file:
         file.write('True')
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("UPDATE stream_status SET status = %s", ("True",))
             await connection.commit()
@@ -17110,46 +16832,46 @@ async def process_stream_online_websocket():
     # Start looped tasks after DB/session update (beta ordering)
     start_looped_task("timed_message", timed_message)
     start_looped_task("handle_upcoming_ads", handle_upcoming_ads)
-    if current_game and str(current_game).strip().lower() != "unknown":
-        safe_create_task(tracked_game_sync(current_game_id, current_game, True))
+    if CH.current_game and str(CH.current_game).strip().lower() != "unknown":
+        safe_create_task(tracked_game_sync(CH.current_game_id, CH.current_game, True))
 
 # Function to process the stream being offline
 async def process_stream_offline_websocket():
-    global stream_online, scheduled_clear_task, stream_session_started_at
+    pass
     await pet_freeze_for_stream_offline()
-    stream_online = False  # Update the stream status
+    CH.stream_online = False  # Update the stream status
     safe_create_task(tracked_game_sync(None, None, False))
-    stream_session_started_at = 0.0  # Clear so duration loop doesn't fire while offline
+    CH.stream_session_started_at = 0.0  # Clear so duration loop doesn't fire while offline
     stop_ad_break_end_routine()
     await mark_ad_break_end_sent()
     # Cancel any previous scheduled task to avoid duplication
-    if "hyperate_websocket" in looped_tasks:
-        looped_tasks["hyperate_websocket"].cancel()
-    if 'scheduled_clear_task' in globals() and scheduled_clear_task:
-        scheduled_clear_task.cancel()
+    if "hyperate_websocket" in CH.looped_tasks:
+        CH.looped_tasks["hyperate_websocket"].cancel()
+    if getattr(CH, 'scheduled_clear_task', None):
+        CH.scheduled_clear_task.cancel()
     # Cancel handle_upcoming_ads immediately on stream end
-    if "handle_upcoming_ads" in looped_tasks:
-        task = looped_tasks["handle_upcoming_ads"]
+    if "handle_upcoming_ads" in CH.looped_tasks:
+        task = CH.looped_tasks["handle_upcoming_ads"]
         if not task.done():
-            bot_logger.info("Cancelling task: handle_upcoming_ads")
+            CH.bot_logger.info("Cancelling task: handle_upcoming_ads")
             task.cancel()
     # Clear automated shoutout tracking
     await clear_automated_shoutout_tracking()
     # Schedule the clearing task with a 5-minute delay
-    scheduled_clear_task = create_task(delayed_clear_tables())
-    bot_logger.info("Scheduled task to clear tables if stream remains offline for 5 minutes.")
+    CH.scheduled_clear_task = create_task(delayed_clear_tables())
+    CH.bot_logger.info("Scheduled task to clear tables if stream remains offline for 5 minutes.")
     # Immediately remove any temporary VIPs granted with (vip.today)
     try:
         await clear_temporary_vips()
     except Exception as e:
-        bot_logger.error(f"Error clearing temporary VIPs on stream offline: {e}")
+        CH.bot_logger.error(f"Error clearing temporary VIPs on stream offline: {e}")
     # Log the status to the file
     os.makedirs(f'/home/botofthespecter/logs/online', exist_ok=True)
-    with open(f'/home/botofthespecter/logs/online/{CHANNEL_NAME}.txt', 'w') as file:
+    with open(f'/home/botofthespecter/logs/online/{CH.CHANNEL_NAME}.txt', 'w') as file:
         file.write('False')
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("UPDATE stream_status SET status = %s", ("False",))
             await connection.commit()
@@ -17159,11 +16881,11 @@ async def process_stream_offline_websocket():
 
 # Function to clear both tables if the stream remains offline after 5 minutes
 async def delayed_clear_tables():
-    global stream_online
+    pass
     for _ in range(30):  # Check every 10 seconds for 5 minutes
         await sleep(10)
-        if stream_online:
-            bot_logger.info("Stream is back online. Skipping table clear.")
+        if CH.stream_online:
+            CH.bot_logger.info("Stream is back online. Skipping table clear.")
             return
     # If the stream is still offline after 5 minutes, clear the tables
     await clear_seen_today()
@@ -17173,35 +16895,35 @@ async def delayed_clear_tables():
     try:
         await perform_lotto_draw(announce_empty=False)
     except Exception as e:
-        bot_logger.error(f"Auto lotto draw failed: {e}")
+        CH.bot_logger.error(f"Auto lotto draw failed: {e}")
     await clear_lotto_numbers()
     await stop_all_timed_messages()
     try:
         await clear_temporary_vips()
     except Exception as e:
-        bot_logger.error(f"Error clearing temporary VIPs during delayed cleanup: {e}")
+        CH.bot_logger.error(f"Error clearing temporary VIPs during delayed cleanup: {e}")
     for task_name in ["timed_message", "handle_upcoming_ads"]:
-        task = looped_tasks.get(task_name)
+        task = CH.looped_tasks.get(task_name)
         if task and not task.done():
-            bot_logger.info(f"Cancelling task: {task_name}")
+            CH.bot_logger.info(f"Cancelling task: {task_name}")
             task.cancel()
             try:
                 await task
             except asyncioCancelledError:
-                bot_logger.info(f"Task {task_name} cancelled successfully.")
-    bot_logger.info("Tables and lotto entries cleared after stream remained offline.")
+                CH.bot_logger.info(f"Task {task_name} cancelled successfully.")
+    CH.bot_logger.info("Tables and lotto entries cleared after stream remained offline.")
 
 # Function to clear the seen users table at the end of stream
 async def clear_seen_today():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('TRUNCATE TABLE seen_today')
             await connection.commit()
-            bot_logger.info('Seen today table cleared successfully.')
+            CH.bot_logger.info('Seen today table cleared successfully.')
     except MySQLOtherErrors as err:
-        bot_logger.error(f'Failed to clear seen today table: {err}')
+        CH.bot_logger.error(f'Failed to clear seen today table: {err}')
     finally:
         if connection:
             await connection.release()
@@ -17210,13 +16932,13 @@ async def clear_seen_today():
 async def clear_credits_data():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('TRUNCATE TABLE stream_credits')
             await connection.commit()
-            bot_logger.info('Stream credits table cleared successfully.')
+            CH.bot_logger.info('Stream credits table cleared successfully.')
     except MySQLOtherErrors as err:
-        bot_logger.error(f'Failed to clear stream credits table: {err}')
+        CH.bot_logger.error(f'Failed to clear stream credits table: {err}')
     finally:
         if connection:
             await connection.release()
@@ -17225,13 +16947,13 @@ async def clear_credits_data():
 async def clear_per_stream_deaths():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('TRUNCATE TABLE per_stream_deaths')
             await connection.commit()
-            bot_logger.info('Per Stream Death Count cleared successfully.')
+            CH.bot_logger.info('Per Stream Death Count cleared successfully.')
     except MySQLOtherErrors as err:
-        bot_logger.error(f'Failed to clear Per Stream Death Count: {err}')
+        CH.bot_logger.error(f'Failed to clear Per Stream Death Count: {err}')
     finally:
         if connection:
             await connection.release()
@@ -17240,15 +16962,15 @@ async def clear_per_stream_deaths():
 async def clear_lotto_numbers():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('TRUNCATE TABLE stream_lotto')
             await connection.commit()
             await cursor.execute('TRUNCATE TABLE stream_lotto_winning_numbers')
             await connection.commit()
-            bot_logger.info('Lotto Numbers cleared successfully.')
+            CH.bot_logger.info('Lotto Numbers cleared successfully.')
     except MySQLOtherErrors as err:
-        bot_logger.error(f'Failed to clear Lotto Numbers: {err}')
+        CH.bot_logger.error(f'Failed to clear Lotto Numbers: {err}')
     finally:
         if connection:
             await connection.release()
@@ -17265,7 +16987,7 @@ async def perform_lotto_draw(announce_empty=True):
     }
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT username, winning_numbers, supplementary_numbers FROM stream_lotto")
             user_lotto_numbers = await cursor.fetchall()
@@ -17331,11 +17053,11 @@ async def perform_lotto_draw(announce_empty=True):
                 await send_chat_message(f"The winning numbers were: {winning_str} and Supplementary: {supplementary_str}")
             await cursor.execute("TRUNCATE TABLE stream_lotto_winning_numbers")
             await connection.commit()
-            global lotto_drawn_this_stream
-            lotto_drawn_this_stream = True
+            pass
+            CH.lotto_drawn_this_stream = True
             return True
     except Exception as e:
-        bot_logger.error(f"Error in perform_lotto_draw: {e}")
+        CH.bot_logger.error(f"Error in perform_lotto_draw: {e}")
         return False
     finally:
         if connection:
@@ -17343,69 +17065,69 @@ async def perform_lotto_draw(announce_empty=True):
 
 # Function for timed messages
 async def timed_message():
-    global stream_online, timed_messages_paused_for_rerun
-    chat_logger.info(f"Timed message function called. Stream online status: {stream_online}")
-    if stream_online:
-        chat_logger.info("Starting dynamic timed message system...")
+    pass
+    CH.chat_logger.info(f"Timed message function called. Stream online status: {CH.stream_online}")
+    if CH.stream_online:
+        CH.chat_logger.info("Starting dynamic timed message system...")
         try:
             # A rerun still looks live to Twitch, so keep the checker running and hold the messages
             if await get_live_rerun_id(force=True):
                 await pause_timed_messages_for_rerun()
             else:
-                timed_messages_paused_for_rerun = False
+                CH.timed_messages_paused_for_rerun = False
                 await update_timed_messages()
-                chat_logger.info("Successfully updated timed messages")
+                CH.chat_logger.info("Successfully updated timed messages")
             # Start the periodic checker
             # Recreate the checker when it's missing or finished (it exits while the stream is briefly offline)
-            checker = looped_tasks.get("timed_message_checker")
+            checker = CH.looped_tasks.get("timed_message_checker")
             if checker is None or checker.done():
-                looped_tasks["timed_message_checker"] = create_task(periodic_message_checker())
-                chat_logger.info("Created periodic message checker task")
+                CH.looped_tasks["timed_message_checker"] = create_task(periodic_message_checker())
+                CH.chat_logger.info("Created periodic message checker task")
         except Exception as e:
-            bot_logger.error(f"Error in timed_message initialization: {e}")
+            CH.bot_logger.error(f"Error in timed_message initialization: {e}")
     else:
-        chat_logger.info("Stream is offline, stopping timed messages")
+        CH.chat_logger.info("Stream is offline, stopping timed messages")
         await stop_all_timed_messages()
 
 async def periodic_message_checker():
-    global stream_online, timed_messages_paused_for_rerun
+    pass
     try:
-        while stream_online:
+        while CH.stream_online:
             await sleep(60)  # Check every minute
-            if not stream_online:
+            if not CH.stream_online:
                 break
             if await get_live_rerun_id(force=True):
                 await pause_timed_messages_for_rerun()
-            elif timed_messages_paused_for_rerun:
-                chat_logger.info("Rerun finished, resuming timed messages")
-                timed_messages_paused_for_rerun = False
+            elif CH.timed_messages_paused_for_rerun:
+                CH.chat_logger.info("Rerun finished, resuming timed messages")
+                CH.timed_messages_paused_for_rerun = False
                 await update_timed_messages()
             else:
                 await update_timed_messages()
     except asyncioCancelledError:
-        chat_logger.info("Periodic message checker cancelled")
+        CH.chat_logger.info("Periodic message checker cancelled")
     except Exception as e:
-        bot_logger.error(f"Error in periodic_message_checker: {e}")
+        CH.bot_logger.error(f"Error in periodic_message_checker: {e}")
 
 async def update_timed_messages():
-    global active_timed_messages, message_tasks, chat_trigger_tasks, scheduled_tasks, stream_online, timed_messages_paused_for_rerun
-    if not stream_online or timed_messages_paused_for_rerun:
+    pass
+    if not CH.stream_online or CH.timed_messages_paused_for_rerun:
         return
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             # Fetch all enabled messages
             await cursor.execute("SELECT id, interval_count, message, status, chat_line_trigger, trigger_type, scheduled_time FROM timed_messages WHERE status = 1")
             current_messages = await cursor.fetchall()
-            chat_logger.info(f"Found {len(current_messages)} enabled timed messages in database")
+            CH.chat_logger.info(f"Found {len(current_messages)} enabled timed messages in database")
             if not current_messages:
-                chat_logger.info("No enabled timed messages found in database")
+                CH.chat_logger.info("No enabled timed messages found in database")
             # Convert to dictionary for easy lookup
             current_message_dict = {row["id"]: row for row in current_messages}
             current_message_ids = set(current_message_dict.keys())
-            chat_logger.info(f"Message IDs found: {current_message_ids}")
-            active_message_ids = set(active_timed_messages.keys())
+            CH.chat_logger.info(f"Message IDs found: {current_message_ids}")
+            active_message_ids = set(CH.active_timed_messages.keys())
             # Find new messages to add
             new_message_ids = current_message_ids - active_message_ids
             # Find removed/disabled messages to stop
@@ -17415,21 +17137,21 @@ async def update_timed_messages():
             # Stop removed/disabled messages
             for message_id in removed_message_ids:
                 await stop_timed_message(message_id)
-                chat_logger.info(f"Stopped timed message ID: {message_id} (removed or disabled)")
+                CH.chat_logger.info(f"Stopped timed message ID: {message_id} (removed or disabled)")
             # Add new messages
             for message_id in new_message_ids:
                 row = current_message_dict[message_id]
                 await start_timed_message(message_id, row)
-                chat_logger.info(f"Started new timed message ID: {message_id}")
+                CH.chat_logger.info(f"Started new timed message ID: {message_id}")
             # Check for changes in existing messages
             for message_id in existing_message_ids:
                 current_row = current_message_dict[message_id]
-                active_row = active_timed_messages[message_id]
-                task = message_tasks.get(message_id)
+                active_row = CH.active_timed_messages[message_id]
+                task = CH.message_tasks.get(message_id)
                 if task is not None and task.done():
                     await stop_timed_message(message_id)
                     await start_timed_message(message_id, current_row)
-                    chat_logger.info(f"Restarted timed message ID: {message_id} (its task had stopped)")
+                    CH.chat_logger.info(f"Restarted timed message ID: {message_id} (its task had stopped)")
                     continue
                 # Check if message content or settings have changed
                 if (current_row["message"] != active_row["message"] or
@@ -17440,40 +17162,40 @@ async def update_timed_messages():
                     # Restart the message with new settings
                     await stop_timed_message(message_id)
                     await start_timed_message(message_id, current_row)
-                    chat_logger.info(f"Restarted timed message ID: {message_id} (settings changed)")
+                    CH.chat_logger.info(f"Restarted timed message ID: {message_id} (settings changed)")
     except Exception as e:
-        bot_logger.error(f"Error in update_timed_messages: {e}")
+        CH.bot_logger.error(f"Error in update_timed_messages: {e}")
     finally:
         if connection:
             await connection.release()
 
 
 async def start_timed_message(message_id, row):
-    global active_timed_messages, message_tasks, chat_trigger_tasks, scheduled_tasks, chat_line_count
+    pass
     message = row["message"]
     interval = row["interval_count"]
     chat_line_trigger = row["chat_line_trigger"]
     trigger_type = row.get("trigger_type", "timer")
     # Store message details in memory
-    active_timed_messages[message_id] = dict(row)
+    CH.active_timed_messages[message_id] = dict(row)
     if trigger_type in ("timer", "both"):
         # Timer-based: fire on a fixed minute interval
         if interval and int(interval) > 0:
             interval_mins = max(5, min(480, int(interval)))
             wait_time = interval_mins * 60
             task = create_task(send_interval_message(message_id, message, wait_time))
-            message_tasks[message_id] = task
-            scheduled_tasks.add(task)
-            chat_logger.info(f"[TIMED MESSAGE] Started timer message ID: {message_id} every {interval_mins} minutes")
+            CH.message_tasks[message_id] = task
+            CH.scheduled_tasks.add(task)
+            CH.chat_logger.info(f"[TIMED MESSAGE] Started timer message ID: {message_id} every {interval_mins} minutes")
     if trigger_type in ("chat_lines", "both"):
         # Chat-line-based: fire after N non-command chat messages
         if chat_line_trigger and int(chat_line_trigger) > 0:
-            chat_trigger_tasks[message_id] = {
+            CH.chat_trigger_tasks[message_id] = {
                 "chat_line_trigger": int(chat_line_trigger),
                 "message": message,
-                "last_trigger_count": chat_line_count
+                "last_trigger_count": CH.chat_line_count
             }
-            chat_logger.info(f"[TIMED MESSAGE] Started chat-lines message ID: {message_id} - trigger after {chat_line_trigger} chat lines")
+            CH.chat_logger.info(f"[TIMED MESSAGE] Started chat-lines message ID: {message_id} - trigger after {chat_line_trigger} chat lines")
     if trigger_type == "scheduled":
         # Scheduled: fire once at a specific clock time in the streamer's timezone, daily
         scheduled_time_str = row.get("scheduled_time")
@@ -17485,121 +17207,121 @@ async def start_timed_message(message_id, row):
             else:
                 scheduled_time_str = str(scheduled_time_str)[:5]  # trim to HH:MM
             task = create_task(send_scheduled_message(message_id, message, scheduled_time_str))
-            message_tasks[message_id] = task
-            scheduled_tasks.add(task)
-            chat_logger.info(f"[TIMED MESSAGE] Started scheduled message ID: {message_id} at {scheduled_time_str} (streamer timezone)")
+            CH.message_tasks[message_id] = task
+            CH.scheduled_tasks.add(task)
+            CH.chat_logger.info(f"[TIMED MESSAGE] Started scheduled message ID: {message_id} at {scheduled_time_str} (streamer timezone)")
         else:
-            bot_logger.warning(f"[TIMED MESSAGE] Scheduled message ID: {message_id} has no scheduled_time, skipping")
+            CH.bot_logger.warning(f"[TIMED MESSAGE] Scheduled message ID: {message_id} has no scheduled_time, skipping")
 
 async def stop_timed_message(message_id):
-    global active_timed_messages, message_tasks, chat_trigger_tasks, scheduled_tasks
+    pass
     # Remove from active messages
-    if message_id in active_timed_messages:
-        del active_timed_messages[message_id]
+    if message_id in CH.active_timed_messages:
+        del CH.active_timed_messages[message_id]
     # Cancel interval task if exists
-    if message_id in message_tasks:
-        task = message_tasks[message_id]
+    if message_id in CH.message_tasks:
+        task = CH.message_tasks[message_id]
         task.cancel()
-        if task in scheduled_tasks:
-            scheduled_tasks.remove(task)
-        del message_tasks[message_id]
+        if task in CH.scheduled_tasks:
+            CH.scheduled_tasks.remove(task)
+        del CH.message_tasks[message_id]
     # Remove from chat trigger tasks
-    if message_id in chat_trigger_tasks:
-        del chat_trigger_tasks[message_id]
+    if message_id in CH.chat_trigger_tasks:
+        del CH.chat_trigger_tasks[message_id]
 
 # Stop running timed messages while a rerun is live. The periodic checker stays up so they can resume.
 async def pause_timed_messages_for_rerun():
-    global timed_messages_paused_for_rerun, chat_line_count, active_timed_messages, message_tasks, chat_trigger_tasks, scheduled_tasks
-    had_running = bool(active_timed_messages or message_tasks or chat_trigger_tasks or scheduled_tasks)
-    already = timed_messages_paused_for_rerun
-    timed_messages_paused_for_rerun = True
+    pass
+    had_running = bool(CH.active_timed_messages or CH.message_tasks or CH.chat_trigger_tasks or CH.scheduled_tasks)
+    already = CH.timed_messages_paused_for_rerun
+    CH.timed_messages_paused_for_rerun = True
     if not had_running:
         if not already:
-            chat_logger.info("A rerun is playing, timed messages stay paused")
+            CH.chat_logger.info("A rerun is playing, timed messages stay paused")
         return
-    chat_logger.info("A rerun is playing, pausing timed messages")
-    for message_id in list(active_timed_messages.keys()):
+    CH.chat_logger.info("A rerun is playing, pausing timed messages")
+    for message_id in list(CH.active_timed_messages.keys()):
         await stop_timed_message(message_id)
-    for message_id in list(message_tasks.keys()):
+    for message_id in list(CH.message_tasks.keys()):
         await stop_timed_message(message_id)
-    for task in list(scheduled_tasks):
+    for task in list(CH.scheduled_tasks):
         task.cancel()
-    scheduled_tasks.clear()
-    chat_trigger_tasks.clear()
-    chat_line_count = 0
+    CH.scheduled_tasks.clear()
+    CH.chat_trigger_tasks.clear()
+    CH.chat_line_count = 0
 
 async def stop_all_timed_messages():
-    global active_timed_messages, message_tasks, chat_trigger_tasks, scheduled_tasks, chat_line_count, timed_messages_paused_for_rerun
-    timed_messages_paused_for_rerun = False
-    chat_logger.info("Stopping all timed messages...")
+    pass
+    CH.timed_messages_paused_for_rerun = False
+    CH.chat_logger.info("Stopping all timed messages...")
     # Cancel periodic checker
-    if "timed_message_checker" in looped_tasks:
-        looped_tasks["timed_message_checker"].cancel()
-        del looped_tasks["timed_message_checker"]
+    if "timed_message_checker" in CH.looped_tasks:
+        CH.looped_tasks["timed_message_checker"].cancel()
+        del CH.looped_tasks["timed_message_checker"]
     # Cancel all interval tasks
-    for task in list(message_tasks.values()):
+    for task in list(CH.message_tasks.values()):
         task.cancel()
     # Cancel all scheduled tasks
-    for task in scheduled_tasks:
+    for task in CH.scheduled_tasks:
         task.cancel()
     # Clear all tracking dictionaries
-    active_timed_messages.clear()
-    message_tasks.clear()
-    chat_trigger_tasks.clear()
-    scheduled_tasks.clear()
-    chat_line_count = 0
+    CH.active_timed_messages.clear()
+    CH.message_tasks.clear()
+    CH.chat_trigger_tasks.clear()
+    CH.scheduled_tasks.clear()
+    CH.chat_line_count = 0
 
 async def handle_chat_message(messageAuthor, messageContent=""):
-    global chat_trigger_tasks, chat_line_count, stream_online, timed_messages_paused_for_rerun
-    if not stream_online or timed_messages_paused_for_rerun:
+    pass
+    if not CH.stream_online or CH.timed_messages_paused_for_rerun:
         return
     # Cache is filled by the rerun notice and the minute checker; a known live rerun stops the count immediately
-    if rerun_notice_state.get("rerun_id"):
+    if CH.rerun_notice_state.get("rerun_id"):
         await pause_timed_messages_for_rerun()
         return
     # Don't count bot messages
-    if messageAuthor.lower() == BOT_USERNAME.lower():
+    if messageAuthor.lower() == CH.BOT_USERNAME.lower():
         return
     # Don't count command messages (starting with !)
     if messageContent and messageContent.strip().startswith('!'):
         return
     # Increment the global chat message counter
-    chat_line_count += 1
+    CH.chat_line_count += 1
     # Check each tracked message for trigger conditions
-    chat_logger.debug(f"Chat line count: {chat_line_count} (from {messageAuthor})")
-    for message_id, trigger_info in chat_trigger_tasks.items():
+    CH.chat_logger.debug(f"Chat line count: {CH.chat_line_count} (from {messageAuthor})")
+    for message_id, trigger_info in CH.chat_trigger_tasks.items():
         chat_line_trigger = trigger_info["chat_line_trigger"]
         last_trigger_count = trigger_info["last_trigger_count"]
         message = trigger_info["message"]
         # Check if enough new chat lines have occurred since the last trigger
-        if chat_line_count - last_trigger_count >= chat_line_trigger:
-            trigger_info["last_trigger_count"] = chat_line_count  # Update last trigger count
+        if CH.chat_line_count - last_trigger_count >= chat_line_trigger:
+            trigger_info["last_trigger_count"] = CH.chat_line_count  # Update last trigger count
             create_task(send_timed_message(message_id, message, 0))
-            chat_logger.info(f"Chat count trigger reached for message ID: {message_id}")
+            CH.chat_logger.info(f"Chat count trigger reached for message ID: {message_id}")
 
 async def send_interval_message(message_id, message, interval_seconds):
-    global stream_online, scheduled_tasks, timed_messages_paused_for_rerun
+    pass
     # Variables such as (game) are resolved on every send by send_timed_message, so they never go stale
-    while stream_online and not timed_messages_paused_for_rerun:
+    while CH.stream_online and not CH.timed_messages_paused_for_rerun:
         await sleep(interval_seconds)
-        if stream_online and not timed_messages_paused_for_rerun:
+        if CH.stream_online and not CH.timed_messages_paused_for_rerun:
             await send_timed_message(message_id, message, 0)
         else:
             break
 
 async def send_scheduled_message(message_id, message, scheduled_time_str):
     """Fire a timed message once per day at a specific clock time in the streamer's timezone."""
-    global stream_online, timed_messages_paused_for_rerun
-    while stream_online and not timed_messages_paused_for_rerun:
+    pass
+    while CH.stream_online and not CH.timed_messages_paused_for_rerun:
         connection = None
         try:
-            connection = await mysql_handler.get_connection()
+            connection = await CH.mysql_handler.get_connection()
             async with connection.cursor() as cursor:
                 await cursor.execute("SELECT timezone FROM profile")
                 result = await cursor.fetchone()
             tz_str = (result[0] if result and result[0] else None) or 'UTC'
         except Exception as e:
-            bot_logger.error(f"[TIMED MESSAGE] Could not read timezone for scheduled message {message_id}: {e}")
+            CH.bot_logger.error(f"[TIMED MESSAGE] Could not read timezone for scheduled message {message_id}: {e}")
             tz_str = 'UTC'
         finally:
             if connection:
@@ -17615,14 +17337,14 @@ async def send_scheduled_message(message_id, message, scheduled_time_str):
         if target <= now:
             target += timedelta(days=1)
         wait_secs = (target - now).total_seconds()
-        chat_logger.info(f"[TIMED MESSAGE] Scheduled message ID: {message_id} fires in {wait_secs:.0f}s (at {scheduled_time_str} {tz_str})")
+        CH.chat_logger.info(f"[TIMED MESSAGE] Scheduled message ID: {message_id} fires in {wait_secs:.0f}s (at {scheduled_time_str} {tz_str})")
         await sleep(wait_secs)
-        if stream_online and not timed_messages_paused_for_rerun:
+        if CH.stream_online and not CH.timed_messages_paused_for_rerun:
             sent = await send_timed_message(message_id, message, 0)
-            if timed_messages_paused_for_rerun or not stream_online:
+            if CH.timed_messages_paused_for_rerun or not CH.stream_online:
                 break
             if sent:
-                chat_logger.info(f"[TIMED MESSAGE] Sent scheduled message ID: {message_id}")
+                CH.chat_logger.info(f"[TIMED MESSAGE] Sent scheduled message ID: {message_id}")
         else:
             break
         # Wait a short buffer before re-computing next day's target to avoid double-firing
@@ -17630,59 +17352,59 @@ async def send_scheduled_message(message_id, message, scheduled_time_str):
 
 # True when a live rerun should swallow this timed message. Sets the pause flag before the caller loops again.
 async def rerun_blocks_timed_message(message_id):
-    global timed_messages_paused_for_rerun
-    if not timed_messages_paused_for_rerun and not await get_live_rerun_id(force=True):
+    pass
+    if not CH.timed_messages_paused_for_rerun and not await get_live_rerun_id(force=True):
         return False
-    chat_logger.info(f"Skipped message ID: {message_id} because a rerun is playing")
-    if not timed_messages_paused_for_rerun:
-        timed_messages_paused_for_rerun = True
+    CH.chat_logger.info(f"Skipped message ID: {message_id} because a rerun is playing")
+    if not CH.timed_messages_paused_for_rerun:
+        CH.timed_messages_paused_for_rerun = True
         safe_create_task(pause_timed_messages_for_rerun())
     return True
 
 async def send_timed_message(message_id, message, delay):
-    global stream_online, last_message_time, timed_messages_paused_for_rerun
+    pass
     if delay > 0:
         await sleep(delay)
     # Fresh check so a message does not land in the minute before the checker notices the rerun
     if await rerun_blocks_timed_message(message_id):
         return False
-    if stream_online:
+    if CH.stream_online:
         # Ensure a delay between consecutive messages
         current_time = get_event_loop().time()
         safe_gap = 60
-        if last_message_time != 0: # Check if last_message_time has been initialized
-            elapsed = current_time - last_message_time
+        if CH.last_message_time != 0: # Check if last_message_time has been initialized
+            elapsed = current_time - CH.last_message_time
             if elapsed < safe_gap:
                 wait_time = safe_gap - elapsed
-                chat_logger.info(f"Waiting {wait_time} more seconds before sending Timed Message ID: {message_id}")
+                CH.chat_logger.info(f"Waiting {wait_time} more seconds before sending Timed Message ID: {message_id}")
                 await sleep(wait_time)
         # The gap sleep can outlast the moment a rerun goes live
-        if not stream_online:
-            chat_logger.info(f'Stream is offline. Message ID: {message_id} not sent.')
+        if not CH.stream_online:
+            CH.chat_logger.info(f'Stream is offline. Message ID: {message_id} not sent.')
             return False
         if await rerun_blocks_timed_message(message_id):
             return False
-        chat_logger.info(f"Sending Timed Message ID: {message_id} - {message}")
+        CH.chat_logger.info(f"Sending Timed Message ID: {message_id} - {message}")
         try:
             # Timed messages run variables such as (call.X) and (call.X.args) like the 5.9 bots
             if has_dynamic_variables(message):
                 await process_dynamic_variables(
                     command=f"timed_message_{message_id}",
                     response=message,
-                    user=CHANNEL_NAME,
+                    user=CH.CHANNEL_NAME,
                     send_to_chat=True,
                     emit_additional=True,
                 )
             else:
                 await send_chat_message(message)
-            last_message_time = get_event_loop().time()
-            chat_logger.info(f"Message sent successfully")
+            CH.last_message_time = get_event_loop().time()
+            CH.chat_logger.info(f"Message sent successfully")
             return True
         except Exception as e:
-            bot_logger.error(f"Error sending message: {e}")
-            bot_logger.error(f"BOTS_TWITCH_BOT state: {BOTS_TWITCH_BOT._connection._status}")
+            CH.bot_logger.error(f"Error sending message: {e}")
+            CH.bot_logger.error(f"BOTS_TWITCH_BOT state: {CH.BOTS_TWITCH_BOT._connection._status}")
             return False
-    chat_logger.info(f'Stream is offline. Message ID: {message_id} not sent.')
+    CH.chat_logger.info(f'Stream is offline. Message ID: {message_id} not sent.')
     return False
 
 # Media-player song request helpers (non-Spotify fallback) The per-user media tables (media_queue / media_request_settings / media_banlist) are created centrally by dashboard/usr_database.php, like every other per-user table.
@@ -17745,7 +17467,7 @@ async def artist_request_block_message(connection, artist_name, settings):
                     custom = int(row["limit_count"])
     except Exception as e:
         lookup_failed = True
-        api_logger.error(f"[MEDIA REQUEST] Could not read media_artist_limits, using the global artist limit only: {e}")
+        CH.api_logger.error(f"[MEDIA REQUEST] Could not read media_artist_limits, using the global artist limit only: {e}")
     if lookup_failed and scope != "all":
         return None
     limit = resolve_artist_limit(settings.get("artist_limit_count"), scope, listed, None if lookup_failed else custom)
@@ -17757,7 +17479,7 @@ async def artist_request_block_message(connection, artist_name, settings):
     sql, needs_start = artist_limit_query(period, len(keys))
     params = list(keys)
     if needs_start:
-        started = float(stream_session_started_at or 0)
+        started = float(CH.stream_session_started_at or 0)
         if started <= 0:
             return None
         params.append(started)
@@ -17800,7 +17522,7 @@ async def resolve_youtube_request(message_content):
             return info
     try:
         loop = get_event_loop()
-        info = await loop.run_in_executor(None, _run)
+        info = await loop.run_in_executor(None, copy_context().run, _run)
         if not info or not info.get('id'):
             return None
         return {
@@ -17810,7 +17532,7 @@ async def resolve_youtube_request(message_content):
             'duration': int(info.get('duration') or 0),
         }
     except Exception as e:
-        api_logger.error(f"[MEDIA REQUEST] yt-dlp resolve failed: {e}")
+        CH.api_logger.error(f"[MEDIA REQUEST] yt-dlp resolve failed: {e}")
         return None
 
 async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
@@ -17839,8 +17561,8 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
                 await cursor.execute("SELECT COUNT(*) AS c FROM media_queue WHERE status='queued' AND requested_by=%s", (ctx.author.name,))
             viewer_count = (await cursor.fetchone())["c"]
         # Broadcaster, bot owner, mods and permit holders skip the per-viewer limit
-        permit_bypass = has_song_permit(song_request_permits, ctx.author.name)
-        if permit_bypass or (ctx.author.name or "").lower() in ((CHANNEL_NAME or "").lower(), (bot_owner or "").lower()) or bool(getattr(ctx.author, "is_mod", False) or getattr(ctx.author, "moderator", False)):
+        permit_bypass = has_song_permit(CH.song_request_permits, ctx.author.name)
+        if permit_bypass or (ctx.author.name or "").lower() in ((CH.CHANNEL_NAME or "").lower(), (bot_owner or "").lower()) or bool(getattr(ctx.author, "is_mod", False) or getattr(ctx.author, "moderator", False)):
             viewer_count = 0
         ok, reason = evaluate_guardrails(
             duration=resolved["duration"], queue_count=queue_count, viewer_count=viewer_count,
@@ -17856,14 +17578,14 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
             return
         request_artist = clean_request_artist(resolved.get("uploader") or "") or (resolved.get("uploader") or "YouTube")
         author_name = (ctx.author.name or "").lower()
-        if author_name not in ((CHANNEL_NAME or "").lower(), (bot_owner or "").lower()) and not permit_bypass:
+        if author_name not in ((CH.CHANNEL_NAME or "").lower(), (bot_owner or "").lower()) and not permit_bypass:
             artist_block = await artist_request_block_message(connection, request_artist, settings)
             if artist_block:
                 await send_chat_message(artist_block)
                 return
         # Per-stream request cap; broadcaster, owner, mods and permit holders skip it
         stream_cap = int(settings.get("per_viewer_stream_limit") or 0)
-        if stream_cap > 0 and not permit_bypass and not is_song_limit_exempt(ctx.author, CHANNEL_NAME, bot_owner) and not ctx.author.moderator:
+        if stream_cap > 0 and not permit_bypass and not is_song_limit_exempt(ctx.author, CH.CHANNEL_NAME, bot_owner) and not ctx.author.moderator:
             stream_count = await get_stream_request_count(connection, str(ctx.author.id), ctx.author.name)
             if stream_count >= stream_cap:
                 await send_chat_message(stream_cap_message(ctx.author.name, stream_cap))
@@ -17871,7 +17593,7 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
         song_block = await same_song_block_message(connection, resolved["video_id"], resolved["title"], request_artist, settings.get("same_song_minutes"))
         if song_block:
             if permit_bypass:
-                chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit for {resolved['title']}")
+                CH.chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit for {resolved['title']}")
             else:
                 await send_chat_message(song_block)
                 return
@@ -17885,14 +17607,14 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
                 await cursor.execute(
                     "INSERT INTO media_queue (video_id, title, uploader, duration_seconds, requested_by, status) VALUES (%s,%s,%s,%s,%s,'queued')",
                     (resolved["video_id"], resolved["title"], request_artist, resolved["duration"], ctx.author.name))
-        await specterSocket.emit('MEDIA_COMMAND', {'command': 'enqueue', 'code': API_TOKEN})
+        await CH.specterSocket.emit('MEDIA_COMMAND', {'command': 'enqueue', 'code': CH.API_TOKEN})
         # The request landed, so a permit (if one let it through) is used now
-        if permit_bypass and consume_song_permit(song_request_permits, ctx.author.name):
-            chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit")
+        if permit_bypass and consume_song_permit(CH.song_request_permits, ctx.author.name):
+            CH.chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit")
         try:
             await add_stream_request(connection, str(ctx.author.id), ctx.author.name)
         except Exception as count_err:
-            api_logger.error(f"[SONG REQUEST] Failed to record stream request count: {count_err}")
+            CH.api_logger.error(f"[SONG REQUEST] Failed to record stream request count: {count_err}")
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT COUNT(*) AS c FROM media_queue WHERE status='queued'")
             position = (await cursor.fetchone())["c"]
@@ -17903,19 +17625,19 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
                     "INSERT INTO song_request_analytics (song_name, artist_name, requested_by, song_id) VALUES (%s, %s, %s, %s)",
                     (resolved["title"], request_artist, ctx.author.name, resolved["video_id"]))
         except Exception as analytics_err:
-            api_logger.error(f"[MEDIA REQUEST] analytics insert failed: {analytics_err}")
+            CH.api_logger.error(f"[MEDIA REQUEST] analytics insert failed: {analytics_err}")
     except Exception as e:
-        chat_logger.error(f"[MEDIA REQUEST] error: {e}")
+        CH.chat_logger.error(f"[MEDIA REQUEST] error: {e}")
         await send_chat_message("An unexpected error occurred. Please try again later.")
 
 # Function to get Spotify access token from database
 async def get_spotify_access_token():
     connection = None
     try:
-        connection = await mysql_handler.get_connection(db_name="website")
+        connection = await CH.mysql_handler.get_connection(db_name="website")
         async with connection.cursor(DictCursor) as cursor:
             # Get the user_id from the profile table based on CHANNEL_NAME
-            await cursor.execute("SELECT id FROM users WHERE username = %s", (CHANNEL_NAME,))
+            await cursor.execute("SELECT id FROM users WHERE username = %s", (CH.CHANNEL_NAME,))
             user_row = await cursor.fetchone()
             if user_row:
                 user_id = user_row["id"]
@@ -17925,13 +17647,13 @@ async def get_spotify_access_token():
                 if token_row and token_row.get("access_token"):
                     return token_row["access_token"]
                 else:
-                    api_logger.error(f"No Spotify access token found for user {CHANNEL_NAME}")
+                    CH.api_logger.error(f"No Spotify access token found for user {CH.CHANNEL_NAME}")
                     return None
             else:
-                api_logger.error(f"No user found with username {CHANNEL_NAME}")
+                CH.api_logger.error(f"No user found with username {CH.CHANNEL_NAME}")
                 return None
     except Exception as e:
-        api_logger.error(f"Error retrieving Spotify access token: {e}")
+        CH.api_logger.error(f"Error retrieving Spotify access token: {e}")
         return None
     finally:
         if connection:
@@ -17939,11 +17661,11 @@ async def get_spotify_access_token():
 
 # Function to get the song via Spotify
 async def get_spotify_current_song():
-    global SPOTIFY_ERROR_MESSAGES, song_requests
+    global SPOTIFY_ERROR_MESSAGES
     # Get the Spotify access token from the database
     access_token = await get_spotify_access_token()
     if not access_token:
-        api_logger.error("Failed to retrieve Spotify access token from database")
+        CH.api_logger.error("Failed to retrieve Spotify access token from database")
         return None, None, None, "Failed to retrieve Spotify access token"
     headers = { "Authorization": f"Bearer {access_token}" }
     async with httpClientSession() as session:
@@ -17959,7 +17681,7 @@ async def get_spotify_current_song():
                     song_name = item.get("name")
                     artists = item.get("artists") or ([{"name": item["show"].get("name")}] if item.get("show") else [])
                     artist_name = ", ".join(artist.get("name") or "" for artist in artists) or "Unknown artist"
-                    api_logger.info(f"The current song from Spotify is: {song_name} by {artist_name}")
+                    CH.api_logger.info(f"The current song from Spotify is: {song_name} by {artist_name}")
                     return song_name, artist_name, song_id, None  # Return song name, artist name, song id and no error
                 else:
                     return None, None, None, None  # No song playing
@@ -17969,7 +17691,7 @@ async def get_spotify_current_song():
             else:
                 # Handle potential Spotify API errors with proper error messages
                 error_message = SPOTIFY_ERROR_MESSAGES.get(response.status, "Spotify gave me an unknown error. Try again in a moment.")
-                api_logger.error(f"Spotify API error: {response.status} - {error_message}")
+                CH.api_logger.error(f"Spotify API error: {response.status} - {error_message}")
                 return None, None, None, error_message
 
 # Function to get the current playing song
@@ -17978,20 +17700,20 @@ async def shazam_the_song():
         song_info = await shazam_song_info()
         if "error" in song_info:
             error_message = song_info["error"]
-            chat_logger.error(f"Trying to Shazam the audio I got an error: {error_message}")
+            CH.chat_logger.error(f"Trying to Shazam the audio I got an error: {error_message}")
             return error_message
         else:
             artist = song_info.get('artist', '')
             song = song_info.get('song', '')
             message = f"The current song is: {song} by {artist}"
-            chat_logger.info(message)
+            CH.chat_logger.info(message)
             return message
     except Exception as e:
-        api_logger.error(f"An error occurred while getting song info: {e}")
+        CH.api_logger.error(f"An error occurred while getting song info: {e}")
         return "Failed to get song information."
 
 async def shazam_song_info():
-    global stream_recording_file_global, raw_recording_file_global
+    pass
     try:
         # Test validity of GQL OAuth token
         if not await twitch_gql_token_valid():
@@ -18005,8 +17727,8 @@ async def shazam_song_info():
         raw_recording_file = os.path.join(working_dir, f"{random_file_name}.raw")
         outfile = os.path.join(working_dir, f"{random_file_name}.acc")
         # Assign filenames to global variables
-        stream_recording_file_global = stream_recording_file
-        raw_recording_file_global = raw_recording_file
+        CH.stream_recording_file_global = stream_recording_file
+        CH.raw_recording_file_global = raw_recording_file
         if not await record_stream(outfile):
             return {"error": "Stream is not available"}
         # Convert Stream Audio into Raw Format for Shazam
@@ -18021,12 +17743,12 @@ async def shazam_song_info():
             if "track" in matches.keys():
                 artist = matches["track"].get("subtitle", "")
                 song_title = matches["track"].get("title", "")
-                api_logger.info(f"Identified song: {song_title} by {artist}.")
+                CH.api_logger.info(f"Identified song: {song_title} by {artist}.")
                 return {"artist": artist, "song": song_title}
             else:
                 return {"error": "The current song can not be identified."}
     except Exception as e:
-        api_logger.error(f"An error occurred while getting song info: {e}")
+        CH.api_logger.error(f"An error occurred while getting song info: {e}")
         return {"error": "Failed to get song information."}
 
 async def twitch_gql_token_valid():
@@ -18052,14 +17774,14 @@ async def twitch_gql_token_valid():
         async with httpClientSession() as session:
             async with session.post(url, headers=headers, json=data, timeout=10) as response:
                 # Log the status code received
-                api_logger.info(f"Twitch GQL token validation response status code: {response.status}")
+                CH.api_logger.info(f"Twitch GQL token validation response status code: {response.status}")
                 if response.status == 200:
                     return True
                 else:
-                    api_logger.error(f"Twitch GQL token validation failed with status code: {response.status}")
+                    CH.api_logger.error(f"Twitch GQL token validation failed with status code: {response.status}")
                     return False
     except Exception as e:
-        api_logger.error(f"An error occurred while checking Twitch GQL token validity: {e}")
+        CH.api_logger.error(f"An error occurred while checking Twitch GQL token validity: {e}")
         return False
 
 async def shazam_detect_song(raw_audio_b64):
@@ -18079,19 +17801,19 @@ async def shazam_detect_song(raw_audio_b64):
                 if "x-ratelimit-requests-remaining" in response.headers:
                     requests_left = response.headers['x-ratelimit-requests-remaining']
                     # The count is tracked in website.api_counts (the old /var/www/api/shazam.txt path doesn't exist on the bot server, and the failed write threw away every result)
-                    api_logger.info(f"There are {requests_left} requests lefts for the song command.")
+                    CH.api_logger.info(f"There are {requests_left} requests lefts for the song command.")
                     try:
-                        async with await mysql_handler.get_connection(db_name="website") as connection:
+                        async with await CH.mysql_handler.get_connection(db_name="website") as connection:
                             async with connection.cursor(DictCursor) as cursor:
                                 await cursor.execute("UPDATE api_counts SET count=%s WHERE type=%s", (requests_left, "shazam"))
                                 await connection.commit()
                     except Exception as count_err:
-                        api_logger.error(f"Could not save the Shazam request count: {count_err}")
+                        CH.api_logger.error(f"Could not save the Shazam request count: {count_err}")
                     if int(requests_left) == 0:
                         return {"error": "Sorry, no more requests for song info are available for the rest of the month. Requests reset each month on the 23rd."}
                 return await response.json()
     except Exception as e:
-        api_logger.error(f"An error occurred while detecting song: {e}")
+        CH.api_logger.error(f"An error occurred while detecting song: {e}")
         return {}
 
 async def convert_to_raw_audio(in_file, out_file):
@@ -18105,7 +17827,7 @@ async def convert_to_raw_audio(in_file, out_file):
         returncode = await proc.wait()
         return returncode == 0
     except Exception as e:
-        api_logger.error(f"An error occurred while converting audio: {e}")
+        CH.api_logger.error(f"An error occurred while converting audio: {e}")
         return False
 
 # Function to look up a video's info with yt-dlp (blocking, so callers run it with asyncio.to_thread)
@@ -18118,7 +17840,7 @@ def record_stream_blocking(outfile):
     session = Streamlink()
     session.set_option("http-headers", {"Authorization": f"OAuth {TWITCH_GQL}"})
     session.set_option("stream-timeout", 20)
-    streams = session.streams(f"https://twitch.tv/{CHANNEL_NAME}")
+    streams = session.streams(f"https://twitch.tv/{CH.CHANNEL_NAME}")
     if len(streams) == 0 or "worst" not in streams.keys():
         return False
     fd = streams["worst"].open()
@@ -18140,23 +17862,23 @@ async def record_stream(outfile):
     try:
         return await asyncio_wait_for(asyncio.to_thread(record_stream_blocking, outfile), timeout=30)
     except asyncioTimeoutError:
-        api_logger.error(f"Recording the stream timed out after 30 seconds")
+        CH.api_logger.error(f"Recording the stream timed out after 30 seconds")
         return False
     except Exception as e:
-        api_logger.error(f"An error occurred while recording stream: {e}")
+        CH.api_logger.error(f"An error occurred while recording stream: {e}")
         return False
 
 async def delete_recorded_files():
-    global stream_recording_file_global, raw_recording_file_global
+    pass
     try:
-        if stream_recording_file_global:
-            os.remove(stream_recording_file_global)
-        if raw_recording_file_global:
-            os.remove(raw_recording_file_global)
-        stream_recording_file_global = None
-        raw_recording_file_global = None
+        if CH.stream_recording_file_global:
+            os.remove(CH.stream_recording_file_global)
+        if CH.raw_recording_file_global:
+            os.remove(CH.raw_recording_file_global)
+        CH.stream_recording_file_global = None
+        CH.raw_recording_file_global = None
     except Exception as e:
-        api_logger.error(f"An error occurred while deleting recorded files: {e}")
+        CH.api_logger.error(f"An error occurred while deleting recorded files: {e}")
 
 # Function to parse Twitch poll EventSub payloads
 def parse_twitch_poll_event(event_data):
@@ -18241,7 +17963,7 @@ async def save_poll_results(cursor, connection, poll_id, poll_title, choices, st
 
 # Function for POLLS
 async def handel_twitch_poll(event=None, poll_title=None, half_time=None, message=None):
-    global poll_half_message_routine
+    pass
     if event in ("poll.begin", "poll.start"):
         if message:
             await send_chat_message(message)
@@ -18259,16 +17981,16 @@ async def handel_twitch_poll(event=None, poll_title=None, half_time=None, messag
         else:
             time_left = f"{seconds} seconds"
         half_way_message = f"The poll '{poll_title}' is halfway through! You have {time_left} left to cast your vote."
-        if poll_half_message_routine is not None:
+        if CH.poll_half_message_routine is not None:
             try:
-                poll_half_message_routine.cancel()
+                CH.poll_half_message_routine.cancel()
             except Exception:
                 pass
-            poll_half_message_routine = None
+            CH.poll_half_message_routine = None
         @routines.routine(delta=timedelta(seconds=half_seconds), iterations=1, wait_first=True)
         async def handel_twitch_poll_half_message():
             await send_chat_message(half_way_message)
-        poll_half_message_routine = handel_twitch_poll_half_message
+        CH.poll_half_message_routine = handel_twitch_poll_half_message
         handel_twitch_poll_half_message.start()
     elif event == "poll.progress":
         if message:
@@ -18276,18 +17998,18 @@ async def handel_twitch_poll(event=None, poll_title=None, half_time=None, messag
     elif event == "poll.end":
         if message:
             await send_chat_message(message)
-        if poll_half_message_routine is not None:
+        if CH.poll_half_message_routine is not None:
             try:
-                poll_half_message_routine.cancel()
+                CH.poll_half_message_routine.cancel()
             except Exception:
                 pass
-            poll_half_message_routine = None
+            CH.poll_half_message_routine = None
 
 # Function for RAIDS
 async def process_raid_event(from_broadcaster_id, from_broadcaster_name, viewer_count):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             # Check existing raid data
             await cursor.execute('SELECT raid_count, viewers FROM raid_data WHERE raider_id = %s', (from_broadcaster_id,))
@@ -18337,7 +18059,7 @@ async def process_raid_event(from_broadcaster_id, from_broadcaster_name, viewer_
                 )
                 await connection.commit()
             except Exception as e:
-                twitch_logger.error(f"Failed to write raid analytics to analytic_raids for channel {CHANNEL_NAME}: {e}")
+                CH.twitch_logger.error(f"Failed to write raid analytics to analytic_raids for channel {CH.CHANNEL_NAME}: {e}")
             # Send raid notification to Twitch Chat, and Websocket
             create_task(websocket_notice(event="TWITCH_RAID", user=from_broadcaster_name, raid_viewers=viewer_count))
             safe_create_task(pet_try_event_trigger("raid", from_broadcaster_name))
@@ -18367,7 +18089,7 @@ async def process_raid_event(from_broadcaster_id, from_broadcaster_name, viewer_
                     alert_message = alert_message.replace("(pronouns.they)", p_subject)
                     alert_message = alert_message.replace("(pronouns.them)", p_object)
                 except Exception as e:
-                    event_logger.error(f"Error processing (pronouns) in raid alert: {e}")
+                    CH.event_logger.error(f"Error processing (pronouns) in raid alert: {e}")
                     alert_message = alert_message.replace("(pronouns)", "they/them")
                     alert_message = alert_message.replace("(pronouns.they)", "they")
                     alert_message = alert_message.replace("(pronouns.them)", "them")
@@ -18381,13 +18103,13 @@ async def process_raid_event(from_broadcaster_id, from_broadcaster_name, viewer_
                 await add_shoutout(user_to_shoutout, user_id, is_automated=True, shoutout_message=shoutout_message, source="raid")
             marker_description = f"New Raid from {from_broadcaster_name}"
             if await make_stream_marker(marker_description):
-                twitch_logger.info(f"A stream marker was created: {marker_description}.")
+                CH.twitch_logger.info(f"A stream marker was created: {marker_description}.")
             else:
-                twitch_logger.info("Failed to create a stream marker.")
+                CH.twitch_logger.info("Failed to create a stream marker.")
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Raid",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
                 create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
             # Fire-and-forget: auto-snooze next ad if within window (does not use this raid DB connection)
             create_task(maybe_snooze_ad_for_raid(from_broadcaster_name, viewer_count))
@@ -18399,7 +18121,7 @@ async def process_raid_event(from_broadcaster_id, from_broadcaster_name, viewer_
 async def process_cheer_event(user_id, user_name, bits):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT alert_message FROM twitch_chat_alerts WHERE alert_type = %s", ("cheer_alert",))
             result = await cursor.fetchone()
@@ -18441,7 +18163,7 @@ async def process_cheer_event(user_id, user_name, bits):
                     alert_message = alert_message.replace("(pronouns.they)", p_subject)
                     alert_message = alert_message.replace("(pronouns.them)", p_object)
                 except Exception as e:
-                    event_logger.error(f"Error processing (pronouns) in cheer alert: {e}")
+                    CH.event_logger.error(f"Error processing (pronouns) in cheer alert: {e}")
                     alert_message = alert_message.replace("(pronouns)", "they/them")
                     alert_message = alert_message.replace("(pronouns.they)", "they")
                     alert_message = alert_message.replace("(pronouns.them)", "them")
@@ -18484,19 +18206,19 @@ async def process_cheer_event(user_id, user_name, bits):
             if subathon_state and not subathon_state["paused"]:  # If subathon is running
                 cheer_add_time = await get_subathon_add_minutes('cheer_add')
                 if cheer_add_time > 0:
-                    await addtime_subathon(CHANNEL_NAME, cheer_add_time)  # Call to add time based on cheers
+                    await addtime_subathon(CH.CHANNEL_NAME, cheer_add_time)  # Call to add time based on cheers
             # Send cheer notification to Twitch Chat, and Websocket
             create_task(websocket_notice(event="TWITCH_CHEER", user=user_name, cheer_amount=bits))
             safe_create_task(pet_try_event_trigger("cheer", user_name))
             marker_description = f"New Cheer from {user_name}"
             if await make_stream_marker(marker_description):
-                twitch_logger.info(f"A stream marker was created: {marker_description}.")
+                CH.twitch_logger.info(f"A stream marker was created: {marker_description}.")
             else:
-                twitch_logger.info("Failed to create a stream marker.")
+                CH.twitch_logger.info("Failed to create a stream marker.")
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Cheer",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
                 create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
     finally:
         if connection:
@@ -18509,35 +18231,35 @@ async def process_subscription_event(user_id, user_name, sub_plan, event_months,
     send_shoutout = False
     shoutout_message = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
-            event_logger.info(f"Processing subscription event for user_id: {user_id}, user_name: {user_name}")
+            CH.event_logger.info(f"Processing subscription event for user_id: {user_id}, user_name: {user_name}")
             await cursor.execute('SELECT sub_plan, months FROM subscription_data WHERE user_id = %s', (user_id,))
             existing_subscription = await cursor.fetchone()
-            event_logger.debug(f"Existing subscription: {existing_subscription}")
+            CH.event_logger.debug(f"Existing subscription: {existing_subscription}")
             if existing_subscription:
                 existing_sub_plan, db_months = existing_subscription["sub_plan"], existing_subscription["months"]
                 # Twitch sends the cumulative month count, so keep the larger number instead of adding (5 stored + a 6-month resub is 6, not 11)
                 new_months = max(int(db_months or 0), int(event_months or 0))
                 if existing_sub_plan != sub_plan:
                     await cursor.execute('UPDATE subscription_data SET sub_plan = %s, months = %s WHERE user_id = %s', (sub_plan, new_months, user_id))
-                    event_logger.info(f"Updated subscription plan for user_id: {user_id} to {sub_plan} with {new_months} months")
+                    CH.event_logger.info(f"Updated subscription plan for user_id: {user_id} to {sub_plan} with {new_months} months")
                 else:
                     await cursor.execute('UPDATE subscription_data SET months = %s WHERE user_id = %s', (new_months, user_id))
-                    event_logger.info(f"Updated subscription months for user_id: {user_id} to {new_months} months")
+                    CH.event_logger.info(f"Updated subscription months for user_id: {user_id} to {new_months} months")
             else:
                 await cursor.execute('INSERT INTO subscription_data (user_id, user_name, sub_plan, months) VALUES (%s, %s, %s, %s)', (user_id, user_name, sub_plan, event_months))
-                event_logger.info(f"Inserted new subscription for user_id: {user_id}, sub_plan: {sub_plan}, months: {event_months}")
+                CH.event_logger.info(f"Inserted new subscription for user_id: {user_id}, sub_plan: {sub_plan}, months: {event_months}")
             # Insert stream credits data
             await cursor.execute('INSERT INTO stream_credits (username, event, data) VALUES (%s, %s, %s)', (user_name, "subscriptions", f"{sub_plan} - {event_months} months"))
-            event_logger.debug(f"Inserted stream credits for user_name: {user_name}")
+            CH.event_logger.debug(f"Inserted stream credits for user_name: {user_name}")
             # Retrieve bot settings
             settings = await get_point_settings()
             points_excluded = await is_points_excluded(user_name, settings)  # manual list + known bots get no points
             subscriber_points = int(settings.get('subscriber_points', 0))
             subscriber_multiplier = int(settings.get('subscriber_multiplier', 1))
             subscriber_points *= subscriber_multiplier
-            event_logger.debug(f"Subscriber points after multiplier: {subscriber_points}")
+            CH.event_logger.debug(f"Subscriber points after multiplier: {subscriber_points}")
             # Fetch and update user points
             await cursor.execute("SELECT points FROM bot_points WHERE user_id = %s", (user_id,))
             result = await cursor.fetchone()
@@ -18547,19 +18269,19 @@ async def process_subscription_event(user_id, user_name, sub_plan, event_months,
                 pass
             elif result:
                 await cursor.execute("UPDATE bot_points SET points = %s WHERE user_id = %s", (new_points, user_id))
-                event_logger.info(f"Updated points for user_id: {user_id} to {new_points}")
+                CH.event_logger.info(f"Updated points for user_id: {user_id} to {new_points}")
             else:
                 await cursor.execute("INSERT INTO bot_points (user_id, user_name, points) VALUES (%s, %s, %s)", (user_id, user_name, new_points))
-                event_logger.info(f"Inserted new bot points for user_id: {user_id} with {new_points} points")
+                CH.event_logger.info(f"Inserted new bot points for user_id: {user_id} with {new_points} points")
             await connection.commit()
-            event_logger.info("Database changes committed successfully")
+            CH.event_logger.info("Database changes committed successfully")
             # Add time to subathon based on sub_plan
             subathon_state = await get_subathon_state()
             if subathon_state and not subathon_state["paused"]:  # If subathon is running
                 sub_add_column = {'Tier 1': 'sub_add_1', 'Tier 2': 'sub_add_2', 'Tier 3': 'sub_add_3'}.get(sub_plan)
                 sub_add_time = await get_subathon_add_minutes(sub_add_column) if sub_add_column else 0
                 if sub_add_time > 0:
-                    await addtime_subathon(CHANNEL_NAME, sub_add_time)  # Call to add time based on subscriptions
+                    await addtime_subathon(CH.CHANNEL_NAME, sub_add_time)  # Call to add time based on subscriptions
             # Send notification messages (skip for upgrades since they send their own message)
             # Upgrades send their own chat line, so they skip the alert but still need these set for the code below
             alert_message = ""
@@ -18585,7 +18307,7 @@ async def process_subscription_event(user_id, user_name, sub_plan, event_months,
                         alert_message = alert_message.replace("(pronouns.they)", p_subject)
                         alert_message = alert_message.replace("(pronouns.them)", p_object)
                     except Exception as e:
-                        event_logger.error(f"Error processing (pronouns) in subscription alert: {e}")
+                        CH.event_logger.error(f"Error processing (pronouns) in subscription alert: {e}")
                         alert_message = alert_message.replace("(pronouns)", "they/them")
                         alert_message = alert_message.replace("(pronouns.they)", "they")
                         alert_message = alert_message.replace("(pronouns.them)", "them")
@@ -18595,10 +18317,10 @@ async def process_subscription_event(user_id, user_name, sub_plan, event_months,
                     )
             try:
                 create_task(websocket_notice(event="TWITCH_SUB", user=user_name, sub_tier=sub_plan, sub_months=event_months))
-                event_logger.info("Sent WebSocket notice")
+                CH.event_logger.info("Sent WebSocket notice")
                 safe_create_task(pet_try_event_trigger("sub", user_name))
             except Exception as e:
-                event_logger.error(f"Failed to send WebSocket notice: {e}")
+                CH.event_logger.error(f"Failed to send WebSocket notice: {e}")
             try:
                 if not is_upgrade and alert_message.strip():
                     await send_chat_message(alert_message)
@@ -18606,18 +18328,18 @@ async def process_subscription_event(user_id, user_name, sub_plan, event_months,
                     await add_shoutout(user_name, user_id, is_automated=True, shoutout_message=shoutout_message, source="subscription")
                 marker_description = f"New Subscription from {user_name}"
                 if await make_stream_marker(marker_description):
-                    twitch_logger.info(f"A stream marker was created: {marker_description}.")
+                    CH.twitch_logger.info(f"A stream marker was created: {marker_description}.")
                 else:
-                    twitch_logger.info("Failed to create a stream marker.")
+                    CH.twitch_logger.info("Failed to create a stream marker.")
             except Exception as e:
-                event_logger.error(f"Failed to send message to channel {CHANNEL_NAME}: {e}")
+                CH.event_logger.error(f"Failed to send message to channel {CH.CHANNEL_NAME}: {e}")
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Subscription",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
                 create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
     except Exception as e:
-        event_logger.error(f"Error processing subscription event for user {user_name} ({user_id}): {e}")
+        CH.event_logger.error(f"Error processing subscription event for user {user_name} ({user_id}): {e}")
     finally:
         if connection:
             await connection.release()
@@ -18629,35 +18351,35 @@ async def process_subscription_message_event(user_id, user_name, sub_plan, event
     send_shoutout = False
     shoutout_message = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
-            event_logger.info(f"Processing subscription message event for user_id: {user_id}, user_name: {user_name}")
+            CH.event_logger.info(f"Processing subscription message event for user_id: {user_id}, user_name: {user_name}")
             await cursor.execute('SELECT sub_plan, months FROM subscription_data WHERE user_id = %s', (user_id,))
             existing_subscription = await cursor.fetchone()
-            event_logger.debug(f"Existing subscription: {existing_subscription}")
+            CH.event_logger.debug(f"Existing subscription: {existing_subscription}")
             if existing_subscription:
                 existing_sub_plan, db_months = existing_subscription["sub_plan"], existing_subscription["months"]
                 # Twitch sends the cumulative month count, so keep the larger number instead of adding (5 stored + a 6-month resub is 6, not 11)
                 new_months = max(int(db_months or 0), int(event_months or 0))
                 if existing_sub_plan != sub_plan:
                     await cursor.execute('UPDATE subscription_data SET sub_plan = %s, months = %s WHERE user_id = %s', (sub_plan, new_months, user_id))
-                    event_logger.info(f"Updated subscription plan for user_id: {user_id} to {sub_plan} with {new_months} months")
+                    CH.event_logger.info(f"Updated subscription plan for user_id: {user_id} to {sub_plan} with {new_months} months")
                 else:
                     await cursor.execute('UPDATE subscription_data SET months = %s WHERE user_id = %s', (new_months, user_id))
-                    event_logger.info(f"Updated subscription months for user_id: {user_id} to {new_months} months")
+                    CH.event_logger.info(f"Updated subscription months for user_id: {user_id} to {new_months} months")
             else:
                 await cursor.execute('INSERT INTO subscription_data (user_id, user_name, sub_plan, months) VALUES (%s, %s, %s, %s)', (user_id, user_name, sub_plan, event_months))
-                event_logger.info(f"Inserted new subscription for user_id: {user_id}, sub_plan: {sub_plan}, months: {event_months}")
+                CH.event_logger.info(f"Inserted new subscription for user_id: {user_id}, sub_plan: {sub_plan}, months: {event_months}")
             # Insert stream credits data
             await cursor.execute('INSERT INTO stream_credits (username, event, data) VALUES (%s, %s, %s)', (user_name, "subscriptions", f"{sub_plan} - {event_months} months"))
-            event_logger.debug(f"Inserted stream credits for user_name: {user_name}")
+            CH.event_logger.debug(f"Inserted stream credits for user_name: {user_name}")
             # Retrieve bot settings
             settings = await get_point_settings()
             points_excluded = await is_points_excluded(user_name, settings)  # manual list + known bots get no points
             subscriber_points = int(settings.get('subscriber_points', 0))
             subscriber_multiplier = int(settings.get('subscriber_multiplier', 1))
             subscriber_points *= subscriber_multiplier
-            event_logger.debug(f"Subscriber points after multiplier: {subscriber_points}")
+            CH.event_logger.debug(f"Subscriber points after multiplier: {subscriber_points}")
             # Fetch and update user points
             await cursor.execute("SELECT points FROM bot_points WHERE user_id = %s", (user_id,))
             result = await cursor.fetchone()
@@ -18667,19 +18389,19 @@ async def process_subscription_message_event(user_id, user_name, sub_plan, event
                 pass
             elif result:
                 await cursor.execute("UPDATE bot_points SET points = %s WHERE user_id = %s", (new_points, user_id))
-                event_logger.info(f"Updated points for user_id: {user_id} to {new_points}")
+                CH.event_logger.info(f"Updated points for user_id: {user_id} to {new_points}")
             else:
                 await cursor.execute("INSERT INTO bot_points (user_id, user_name, points) VALUES (%s, %s, %s)", (user_id, user_name, new_points))
-                event_logger.info(f"Inserted new bot points for user_id: {user_id} with {new_points} points")
+                CH.event_logger.info(f"Inserted new bot points for user_id: {user_id} with {new_points} points")
             await connection.commit()
-            event_logger.info("Database changes committed successfully")
+            CH.event_logger.info("Database changes committed successfully")
             # Add time to subathon based on sub_plan
             subathon_state = await get_subathon_state()
             if subathon_state and not subathon_state["paused"]:  # If subathon is running
                 sub_add_column = {'Tier 1': 'sub_add_1', 'Tier 2': 'sub_add_2', 'Tier 3': 'sub_add_3'}.get(sub_plan)
                 sub_add_time = await get_subathon_add_minutes(sub_add_column) if sub_add_column else 0
                 if sub_add_time > 0:
-                    await addtime_subathon(CHANNEL_NAME, sub_add_time)  # Call to add time based on subscriptions
+                    await addtime_subathon(CH.CHANNEL_NAME, sub_add_time)  # Call to add time based on subscriptions
             # Send notification messages (skip for upgrades since they send their own message)
             # Upgrades send their own chat line, so they skip the alert but still need these set for the code below
             alert_message = ""
@@ -18705,7 +18427,7 @@ async def process_subscription_message_event(user_id, user_name, sub_plan, event
                         alert_message = alert_message.replace("(pronouns.they)", p_subject)
                         alert_message = alert_message.replace("(pronouns.them)", p_object)
                     except Exception as e:
-                        event_logger.error(f"Error processing (pronouns) in subscription message alert: {e}")
+                        CH.event_logger.error(f"Error processing (pronouns) in subscription message alert: {e}")
                         alert_message = alert_message.replace("(pronouns)", "they/them")
                         alert_message = alert_message.replace("(pronouns.they)", "they")
                         alert_message = alert_message.replace("(pronouns.them)", "them")
@@ -18715,10 +18437,10 @@ async def process_subscription_message_event(user_id, user_name, sub_plan, event
                     )
             try:
                 create_task(websocket_notice(event="TWITCH_SUB", user=user_name, sub_tier=sub_plan, sub_months=event_months))
-                event_logger.info("Sent WebSocket notice")
+                CH.event_logger.info("Sent WebSocket notice")
                 safe_create_task(pet_try_event_trigger("sub", user_name))
             except Exception as e:
-                event_logger.error(f"Failed to send WebSocket notice: {e}")
+                CH.event_logger.error(f"Failed to send WebSocket notice: {e}")
             try:
                 if not is_upgrade and alert_message.strip():
                     await send_chat_message(alert_message)
@@ -18726,18 +18448,18 @@ async def process_subscription_message_event(user_id, user_name, sub_plan, event
                     await add_shoutout(user_name, user_id, is_automated=True, shoutout_message=shoutout_message, source="subscription")
                 marker_description = f"New Subscription from {user_name}"
                 if await make_stream_marker(marker_description):
-                    twitch_logger.info(f"A stream marker was created: {marker_description}.")
+                    CH.twitch_logger.info(f"A stream marker was created: {marker_description}.")
                 else:
-                    twitch_logger.info("Failed to create a stream marker.")
+                    CH.twitch_logger.info("Failed to create a stream marker.")
             except Exception as e:
-                event_logger.error(f"Failed to send message to channel {CHANNEL_NAME}: {e}")
+                CH.event_logger.error(f"Failed to send message to channel {CH.CHANNEL_NAME}: {e}")
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Subscription",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
                 create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
     except Exception as e:
-        event_logger.error(f"Error processing subscription message event for user {user_name} ({user_id}): {e}")
+        CH.event_logger.error(f"Error processing subscription message event for user {user_name} ({user_id}): {e}")
     finally:
         if connection:
             await connection.release()
@@ -18746,7 +18468,7 @@ async def process_subscription_message_event(user_id, user_name, sub_plan, event
 async def process_giftsub_event(gifter_user_name, givent_sub_plan, number_gifts, anonymous, total_gifted, skip_alert=False):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute('INSERT INTO stream_credits (username, event, data) VALUES (%s, %s, %s)', (gifter_user_name, "Gift Subscriptions", f"{number_gifts} - GIFT SUBSCRIPTIONS"))
             await connection.commit()
@@ -18781,7 +18503,7 @@ async def process_giftsub_event(gifter_user_name, givent_sub_plan, number_gifts,
                             alert_message = alert_message.replace("(pronouns.they)", "they")
                             alert_message = alert_message.replace("(pronouns.them)", "them")
                     except Exception as e:
-                        event_logger.error(f"Error processing (pronouns) in gift sub alert: {e}")
+                        CH.event_logger.error(f"Error processing (pronouns) in gift sub alert: {e}")
                         alert_message = alert_message.replace("(pronouns)", "they/them")
                         alert_message = alert_message.replace("(pronouns.they)", "they")
                         alert_message = alert_message.replace("(pronouns.them)", "them")
@@ -18792,13 +18514,13 @@ async def process_giftsub_event(gifter_user_name, givent_sub_plan, number_gifts,
                 await send_chat_message(alert_message)
                 marker_description = f"New Gift Subs from {giftsubfrom}"
                 if await make_stream_marker(marker_description):
-                    twitch_logger.info(f"A stream marker was created: {marker_description}.")
+                    CH.twitch_logger.info(f"A stream marker was created: {marker_description}.")
                 else:
-                    twitch_logger.info("Failed to create a stream marker.")
+                    CH.twitch_logger.info("Failed to create a stream marker.")
                 await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Gift Subscription",))
                 result = await cursor.fetchone()
                 if result and result.get("sound_mapping"):
-                    sound_file = result.get("sound_mapping") if MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                    sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
                     create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
                 # Specter Alerts overlay + Discord - variant matcher tiers by gift count
                 create_task(websocket_notice(event="TWITCH_GIFT_SUB", additional_data={
@@ -18816,7 +18538,7 @@ async def process_giftsub_event(gifter_user_name, givent_sub_plan, number_gifts,
 async def process_followers_event(user_id, user_name):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         time_now = time_right_now()
         followed_at = time_now.strftime("%Y-%m-%d %H:%M:%S")
         async with connection.cursor(DictCursor) as cursor:
@@ -18872,7 +18594,7 @@ async def process_followers_event(user_id, user_name):
                     alert_message = alert_message.replace("(pronouns.they)", p_subject)
                     alert_message = alert_message.replace("(pronouns.them)", p_object)
                 except Exception as e:
-                    event_logger.error(f"Error processing (pronouns) in follow alert: {e}")
+                    CH.event_logger.error(f"Error processing (pronouns) in follow alert: {e}")
                     alert_message = alert_message.replace("(pronouns)", "they/them")
                     alert_message = alert_message.replace("(pronouns.they)", "they")
                     alert_message = alert_message.replace("(pronouns.them)", "them")
@@ -18888,13 +18610,13 @@ async def process_followers_event(user_id, user_name):
             safe_create_task(pet_try_event_trigger("follow", user_name))
             marker_description = f"New Twitch Follower: {user_name}"
             if await make_stream_marker(marker_description):
-                twitch_logger.info(f"A stream marker was created: {marker_description}.")
+                CH.twitch_logger.info(f"A stream marker was created: {marker_description}.")
             else:
-                twitch_logger.info("Failed to create a stream marker.")
+                CH.twitch_logger.info("Failed to create a stream marker.")
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Follow",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
                 create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
     finally:
         if connection:
@@ -18905,17 +18627,17 @@ async def ban_user(username, user_id, use_streamer=False):
     # Connect to the database
     connection = None
     try:
-        connection = await mysql_handler.get_connection(db_name="website")
+        connection = await CH.mysql_handler.get_connection(db_name="website")
         async with connection.cursor(DictCursor) as cursor:
             # Determine which user ID to use for the API request
-            api_user_id = CHANNEL_ID if use_streamer else "971436498"
+            api_user_id = CH.CHANNEL_ID if use_streamer else "971436498"
             # Fetch settings from the twitch_bot_access table
             await cursor.execute("SELECT twitch_access_token FROM twitch_bot_access WHERE twitch_user_id = %s LIMIT 1", (api_user_id,))
             result = await cursor.fetchone()
             # Use the token from the database if found, otherwise default to CHANNEL_AUTH
-            api_user_auth = result.get('twitch_access_token') if result else CHANNEL_AUTH
+            api_user_auth = result.get('twitch_access_token') if result else CH.CHANNEL_AUTH
             # Construct the ban URL using the selected API user
-            ban_url = f"https://api.twitch.tv/helix/moderation/bans?broadcaster_id={CHANNEL_ID}&moderator_id={api_user_id}"
+            ban_url = f"https://api.twitch.tv/helix/moderation/bans?broadcaster_id={CH.CHANNEL_ID}&moderator_id={api_user_id}"
             headers = {
                 "Client-ID": CLIENT_ID,
                 "Authorization": f"Bearer {api_user_auth}",
@@ -18931,10 +18653,10 @@ async def ban_user(username, user_id, use_streamer=False):
             async with httpClientSession() as session:
                 async with session.post(ban_url, headers=headers, json=data) as response:
                     if response.status == 200:
-                        twitch_logger.info(f"{username} has been banned for sending a spam message in chat.")
+                        CH.twitch_logger.info(f"{username} has been banned for sending a spam message in chat.")
                     else:
                         error_text = await response.text()
-                        twitch_logger.error(f"Failed to ban user: {username}. Status Code: {response.status}, Response: {error_text}")
+                        CH.twitch_logger.error(f"Failed to ban user: {username}. Status Code: {response.status}, Response: {error_text}")
     finally:
         if connection:
             await connection.release()
@@ -18946,29 +18668,29 @@ async def delete_chat_message(message_id):
     attempts = []
     connection = None
     try:
-        connection = await mysql_handler.get_connection(db_name="website")
+        connection = await CH.mysql_handler.get_connection(db_name="website")
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT twitch_access_token FROM twitch_bot_access WHERE twitch_user_id = %s LIMIT 1", ("971436498",))
             result = await cursor.fetchone()
             if result and result.get('twitch_access_token'):
                 attempts.append(("971436498", result.get('twitch_access_token')))
     except Exception as e:
-        twitch_logger.error(f"Could not load the bot token to delete a chat message: {e}")
+        CH.twitch_logger.error(f"Could not load the bot token to delete a chat message: {e}")
     finally:
         if connection:
             await connection.release()
-    attempts.append((CHANNEL_ID, CHANNEL_AUTH))
+    attempts.append((CH.CHANNEL_ID, CH.CHANNEL_AUTH))
     delete_url = "https://api.twitch.tv/helix/moderation/chat"
     async with httpClientSession() as session:
         for moderator_id, token in attempts:
             headers = {"Client-ID": CLIENT_ID, "Authorization": f"Bearer {token}"}
-            params = {"broadcaster_id": CHANNEL_ID, "moderator_id": moderator_id, "message_id": message_id}
+            params = {"broadcaster_id": CH.CHANNEL_ID, "moderator_id": moderator_id, "message_id": message_id}
             async with session.delete(delete_url, headers=headers, params=params) as response:
                 if response.status == 204:
-                    twitch_logger.info(f"Deleted chat message {message_id}")
+                    CH.twitch_logger.info(f"Deleted chat message {message_id}")
                     return True
                 error_text = await response.text()
-                twitch_logger.error(f"Failed to delete chat message {message_id} as {moderator_id}. Status Code: {response.status}, Response: {error_text}")
+                CH.twitch_logger.error(f"Failed to delete chat message {message_id} as {moderator_id}. Status Code: {response.status}, Response: {error_text}")
                 # Only a token/scope problem is worth retrying with the streamer's token
                 if response.status not in (401, 403):
                     return False
@@ -18980,13 +18702,13 @@ async def protection_setting_enabled(column):
         return False
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute(f"SELECT {column} FROM protection LIMIT 1")
             row = await cursor.fetchone()
             return bool(row) and row.get(column) == 'True'
     except Exception as e:
-        twitch_logger.error(f"Could not read protection setting {column}: {e}")
+        CH.twitch_logger.error(f"Could not read protection setting {column}: {e}")
         return False
     finally:
         if connection:
@@ -18996,12 +18718,12 @@ async def protection_setting_enabled(column):
 async def deny_automod_message(msg_id, use_streamer=False):
     connection = None
     try:
-        connection = await mysql_handler.get_connection(db_name="website")
+        connection = await CH.mysql_handler.get_connection(db_name="website")
         async with connection.cursor(DictCursor) as cursor:
-            api_user_id = CHANNEL_ID if use_streamer else "971436498"
+            api_user_id = CH.CHANNEL_ID if use_streamer else "971436498"
             await cursor.execute("SELECT twitch_access_token FROM twitch_bot_access WHERE twitch_user_id = %s LIMIT 1", (api_user_id,))
             result = await cursor.fetchone()
-            api_user_auth = result.get('twitch_access_token') if result else CHANNEL_AUTH
+            api_user_auth = result.get('twitch_access_token') if result else CH.CHANNEL_AUTH
             headers = {
                 "Client-ID": CLIENT_ID,
                 "Authorization": f"Bearer {api_user_auth}",
@@ -19011,12 +18733,12 @@ async def deny_automod_message(msg_id, use_streamer=False):
             async with httpClientSession() as session:
                 async with session.post("https://api.twitch.tv/helix/moderation/automod/message", headers=headers, json=body) as response:
                     if response.status == 204:
-                        twitch_logger.info(f"Denied AutoMod-held message {msg_id}.")
+                        CH.twitch_logger.info(f"Denied AutoMod-held message {msg_id}.")
                     else:
                         error_text = await response.text()
-                        twitch_logger.error(f"Failed to deny AutoMod-held message {msg_id}. Status Code: {response.status}, Response: {error_text}")
+                        CH.twitch_logger.error(f"Failed to deny AutoMod-held message {msg_id}. Status Code: {response.status}, Response: {error_text}")
     except Exception as e:
-        twitch_logger.error(f"Error denying AutoMod-held message {msg_id}: {e}")
+        CH.twitch_logger.error(f"Error denying AutoMod-held message {msg_id}: {e}")
     finally:
         if connection:
             await connection.release()
@@ -19053,7 +18775,7 @@ async def websocket_notice(
 ):
     # Fan-out to custom channel modules (handle_stream_online, handle_twitch_channelpoints, bingo, etc.)
     if not _http_only:
-        _mod_kwargs = {'broadcaster_id': CHANNEL_ID, 'send_sound': websocket_notice}
+        _mod_kwargs = {'broadcaster_id': CH.CHANNEL_ID, 'send_sound': websocket_notice}
         for _k, _v in [
             ('user', user), ('death', death), ('game', game),
             ('weather', weather), ('cheer_amount', cheer_amount),
@@ -19066,7 +18788,7 @@ async def websocket_notice(
         if additional_data and isinstance(additional_data, dict):
             _mod_kwargs.update(additional_data)
         if interceptable:
-            module_handled = await dispatch_module_event(event.lower(), **_mod_kwargs) if _channel_modules else False
+            module_handled = await dispatch_module_event(event.lower(), **_mod_kwargs) if CH._channel_modules else False
             safe_create_task(websocket_notice(
                 event, user=user, death=death, game=game, weather=weather,
                 cheer_amount=cheer_amount, sub_tier=sub_tier, sub_months=sub_months,
@@ -19075,14 +18797,14 @@ async def websocket_notice(
                 _http_only=True,
             ))
             return module_handled
-        if _channel_modules:
+        if CH._channel_modules:
             safe_create_task(dispatch_module_event(event.lower(), **_mod_kwargs))
     # Outbound notices use HTTP /notify (not our Socket.IO SID); log if registration is down
     if not is_websocket_connected():
-        websocket_logger.warning(f"[WS NOTICE] Bot Specter WS not registered — still sending HTTP notify for '{event}'")
+        CH.websocket_logger.warning(f"[WS NOTICE] Bot Specter WS not registered — still sending HTTP notify for '{event}'")
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             async with httpClientSession() as session:
                 params = {
@@ -19096,13 +18818,13 @@ async def websocket_notice(
                         if _stem and _stem not in _walkon_stems:
                             _walkon_stems.append(_stem)
                     walkon_resolved = False
-                    if MEDIA_MIGRATED:
+                    if CH.MEDIA_MIGRATED:
                         # Unified library: prefer the walkons table (user_id → media_file). If no row, fall back to the conventional {login}.mp3/.mp4 in /var/www/media/{channel}/ (and then the legacy walkons dir). Without a real file we must NOT emit WALKON — overlays would get channel/user undefined and try to play a broken URL.
                         walkon_media_file = None
                         walkon_mode = 'sound'
                         if user_id:
                             try:
-                                async with await mysql_handler.get_connection() as walkon_conn:
+                                async with await CH.mysql_handler.get_connection() as walkon_conn:
                                     async with walkon_conn.cursor(DictCursor) as walkon_cur:
                                         await walkon_cur.execute(
                                             "SELECT media_file, mode FROM walkons WHERE twitch_user_id = %s LIMIT 1",
@@ -19113,46 +18835,46 @@ async def websocket_notice(
                                             walkon_media_file = walkon_row['media_file']
                                             walkon_mode = walkon_row.get('mode') or 'sound'
                             except Exception as e:
-                                websocket_logger.error(f"WALKON lookup failed for user_id {user_id}: {e}")
+                                CH.websocket_logger.error(f"WALKON lookup failed for user_id {user_id}: {e}")
                         if not walkon_media_file:
                             for _stem in _walkon_stems:
                                 for ext in ['.mp3', '.mp4']:
-                                    media_url = f"https://media.botofthespecter.com/{CHANNEL_NAME}/{quote(_stem)}{ext}"
+                                    media_url = f"https://media.botofthespecter.com/{CH.CHANNEL_NAME}/{quote(_stem)}{ext}"
                                     try:
                                         if await http_public_file_exists(media_url, session):
                                             walkon_media_file = f"{_stem}{ext}"
                                             walkon_mode = 'video' if ext == '.mp4' else 'sound'
-                                            websocket_logger.info(
+                                            CH.websocket_logger.info(
                                                 f"WALKON for {user} (id={user_id}): no walkons row; "
                                                 f"using media file {_stem}{ext}"
                                             )
                                             break
                                     except Exception as e:
-                                        websocket_logger.error(f"Error checking walkon media URL {media_url}: {e}")
+                                        CH.websocket_logger.error(f"Error checking walkon media URL {media_url}: {e}")
                                 if walkon_media_file:
                                     break
                         if not walkon_media_file:
                             # Last resort: legacy walkons CDN URL
                             for _stem in _walkon_stems:
                                 for ext in ['.mp3', '.mp4']:
-                                    walkon_url = f"https://walkons.botofthespecter.com/{CHANNEL_NAME}/{quote(_stem)}{ext}"
+                                    walkon_url = f"https://walkons.botofthespecter.com/{CH.CHANNEL_NAME}/{quote(_stem)}{ext}"
                                     try:
                                         if await http_public_file_exists(walkon_url, session):
-                                            params['channel'] = CHANNEL_NAME
+                                            params['channel'] = CH.CHANNEL_NAME
                                             params['user'] = _stem
                                             params['ext'] = ext
                                             walkon_resolved = True
-                                            websocket_logger.info(
+                                            CH.websocket_logger.info(
                                                 f"WALKON for {user} (id={user_id}): no walkons row; "
                                                 f"using legacy CDN file {walkon_url}"
                                             )
                                             break
                                     except Exception as e:
-                                        websocket_logger.error(f"Error checking walkon URL {walkon_url}: {e}")
+                                        CH.websocket_logger.error(f"Error checking walkon URL {walkon_url}: {e}")
                                 if walkon_resolved:
                                     break
                         if walkon_media_file:
-                            params['channel'] = CHANNEL_NAME
+                            params['channel'] = CH.CHANNEL_NAME
                             params['user'] = user
                             params['media_file'] = walkon_media_file
                             params['mode'] = walkon_mode
@@ -19163,12 +18885,12 @@ async def websocket_notice(
                                 if wk_avatar:
                                     params['avatar_url'] = wk_avatar
                             walkon_resolved = True
-                            websocket_logger.info(
+                            CH.websocket_logger.info(
                                 f"WALKON triggered for {user} (id={user_id}): "
                                 f"file={walkon_media_file}, mode={walkon_mode}"
                             )
                         elif not walkon_resolved:
-                            websocket_logger.info(
+                            CH.websocket_logger.info(
                                 f"WALKON skipped for {user} (id={user_id}): "
                                 f"no walkons row and no {', '.join(_walkon_stems)}.mp3/.mp4 in media or walkons"
                             )
@@ -19177,25 +18899,25 @@ async def websocket_notice(
                         # Legacy walkons CDN probe
                         for _stem in _walkon_stems:
                             for ext in ['.mp3', '.mp4']:
-                                walkon_url = f"https://walkons.botofthespecter.com/{CHANNEL_NAME}/{quote(_stem)}{ext}"
+                                walkon_url = f"https://walkons.botofthespecter.com/{CH.CHANNEL_NAME}/{quote(_stem)}{ext}"
                                 try:
                                     if await http_public_file_exists(walkon_url, session):
-                                        params['channel'] = CHANNEL_NAME
+                                        params['channel'] = CH.CHANNEL_NAME
                                         params['user'] = _stem
                                         params['ext'] = ext
                                         walkon_resolved = True
-                                        websocket_logger.info(
+                                        CH.websocket_logger.info(
                                             f"WALKON triggered for {user}: found CDN file {walkon_url}"
                                         )
                                         break
                                 except Exception as e:
-                                    websocket_logger.error(f"Error checking walkon URL {walkon_url}: {e}")
+                                    CH.websocket_logger.error(f"Error checking walkon URL {walkon_url}: {e}")
                             if walkon_resolved:
                                 break
                         if not walkon_resolved:
-                            websocket_logger.info(
+                            CH.websocket_logger.info(
                                 f"WALKON skipped for {user}: no walk-on file on "
-                                f"walkons.botofthespecter.com/{CHANNEL_NAME}/"
+                                f"walkons.botofthespecter.com/{CH.CHANNEL_NAME}/"
                             )
                             return
                 elif event == "DEATHS" and death and game:
@@ -19238,7 +18960,7 @@ async def websocket_notice(
                             params['language'] = 'en'
                             params['style'] = 'normal'
                     except MySQLOtherErrors as e:
-                        websocket_logger.error(f"Database error while fetching TTS settings for the channel: {e}")
+                        CH.websocket_logger.error(f"Database error while fetching TTS settings for the channel: {e}")
                         params['voice'] = 'Alloy'
                         params['language'] = 'en'
                         params['style'] = 'normal'
@@ -19247,16 +18969,16 @@ async def websocket_notice(
                     if additional_data:
                         params.update(additional_data)
                     elif event != "SUBATHON_STOP":
-                        websocket_logger.error(f"Event '{event}' requires additional parameters.")
+                        CH.websocket_logger.error(f"Event '{event}' requires additional parameters.")
                         return
                 elif event == "SEND_OBS_EVENT":
                     if additional_data:
                         params.update(additional_data)
                     else:
-                        websocket_logger.error(f"Event '{event}' requires additional parameters.")
+                        CH.websocket_logger.error(f"Event '{event}' requires additional parameters.")
                         return
                 elif event == "RAFFLE_WINNER" and additional_data:
-                    params['channel'] = CHANNEL_NAME
+                    params['channel'] = CH.CHANNEL_NAME
                     params['raffle_name'] = additional_data.get('raffle_name')
                     params['winner'] = additional_data.get('winner')
                 elif event == "STORE" and additional_data:
@@ -19265,20 +18987,20 @@ async def websocket_notice(
                             continue
                         params[_sk] = json.dumps(_sv) if isinstance(_sv, (dict, list)) else _sv
                 elif event == "SOUND_ALERT" and sound:
-                    if MEDIA_MIGRATED:
-                        params['sound'] = f"https://media.botofthespecter.com/{CHANNEL_NAME}/{quote(sound)}"
+                    if CH.MEDIA_MIGRATED:
+                        params['sound'] = f"https://media.botofthespecter.com/{CH.CHANNEL_NAME}/{quote(sound)}"
                     else:
-                        params['sound'] = f"https://soundalerts.botofthespecter.com/{CHANNEL_NAME}/{quote(sound)}"
+                        params['sound'] = f"https://soundalerts.botofthespecter.com/{CH.CHANNEL_NAME}/{quote(sound)}"
                 elif event == "VIDEO_ALERT" and video:
-                    if MEDIA_MIGRATED:
-                        params['video'] = f"https://media.botofthespecter.com/{CHANNEL_NAME}/{quote(video)}"
+                    if CH.MEDIA_MIGRATED:
+                        params['video'] = f"https://media.botofthespecter.com/{CH.CHANNEL_NAME}/{quote(video)}"
                     else:
-                        params['video'] = f"https://videoalerts.botofthespecter.com/{CHANNEL_NAME}/{quote(video)}"
+                        params['video'] = f"https://videoalerts.botofthespecter.com/{CH.CHANNEL_NAME}/{quote(video)}"
                 elif event == "MODERATION":
                     if additional_data:
                         params.update(additional_data)
                     else:
-                        websocket_logger.error(f"Event '{event}' requires additional parameters.")
+                        CH.websocket_logger.error(f"Event '{event}' requires additional parameters.")
                         return
                 elif event in ["MOD_GRANTED", "VIP_GRANTED", "VIP_ADDED", "FIRST_CHAT"]:
                     if user:
@@ -19343,62 +19065,62 @@ async def websocket_notice(
                     if additional_data:
                         params.update(additional_data)
                 else:
-                    websocket_logger.error(f"Event '{event}' requires additional parameters or is not recognized")
+                    CH.websocket_logger.error(f"Event '{event}' requires additional parameters or is not recognized")
                     return
                 # URL-encode the parameters
                 encoded_params = urlencode(params)
                 # V2: the key goes in the X-API-KEY header so it stays out of URLs and logs.
                 url = f'https://websocket.botofthespecter.com/notify?{encoded_params}'
                 # Send the HTTP request
-                async with session.get(url, headers={'X-API-KEY': API_TOKEN}) as response:
+                async with session.get(url, headers={'X-API-KEY': CH.API_TOKEN}) as response:
                     if response.status == 200:
-                        websocket_logger.info(f"HTTP event '{event}' sent successfully with params: {redact_for_log(params)}")
+                        CH.websocket_logger.info(f"HTTP event '{event}' sent successfully with params: {redact_for_log(params)}")
                     else:
-                        websocket_logger.error(f"Failed to send HTTP event '{event}'. Status: {response.status}")
+                        CH.websocket_logger.error(f"Failed to send HTTP event '{event}'. Status: {response.status}")
     except Exception as e:
-        websocket_logger.error(f"Error while processing websocket notice: {e}")
+        CH.websocket_logger.error(f"Error while processing websocket notice: {e}")
     except asyncioCancelledError:
-        bot_logger.info('check_stream_online task was cancelled')
+        CH.bot_logger.info('check_stream_online task was cancelled')
         # attempt to clean up any spawned looped tasks related to streaming
         try:
-            if looped_tasks.get("timed_message"):
-                looped_tasks["timed_message"].cancel()
+            if CH.looped_tasks.get("timed_message"):
+                CH.looped_tasks["timed_message"].cancel()
         except Exception:
             pass
         try:
-            if looped_tasks.get("handle_upcoming_ads"):
-                looped_tasks["handle_upcoming_ads"].cancel()
+            if CH.looped_tasks.get("handle_upcoming_ads"):
+                CH.looped_tasks["handle_upcoming_ads"].cancel()
         except Exception:
             pass
         raise
     except GeneratorExit:
-        bot_logger.info('check_stream_online received GeneratorExit during shutdown')
+        CH.bot_logger.info('check_stream_online received GeneratorExit during shutdown')
         raise
     except Exception as e:
-        bot_logger.error(f"Error in check_stream_online: {e}")
+        CH.bot_logger.error(f"Error in check_stream_online: {e}")
     finally:
         if connection:
             await connection.release()
 
 # Load the unified-media-library flag from website.users.new_media. The flag was moved out of the per-user profile.media_migrated column so the bot, overlays, and API can all route on it without hopping to each per-user DB on every event.
 async def load_media_settings():
-    global MEDIA_MIGRATED
+    pass
     try:
-        async with await mysql_handler.get_connection(db_name="website") as connection:
+        async with await CH.mysql_handler.get_connection(db_name="website") as connection:
             async with connection.cursor(DictCursor) as cursor:
-                await cursor.execute("SELECT new_media FROM users WHERE username = %s LIMIT 1", (CHANNEL_NAME,))
+                await cursor.execute("SELECT new_media FROM users WHERE username = %s LIMIT 1", (CH.CHANNEL_NAME,))
                 result = await cursor.fetchone()
-                MEDIA_MIGRATED = bool(result.get("new_media")) if result else False
-                bot_logger.info(f"Unified media library: {'enabled' if MEDIA_MIGRATED else 'disabled'}")
+                CH.MEDIA_MIGRATED = bool(result.get("new_media")) if result else False
+                CH.bot_logger.info(f"Unified media library: {'enabled' if CH.MEDIA_MIGRATED else 'disabled'}")
     except Exception as e:
-        bot_logger.error(f"Failed to load media settings: {e}")
+        CH.bot_logger.error(f"Failed to load media settings: {e}")
 
 # Function to create the command in the database if it doesn't exist
 async def builtin_commands_creation():
-    all_commands = list(mod_commands) + list(builtin_commands)
+    all_commands = list(CH.mod_commands) + list(CH.builtin_commands)
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             # Create placeholders for the query
             placeholders = ', '.join(['%s'] * len(all_commands))
@@ -19416,7 +19138,7 @@ async def builtin_commands_creation():
             for command in existing_command_dict:
                 permission = existing_command_dict[command]
                 if permission is None:
-                    new_permission = 'mod' if command in mod_commands else 'everyone'
+                    new_permission = 'mod' if command in CH.mod_commands else 'everyone'
                     commands_to_update.append((new_permission, command))
             # Update NULL permissions
             if commands_to_update:
@@ -19424,29 +19146,29 @@ async def builtin_commands_creation():
                 await cursor.executemany(update_query, commands_to_update)
                 await connection.commit()
                 for command in commands_to_update:
-                    bot_logger.info(f"Command '{command[1]}' updated with permission '{command[0]}.'")
+                    CH.bot_logger.info(f"Command '{command[1]}' updated with permission '{command[0]}.'")
             # Insert new commands with their permissions
             if new_commands:
                 values = []
                 for command in new_commands:
                     # Determine permission type
-                    permission = 'mod' if command in mod_commands else 'everyone'
+                    permission = 'mod' if command in CH.mod_commands else 'everyone'
                     # Per-viewer social/task commands get a per-user cooldown bucket.
-                    cooldown_bucket = 'user' if command in per_user_cooldown_commands else 'default'
+                    cooldown_bucket = 'user' if command in CH.per_user_cooldown_commands else 'default'
                     values.append((command, 'Enabled', permission, cooldown_bucket))
                 # Insert query with placeholders for each command
                 insert_query = "INSERT INTO builtin_commands (command, status, permission, cooldown_bucket) VALUES (%s, %s, %s, %s)"
                 await cursor.executemany(insert_query, values)  # Use executemany here
                 await connection.commit()
                 for command in new_commands:
-                    bot_logger.info(f"Command '{command}' added to database successfully.")
+                    CH.bot_logger.info(f"Command '{command}' added to database successfully.")
             # Force task-related commands to have 0 cooldown
             task_cmds = ["task", "done", "rename", "remove", "taskclear", "mytasks", "now", "later", "soon", "backlog", "project", "projects", "personaltimer", "checktimer", "stoptimer", "tasktimer", "taskhelp", "timerhelp"]
             task_placeholders = ', '.join(['%s'] * len(task_cmds))
             await cursor.execute(f"UPDATE builtin_commands SET cooldown_rate = 0, cooldown_time = 0 WHERE command IN ({task_placeholders})", tuple(task_cmds))
             await connection.commit()
             # Migrate existing rows still stuck on global default for per-user commands (e.g. !hug must not share one channel-wide cooldown).
-            per_user_list = sorted(per_user_cooldown_commands)
+            per_user_list = sorted(CH.per_user_cooldown_commands)
             if per_user_list:
                 per_user_ph = ', '.join(['%s'] * len(per_user_list))
                 await cursor.execute(
@@ -19455,7 +19177,7 @@ async def builtin_commands_creation():
                     tuple(per_user_list)
                 )
                 if cursor.rowcount:
-                    bot_logger.info(
+                    CH.bot_logger.info(
                         f"[BOT READY] Migrated {cursor.rowcount} command(s) to per-user cooldown_bucket."
                     )
                 await connection.commit()
@@ -19468,19 +19190,19 @@ async def builtin_commands_creation():
                 global_bucket_cmds
             )
             if cursor.rowcount:
-                bot_logger.info(
+                CH.bot_logger.info(
                     f"[BOT READY] Restored {cursor.rowcount} command(s) to global (default) cooldown_bucket."
                 )
             await connection.commit()
     except MySQLOtherErrors as e:
-        bot_logger.error(f"builtin_commands_creation function error: {e}")
+        CH.bot_logger.error(f"builtin_commands_creation function error: {e}")
     finally:
         if connection:
             await connection.release()
 
 # Function to tell the website what version of the bot is currently running
 async def update_version_control():
-    global SYSTEM, VERSION, CHANNEL_NAME
+    global VERSION
     try:
         # Paths must match bots_api VERSION_FILE_BY_TYPE (stable / beta / v6 / custom)
         directory = os.path.join(logs_root, "version") + os.sep
@@ -19490,37 +19212,37 @@ async def update_version_control():
         for d in (directory, beta_directory, v6_directory, custom_directory):
             if not os.path.exists(d):
                 os.makedirs(d)
-        if SYSTEM == "STABLE":
-            file_path = os.path.join(directory, f"{CHANNEL_NAME}_version_control.txt")
-        elif SYSTEM == "BETA":
-            file_path = os.path.join(beta_directory, f"{CHANNEL_NAME}_beta_version_control.txt")
-        elif SYSTEM == "V6":
-            file_path = os.path.join(v6_directory, f"{CHANNEL_NAME}_v6_version_control.txt")
-        elif SYSTEM == "CUSTOM":
-            file_path = os.path.join(custom_directory, f"{CHANNEL_NAME}_custom_version_control.txt")
+        if CH.SYSTEM == "STABLE":
+            file_path = os.path.join(directory, f"{CH.CHANNEL_NAME}_version_control.txt")
+        elif CH.SYSTEM == "BETA":
+            file_path = os.path.join(beta_directory, f"{CH.CHANNEL_NAME}_beta_version_control.txt")
+        elif CH.SYSTEM == "V6":
+            file_path = os.path.join(v6_directory, f"{CH.CHANNEL_NAME}_v6_version_control.txt")
+        elif CH.SYSTEM == "CUSTOM":
+            file_path = os.path.join(custom_directory, f"{CH.CHANNEL_NAME}_custom_version_control.txt")
         else:
             raise ValueError("Invalid SYSTEM value. Expected STABLE, BETA, V6, or CUSTOM.")
         if os.path.exists(file_path):
             os.remove(file_path)
         with open(file_path, "w") as file:
             file.write(VERSION)
-        bot_logger.info(f"Version control updated ({SYSTEM} → {file_path})")
+        CH.bot_logger.info(f"Version control updated ({CH.SYSTEM} → {file_path})")
     except Exception as e:
-        bot_logger.error(f"An error occurred in update_version_control: {e}")
+        CH.bot_logger.error(f"An error occurred in update_version_control: {e}")
 
 async def wait_and_persist_outgoing_raid():
-    global pending_outgoing_raid, outgoing_raid_task
+    pass
     try:
-        while stream_online:
+        while CH.stream_online:
             await sleep(5)
-        if not pending_outgoing_raid:
+        if not CH.pending_outgoing_raid:
             return
-        target = pending_outgoing_raid.get('target')
-        viewers_sent = pending_outgoing_raid.get('viewers', 0)
+        target = CH.pending_outgoing_raid.get('target')
+        viewers_sent = CH.pending_outgoing_raid.get('viewers', 0)
         # Close the extra analytics connection too (it was left open after every raid)
         user_conn = None
         try:
-            user_conn = await mysql_handler.get_connection(db_name=CHANNEL_NAME)
+            user_conn = await CH.mysql_handler.get_connection(db_name=CH.CHANNEL_NAME)
             async with user_conn.cursor(DictCursor) as user_cursor:
                 await user_cursor.execute(
                     "INSERT INTO analytic_raids (raider_name, viewers, source, created_at) VALUES (%s, %s, %s, NOW())",
@@ -19528,75 +19250,75 @@ async def wait_and_persist_outgoing_raid():
                 )
                 await user_conn.commit()
         except Exception as e:
-            twitch_logger.error(f"Failed to save sent raid analytics for channel {CHANNEL_NAME}: {e}")
+            CH.twitch_logger.error(f"Failed to save sent raid analytics for channel {CH.CHANNEL_NAME}: {e}")
         finally:
             if user_conn:
                 await user_conn.release()
     except asyncioCancelledError:
-        event_logger.info("Outgoing raid persistence task cancelled")
+        CH.event_logger.info("Outgoing raid persistence task cancelled")
     finally:
-        pending_outgoing_raid = None
-        outgoing_raid_task = None
+        CH.pending_outgoing_raid = None
+        CH.outgoing_raid_task = None
 
 async def check_stream_online():
-    global stream_online, current_game, current_game_id, stream_title, CLIENT_ID, CHANNEL_AUTH, CHANNEL_NAME, CHANNEL_ID
-    global ad_upcoming_notified, ad_upcoming_last_notified_next_ad_at, last_ad_message_ts, stream_session_started_at, ad_1min_last_notified_next_ad_at, ad_1min_last_notified_ts
+    global CLIENT_ID
+    pass
     try:
-        was_online = stream_online
-        async with await mysql_handler.get_connection() as connection, connection.cursor(DictCursor) as cursor:
+        was_online = CH.stream_online
+        async with await CH.mysql_handler.get_connection() as connection, connection.cursor(DictCursor) as cursor:
             async with httpClientSession() as session:
                 headers = {
                     'Client-ID': CLIENT_ID,
-                    'Authorization': f'Bearer {CHANNEL_AUTH}'
+                    'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
                 }
-                async with session.get(f'https://api.twitch.tv/helix/streams?user_login={CHANNEL_NAME}&type=live', headers=headers) as response:
+                async with session.get(f'https://api.twitch.tv/helix/streams?user_login={CH.CHANNEL_NAME}&type=live', headers=headers) as response:
                     data = await response.json()
                     if not data.get('data'):
-                        stream_online = False
+                        CH.stream_online = False
                         await stop_all_timed_messages()
                         os.makedirs(f'/home/botofthespecter/logs/online', exist_ok=True)
-                        with open(f'/home/botofthespecter/logs/online/{CHANNEL_NAME}.txt', 'w') as file:
+                        with open(f'/home/botofthespecter/logs/online/{CH.CHANNEL_NAME}.txt', 'w') as file:
                             file.write('False')
                         await cursor.execute("UPDATE stream_status SET status = %s", ("False",))
-                        bot_logger.info(f"Bot Starting, Stream is offline.")
-                        async with session.get(f"https://api.twitch.tv/helix/channels?broadcaster_id={CHANNEL_ID}", headers=headers) as channel_response:
+                        CH.bot_logger.info(f"Bot Starting, Stream is offline.")
+                        async with session.get(f"https://api.twitch.tv/helix/channels?broadcaster_id={CH.CHANNEL_ID}", headers=headers) as channel_response:
                             channel_data = await channel_response.json()
                             if channel_data.get('data'):
-                                current_game = channel_data['data'][0].get('game_name', None)
-                                current_game_id = str(channel_data['data'][0].get('game_id') or '').strip() or None
-                                stream_title = channel_data['data'][0].get('title', None)
+                                CH.current_game = channel_data['data'][0].get('game_name', None)
+                                CH.current_game_id = str(channel_data['data'][0].get('game_id') or '').strip() or None
+                                CH.stream_title = channel_data['data'][0].get('title', None)
                     else:
-                        stream_online = True
+                        CH.stream_online = True
                         stream_data = data['data'][0]
                         if not was_online:
                             started_at_str = stream_data.get('started_at')
                             if started_at_str:
-                                stream_session_started_at = parse_ad_break_started_at(started_at_str)
+                                CH.stream_session_started_at = parse_ad_break_started_at(started_at_str)
                             else:
-                                stream_session_started_at = datetime.now(timezone.utc).timestamp()
-                            safe_create_task(pet_reset_if_stale(stream_session_started_at))
-                            ad_upcoming_notified = False
-                            ad_upcoming_last_notified_next_ad_at = None
-                            ad_1min_last_notified_next_ad_at = None
-                            ad_1min_last_notified_ts = 0.0
-                            last_ad_message_ts = 0.0
+                                CH.stream_session_started_at = datetime.now(timezone.utc).timestamp()
+                            safe_create_task(pet_reset_if_stale(CH.stream_session_started_at))
+                            CH.ad_upcoming_notified = False
+                            CH.ad_upcoming_last_notified_next_ad_at = None
+                            CH.ad_1min_last_notified_next_ad_at = None
+                            CH.ad_1min_last_notified_ts = 0.0
+                            CH.last_ad_message_ts = 0.0
                             clear_ad_break_chat_history("stream-online-status-check-reset")
-                        current_game = stream_data.get('game_name', None)
-                        current_game_id = str(stream_data.get('game_id') or '').strip() or None
-                        stream_title = stream_data.get('title', None)
+                        CH.current_game = stream_data.get('game_name', None)
+                        CH.current_game_id = str(stream_data.get('game_id') or '').strip() or None
+                        CH.stream_title = stream_data.get('title', None)
                         start_looped_task("timed_message", timed_message)
                         start_looped_task("handle_upcoming_ads", handle_upcoming_ads)
                         os.makedirs(f'/home/botofthespecter/logs/online', exist_ok=True)
-                        with open(f'/home/botofthespecter/logs/online/{CHANNEL_NAME}.txt', 'w') as file:
+                        with open(f'/home/botofthespecter/logs/online/{CH.CHANNEL_NAME}.txt', 'w') as file:
                             file.write('True')
                         await cursor.execute("UPDATE stream_status SET status = %s", ("True",))
-                        bot_logger.info(f"Bot Starting, Stream is online.")
+                        CH.bot_logger.info(f"Bot Starting, Stream is online.")
                 await connection.commit()
-        if current_game and str(current_game).strip().lower() != "unknown":
-            safe_create_task(tracked_game_sync(current_game_id, current_game, stream_online))
-        elif not stream_online:
+        if CH.current_game and str(CH.current_game).strip().lower() != "unknown":
+            safe_create_task(tracked_game_sync(CH.current_game_id, CH.current_game, CH.stream_online))
+        elif not CH.stream_online:
             safe_create_task(tracked_game_sync(None, None, False))
-        if stream_online:
+        if CH.stream_online:
             await recover_ad_break_end_notice()
         else:
             stop_ad_break_end_routine()
@@ -19605,53 +19327,53 @@ async def check_stream_online():
         pass
 
 async def refresh_stream_metadata():
-    global current_game, current_game_id, stream_title, CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID, stream_online
-    if not stream_online:
+    global CLIENT_ID
+    if not CH.stream_online:
         return False
-    if 'current_game' not in globals():
-        current_game = None
-    if 'stream_title' not in globals():
-        stream_title = None
-    url = f"https://api.twitch.tv/helix/channels?broadcaster_id={CHANNEL_ID}"
-    headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {CHANNEL_AUTH}"}
+    if not hasattr(CH, 'current_game'):
+        CH.current_game = None
+    if not hasattr(CH, 'stream_title'):
+        CH.stream_title = None
+    url = f"https://api.twitch.tv/helix/channels?broadcaster_id={CH.CHANNEL_ID}"
+    headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {CH.CHANNEL_AUTH}"}
     try:
         timeout = ClientTimeout(total=15)
         async with httpClientSession(timeout=timeout) as session:
             async with session.get(url, headers=headers) as response:
                 if response.status != 200:
-                    api_logger.error(f"Failed to refresh stream metadata: {response.status}")
+                    CH.api_logger.error(f"Failed to refresh stream metadata: {response.status}")
                     return False
                 data = await response.json()
                 if not data.get('data'):
-                    api_logger.info("No stream metadata available from Twitch channels endpoint")
+                    CH.api_logger.info("No stream metadata available from Twitch channels endpoint")
                     return False
                 channel_data = data['data'][0]
-                previous_game = current_game
-                previous_title = stream_title
-                current_game = channel_data.get('game_name', None)
-                current_game_id = str(channel_data.get('game_id') or '').strip() or None
-                stream_title = channel_data.get('title', None)
-                if previous_game != current_game or previous_title != stream_title:
-                    api_logger.info(f"Stream metadata refreshed. Title: {stream_title} | Category: {current_game}")
-                if previous_game != current_game:
-                    safe_create_task(tracked_game_sync(current_game_id, current_game, True))
+                previous_game = CH.current_game
+                previous_title = CH.stream_title
+                CH.current_game = channel_data.get('game_name', None)
+                CH.current_game_id = str(channel_data.get('game_id') or '').strip() or None
+                CH.stream_title = channel_data.get('title', None)
+                if previous_game != CH.current_game or previous_title != CH.stream_title:
+                    CH.api_logger.info(f"Stream metadata refreshed. Title: {CH.stream_title} | Category: {CH.current_game}")
+                if previous_game != CH.current_game:
+                    safe_create_task(tracked_game_sync(CH.current_game_id, CH.current_game, True))
                 return True
     except Exception as e:
-        api_logger.error(f"Error refreshing stream metadata: {e}")
+        CH.api_logger.error(f"Error refreshing stream metadata: {e}")
         return False
 
 async def periodic_stream_metadata_refresh():
-    global stream_online
+    pass
     while True:
         try:
-            if stream_online:
+            if CH.stream_online:
                 await refresh_stream_metadata()
             await sleep(60)
         except asyncioCancelledError:
-            bot_logger.info("Periodic stream metadata refresh task cancelled")
+            CH.bot_logger.info("Periodic stream metadata refresh task cancelled")
             break
         except Exception as e:
-            api_logger.error(f"Unexpected error in periodic_stream_metadata_refresh: {e}")
+            CH.api_logger.error(f"Unexpected error in periodic_stream_metadata_refresh: {e}")
             await sleep(60)
 
 # Tracked games: play log, auto-count while the live category matches, editable total via extra_seconds.
@@ -19878,7 +19600,7 @@ async def tracked_game_upsert_category(cursor, twitch_game_id, title, stream_is_
 async def tracked_game_sync(twitch_game_id, title, stream_is_live):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             if stream_is_live:
                 await tracked_game_upsert_category(cursor, twitch_game_id, title, True)
@@ -19889,9 +19611,9 @@ async def tracked_game_sync(twitch_game_id, title, stream_is_live):
             await connection.commit()
     except Exception as e:
         if tracked_game_schema_missing(e):
-            bot_logger.info("[TRACKED GAMES] Tables not ready yet.")
+            CH.bot_logger.info("[TRACKED GAMES] Tables not ready yet.")
         else:
-            bot_logger.error(f"[TRACKED GAMES] Sync failed: {e}")
+            CH.bot_logger.error(f"[TRACKED GAMES] Sync failed: {e}")
     finally:
         if connection:
             await connection.release()
@@ -19917,12 +19639,12 @@ async def tracked_game_set_displayed_total(cursor, row, desired_seconds):
     return row
 
 async def tracked_game_apply_status(cursor, row, status, completion_100=None, desired_seconds=None):
-    global current_game, current_game_id
+    pass
     if status in ("finished", "dropped"):
         same_live = False
-        if current_game_id and row.get("twitch_game_id") and str(row["twitch_game_id"]) == str(current_game_id):
+        if CH.current_game_id and row.get("twitch_game_id") and str(row["twitch_game_id"]) == str(CH.current_game_id):
             same_live = True
-        elif current_game and row.get("title") and row["title"].lower() == str(current_game).lower():
+        elif CH.current_game and row.get("title") and row["title"].lower() == str(CH.current_game).lower():
             same_live = True
         if same_live:
             await tracked_game_close_open_sessions(cursor)
@@ -19949,7 +19671,7 @@ async def tracked_game_chat_vars(cursor, row):
     }
 
 async def tracked_game_handle_chat(cursor, options, extra, is_mod):
-    global current_game, current_game_id
+    pass
     parsed = tracked_game_parse_extra(extra)
     action = parsed["action"]
     if action == "list":
@@ -19979,14 +19701,14 @@ async def tracked_game_handle_chat(cursor, options, extra, is_mod):
         if not is_mod:
             await send_chat_message(tracked_game_chat_message(options, "message_not_mod", {}))
             return
-        rows = await tracked_game_find_rows(cursor, parsed["title"], None if parsed["title"] else current_game_id)
+        rows = await tracked_game_find_rows(cursor, parsed["title"], None if parsed["title"] else CH.current_game_id)
         if not parsed["title"] and not rows:
-            rows = await tracked_game_find_rows(cursor, current_game, current_game_id)
+            rows = await tracked_game_find_rows(cursor, CH.current_game, CH.current_game_id)
         if len(rows) > 1:
             await send_chat_message(tracked_game_chat_message(options, "message_ambiguous", {}))
             return
         if not rows:
-            await send_chat_message(tracked_game_chat_message(options, "message_no_current" if not parsed["title"] else "message_lookup_none", {"(game)": parsed["title"] or current_game or ""}))
+            await send_chat_message(tracked_game_chat_message(options, "message_no_current" if not parsed["title"] else "message_lookup_none", {"(game)": parsed["title"] or CH.current_game or ""}))
             return
         row = rows[0]
         if action == "time":
@@ -20019,22 +19741,22 @@ async def tracked_game_handle_chat(cursor, options, extra, is_mod):
         vars_map = await tracked_game_chat_vars(cursor, rows[0])
         await send_chat_message(tracked_game_chat_message(options, "message_lookup", vars_map))
         return
-    if current_game is None:
+    if CH.current_game is None:
         await send_chat_message(tracked_game_chat_message(options, "message_none", {}))
         return
-    rows = await tracked_game_find_rows(cursor, current_game, current_game_id)
+    rows = await tracked_game_find_rows(cursor, CH.current_game, CH.current_game_id)
     if len(rows) == 1:
         vars_map = await tracked_game_chat_vars(cursor, rows[0])
         tracked_msg = tracked_game_chat_message(options, "message_tracked", vars_map)
         if tracked_msg:
             await send_chat_message(tracked_msg)
             return
-    await send_chat_message(tracked_game_chat_message(options, "message", {"(game)": current_game}))
+    await send_chat_message(tracked_game_chat_message(options, "message", {"(game)": CH.current_game}))
 
 async def get_current_game():
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID, current_game, current_game_id
-    url = f"https://api.twitch.tv/helix/channels?broadcaster_id={CHANNEL_ID}"
-    headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {CHANNEL_AUTH}"}
+    global CLIENT_ID
+    url = f"https://api.twitch.tv/helix/channels?broadcaster_id={CH.CHANNEL_ID}"
+    headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {CH.CHANNEL_AUTH}"}
     try:
         async with httpClientSession() as session:
             async with session.get(url, headers=headers) as response:
@@ -20042,17 +19764,17 @@ async def get_current_game():
                     data = await response.json()
                     if data['data']:
                         game_name = data['data'][0]['game_name']
-                        current_game = game_name
-                        current_game_id = str(data['data'][0].get('game_id') or '').strip() or None
+                        CH.current_game = game_name
+                        CH.current_game_id = str(data['data'][0].get('game_id') or '').strip() or None
                         return game_name
                     else:
-                        api_logger.info("Stream is offline or no game data available")
+                        CH.api_logger.info("Stream is offline or no game data available")
                         return "Offline"
                 else:
-                    api_logger.error(f"Failed to fetch stream data: {response.status}")
+                    CH.api_logger.error(f"Failed to fetch stream data: {response.status}")
                     return "Error"
     except Exception as e:
-        api_logger.error(f"Error fetching current game: {e}")
+        CH.api_logger.error(f"Error fetching current game: {e}")
         return "Error"
 
 async def convert_currency(amount, from_currency, to_currency):
@@ -20065,11 +19787,11 @@ async def convert_currency(amount, from_currency, to_currency):
                 data = await response.json()
                 if data['result'] == "success":
                     converted_amount = data['conversion_result']
-                    api_logger.info(f"Converted {amount} {from_currency} to {converted_amount:.2f} {to_currency}")
+                    CH.api_logger.info(f"Converted {amount} {from_currency} to {converted_amount:.2f} {to_currency}")
                     # Update API usage count in database
                     connection = None
                     try:
-                        connection = await mysql_handler.get_connection(db_name="website")
+                        connection = await CH.mysql_handler.get_connection(db_name="website")
                         async with connection.cursor(DictCursor) as cursor:
                             # Get current count
                             await cursor.execute("SELECT count FROM api_counts WHERE type = %s", ("exchangerate",))
@@ -20079,28 +19801,28 @@ async def convert_currency(amount, from_currency, to_currency):
                                 # Update the count
                                 await cursor.execute("UPDATE api_counts SET count = %s WHERE type = %s", (remaining_requests, "exchangerate"))
                                 await connection.commit()
-                                api_logger.info(f"Exchangerate API Requests Remaining: {remaining_requests}")
+                                CH.api_logger.info(f"Exchangerate API Requests Remaining: {remaining_requests}")
                             else:
-                                api_logger.warning("No exchangerate count found in api_counts table")
+                                CH.api_logger.warning("No exchangerate count found in api_counts table")
                     except Exception as e:
-                        api_logger.error(f"Error updating API count: {e}")
+                        CH.api_logger.error(f"Error updating API count: {e}")
                     finally:
                         if connection:
                             await connection.release()
                     return converted_amount
                 else:
                     error_message = data.get('error-type', 'Unknown error')
-                    api_logger.error(f"convert_currency Error: {error_message}")
+                    CH.api_logger.error(f"convert_currency Error: {error_message}")
                     sanitized_error = str(error_message).replace(EXCHANGE_RATE_API_KEY, '[EXCHANGE_RATE_API_KEY]')
                     raise ValueError(f"Currency conversion failed: {sanitized_error}")
     except aiohttpClientError as e:
         sanitized_error = str(e).replace(EXCHANGE_RATE_API_KEY, '[EXCHANGE_RATE_API_KEY]')
-        api_logger.error(f"Failed to convert {amount} {from_currency} to {to_currency}. Error: {sanitized_error}")
+        CH.api_logger.error(f"Failed to convert {amount} {from_currency} to {to_currency}. Error: {sanitized_error}")
         raise
 
 # Channel Point Rewards Proccessing
 async def process_channel_point_rewards(event_data, event_type):
-    async with await mysql_handler.get_connection() as connection, connection.cursor(DictCursor) as cursor:
+    async with await CH.mysql_handler.get_connection() as connection, connection.cursor(DictCursor) as cursor:
         try:
             user_name = event_data["user_name"]
             user_id = event_data["user_id"]
@@ -20127,7 +19849,7 @@ async def process_channel_point_rewards(event_data, event_type):
                     (reward_id, reward_title or None, user_name, user_id),
                 )
             except Exception as hist_err:
-                event_logger.error(f"Failed to log redeem_history: {hist_err}")
+                CH.event_logger.error(f"Failed to log redeem_history: {hist_err}")
             # Custom redemptions: modules get first crack (bingo / Jester CP); return only if a module fully handles.
             if event_type == "channel.channel_points_custom_reward_redemption.add":
                 handled = await websocket_notice(
@@ -20196,28 +19918,28 @@ async def process_channel_point_rewards(event_data, event_type):
             sound_result = await cursor.fetchone()
             if sound_result and sound_result["sound_mapping"]:
                 sound_file = sound_result.get("sound_mapping")
-                event_logger.info(f"Got {event_type} - Found Sound Mapping - {reward_id} - {sound_file}")
+                CH.event_logger.info(f"Got {event_type} - Found Sound Mapping - {reward_id} - {sound_file}")
                 create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
             # Video alert logic
             await cursor.execute("SELECT video_mapping FROM video_alerts WHERE reward_id = %s", (reward_id,))
             video_result = await cursor.fetchone()
             if video_result and video_result["video_mapping"]:
                 video_file = video_result.get("video_mapping")
-                event_logger.info(f"Got {event_type} - Found Video Mapping - {reward_id} - {video_file}")
+                CH.event_logger.info(f"Got {event_type} - Found Video Mapping - {reward_id} - {video_file}")
                 create_task(websocket_notice(event="VIDEO_ALERT", video=video_file))
         except Exception as e:
-            event_logger.error(f"An error occurred while processing the reward: {str(e)}")
+            CH.event_logger.error(f"An error occurred while processing the reward: {str(e)}")
 
 async def channel_point_rewards():
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     # Check the broadcaster's type
     rewards_processed = 0
-    user_api_url = f"https://api.twitch.tv/helix/users?id={CHANNEL_ID}"
-    headers = {"Client-Id": CLIENT_ID,"Authorization": f"Bearer {CHANNEL_AUTH}"}
+    user_api_url = f"https://api.twitch.tv/helix/users?id={CH.CHANNEL_ID}"
+    headers = {"Client-Id": CLIENT_ID,"Authorization": f"Bearer {CH.CHANNEL_AUTH}"}
     connection = None
     try:
         # Get MySQL connection
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             async with httpClientSession() as session:
                 # Fetch broadcaster info
@@ -20226,13 +19948,13 @@ async def channel_point_rewards():
                         user_data = await user_response.json()
                         broadcaster_type = user_data["data"][0].get("broadcaster_type", "")
                         if broadcaster_type not in ["affiliate", "partner"]:
-                            api_logger.info(f"Broadcaster type '{broadcaster_type}' does not support channel points. Exiting.")
+                            CH.api_logger.info(f"Broadcaster type '{broadcaster_type}' does not support channel points. Exiting.")
                             return
                     else:
-                        api_logger.error(f"Failed to fetch broadcaster info: {user_response.status} {user_response.reason}")
+                        CH.api_logger.error(f"Failed to fetch broadcaster info: {user_response.status} {user_response.reason}")
                         return
                 # If the broadcaster is an affiliate or partner, proceed with fetching rewards
-                api_url = f"https://api.twitch.tv/helix/channel_points/custom_rewards?broadcaster_id={CHANNEL_ID}"
+                api_url = f"https://api.twitch.tv/helix/channel_points/custom_rewards?broadcaster_id={CH.CHANNEL_ID}"
                 async with session.get(api_url, headers=headers) as response:
                     if response.status == 200:
                         data = await response.json()
@@ -20249,13 +19971,13 @@ async def channel_point_rewards():
                                 "ON DUPLICATE KEY UPDATE reward_title = new.reward_title, reward_cost = new.reward_cost",
                                 (reward_id, reward_title, reward_cost)
                             )
-                        api_logger.info(f"Rewards processed successfully. {rewards_processed} rewards processed.")
+                        CH.api_logger.info(f"Rewards processed successfully. {rewards_processed} rewards processed.")
                     else:
-                        api_logger.error(f"Failed to fetch rewards: {response.status} {response.reason}")
+                        CH.api_logger.error(f"Failed to fetch rewards: {response.status} {response.reason}")
         if connection:
             await connection.commit()
     except Exception as e:
-        api_logger.error(f"An error occurred in channel_point_rewards: {str(e)}")
+        CH.api_logger.error(f"An error occurred in channel_point_rewards: {str(e)}")
     finally:
         if connection:
             await connection.release()
@@ -20264,7 +19986,7 @@ async def channel_point_rewards():
 async def generate_winning_lotto_numbers():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT winning_numbers, supplementary_numbers FROM stream_lotto_winning_numbers")
             result = await cursor.fetchone()
@@ -20285,7 +20007,7 @@ async def generate_winning_lotto_numbers():
             await connection.commit()
         return True
     except MySQLOtherErrors as e:
-        api_logger.error(f"An error occurred in generate_winning_lotto_numbers: {str(e)}")
+        CH.api_logger.error(f"An error occurred in generate_winning_lotto_numbers: {str(e)}")
 
 # Function to generate random Lotto numbers
     finally:
@@ -20296,7 +20018,7 @@ async def generate_user_lotto_numbers(user_name):
     user_name = user_name.lower()
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             # Check if there are winning numbers in the database
             await cursor.execute("SELECT winning_numbers, supplementary_numbers FROM stream_lotto_winning_numbers")
@@ -20307,7 +20029,7 @@ async def generate_user_lotto_numbers(user_name):
             if user_exists:
                 return {"error": "you've already played the lotto, please wait until the next round."}
             # Once the lotto has been drawn this stream, no new round starts until the next stream or !startlotto
-            if not game_running and lotto_drawn_this_stream:
+            if not game_running and CH.lotto_drawn_this_stream:
                 return {"error": "the lotto has already been drawn for this stream, please wait for the next round."}
             # If there are no winning numbers, generate them
             if not game_running:
@@ -20364,7 +20086,7 @@ async def generate_user_lotto_numbers(user_name):
             await connection.commit()
             return all_numbers_str
     except MySQLOtherErrors as e:
-        api_logger.error(f"An error occurred in generate_user_lotto_numbers: {str(e)}")
+        CH.api_logger.error(f"An error occurred in generate_user_lotto_numbers: {str(e)}")
         return {"error": "An error occurred while generating your lotto numbers."}
 
 # Function to fetch a random fortune
@@ -20376,23 +20098,23 @@ async def generate_user_lotto_numbers(user_name):
 async def credit_lotto_prize(user_name, prize):
     winner_id, _ = await get_twitch_user_by_login(user_name)
     if not winner_id:
-        bot_logger.error(f"Could not find Twitch user {user_name} to pay a lotto prize of {prize}")
+        CH.bot_logger.error(f"Could not find Twitch user {user_name} to pay a lotto prize of {prize}")
         return None
     result = await manage_user_points(winner_id, user_name, "credit", prize)
     if not result.get("success"):
-        bot_logger.error(f"Could not pay lotto prize to {user_name}: {result.get('error')}")
+        CH.bot_logger.error(f"Could not pay lotto prize to {user_name}: {result.get('error')}")
         return None
     return result.get("points")
 
 async def tell_fortune():
     url = "https://api.botofthespecter.com/v2/fortune"
     async with httpClientSession() as session:
-        async with session.get(url, headers={"X-API-KEY": API_TOKEN}) as response:
+        async with session.get(url, headers={"X-API-KEY": CH.API_TOKEN}) as response:
             if response.status == 200:
                 fortune_data = await response.json()
                 if fortune_data and "fortune" in fortune_data:
                     # Return the fetched fortune
-                    api_logger.info(f'API - BotOfTheSpecter - Fortune - {fortune_data["fortune"]}')
+                    CH.api_logger.info(f'API - BotOfTheSpecter - Fortune - {fortune_data["fortune"]}')
                     return fortune_data["fortune"]
             return "Unable to retrieve your fortune at this time."
 
@@ -20410,13 +20132,13 @@ async def add_task(ctx, params, user_id, connection):
                 await connection.commit()
                 category_name = await fetch_category_name(cursor, category_id)
                 await send_chat_message(f'{user.name}, your task "{task_description}" ID {task_id} has been added to category "{category_name or ("Unknown" if category_name is None else category_name)}".')
-                chat_logger.info(f"{user.name} added a task: '{task_description}' in category: '{category_name or 'Unknown'}' with ID {task_id}.")
+                CH.chat_logger.info(f"{user.name} added a task: '{task_description}' in category: '{category_name or 'Unknown'}' with ID {task_id}.")
             except (ValueError, IndexError):
                 await send_chat_message(f"{user.name}, please provide a valid task description and optional category ID.")
-                chat_logger.warning(f"{user.name} provided invalid task description or category ID for adding a task.")
+                CH.chat_logger.warning(f"{user.name} provided invalid task description or category ID for adding a task.")
         else:
             await send_chat_message(f"{user.name}, please provide a task to add.")
-            chat_logger.warning(f"{user.name} did not provide any task to add.")
+            CH.chat_logger.warning(f"{user.name} did not provide any task to add.")
 
 # ToDo List Function - Edit Task
 async def edit_task(ctx, params, user_id, connection):
@@ -20430,17 +20152,17 @@ async def edit_task(ctx, params, user_id, connection):
                 await cursor.execute("UPDATE todos SET objective = %s WHERE id = %s", (new_task, todo_id))
                 if cursor.rowcount == 0:
                     await send_chat_message(f"{user.name}, task ID {todo_id} does not exist.")
-                    chat_logger.warning(f"{user.name} tried to edit non-existing task ID {todo_id}.")
+                    CH.chat_logger.warning(f"{user.name} tried to edit non-existing task ID {todo_id}.")
                 else:
                     await connection.commit()
                     await send_chat_message(f"{user.name}, task {todo_id} has been updated to \"{new_task}\".")
-                    chat_logger.info(f"{user.name} edited task ID {todo_id} to new task: '{new_task}'.")
+                    CH.chat_logger.info(f"{user.name} edited task ID {todo_id} to new task: '{new_task}'.")
             except ValueError:
                 await send_chat_message(f"{user.name}, please provide the task ID and new description separated by a comma.")
-                chat_logger.warning(f"{user.name} provided invalid format for editing a task.")
+                CH.chat_logger.warning(f"{user.name} provided invalid format for editing a task.")
         else:
             await send_chat_message(f"{user.name}, please provide the task ID and new description.")
-            chat_logger.warning(f"{user.name} did not provide task ID and new description for editing.")
+            CH.chat_logger.warning(f"{user.name} did not provide task ID and new description for editing.")
 
 # ToDo List Function - Remove Task
 async def remove_task(ctx, params, user_id, connection):
@@ -20451,18 +20173,18 @@ async def remove_task(ctx, params, user_id, connection):
                 todo_id = int(params[0].strip())
                 await cursor.execute("SELECT id FROM todos WHERE id = %s", (todo_id,))
                 if await cursor.fetchone():
-                    pending_removals[user_id] = todo_id
+                    CH.pending_removals[user_id] = todo_id
                     await send_chat_message(f"{user.name}, please use `!todo confirm` to remove task ID {todo_id}.")
-                    chat_logger.info(f"{user.name} initiated removal of task ID {todo_id}.")
+                    CH.chat_logger.info(f"{user.name} initiated removal of task ID {todo_id}.")
                 else:
                     await send_chat_message(f"{user.name}, task ID {todo_id} does not exist.")
-                    chat_logger.warning(f"{user.name} tried to remove non-existing task ID {todo_id}.")
+                    CH.chat_logger.warning(f"{user.name} tried to remove non-existing task ID {todo_id}.")
             except ValueError:
                 await send_chat_message(f"{user.name}, please provide a valid task ID to remove.")
-                chat_logger.warning(f"{user.name} provided invalid task ID for removal.")
+                CH.chat_logger.warning(f"{user.name} provided invalid task ID for removal.")
         else:
             await send_chat_message(f"{user.name}, please provide the task ID to remove.")
-            chat_logger.warning(f"{user.name} did not provide task ID for removal.")
+            CH.chat_logger.warning(f"{user.name} did not provide task ID for removal.")
 
 # ToDo List Function - Complete Task
 async def complete_task(ctx, params, user_id, connection):
@@ -20474,31 +20196,31 @@ async def complete_task(ctx, params, user_id, connection):
                 await cursor.execute("UPDATE todos SET completed = 'Yes' WHERE id = %s", (todo_id,))
                 if cursor.rowcount == 0:
                     await send_chat_message(f"{user.name}, task ID {todo_id} does not exist.")
-                    chat_logger.warning(f"{user.name} tried to complete non-existing task ID {todo_id}.")
+                    CH.chat_logger.warning(f"{user.name} tried to complete non-existing task ID {todo_id}.")
                 else:
                     await connection.commit()
                     await send_chat_message(f"{user.name}, task {todo_id} has been marked as complete.")
-                    chat_logger.info(f"{user.name} marked task ID {todo_id} as complete.")
+                    CH.chat_logger.info(f"{user.name} marked task ID {todo_id} as complete.")
             except ValueError:
                 await send_chat_message(f"{user.name}, please provide a valid task ID to mark as complete.")
-                chat_logger.warning(f"{user.name} provided invalid task ID for completion.")
+                CH.chat_logger.warning(f"{user.name} provided invalid task ID for completion.")
         else:
             await send_chat_message(f"{user.name}, please provide the task ID to mark as complete.")
-            chat_logger.warning(f"{user.name} did not provide task ID for completion.")
+            CH.chat_logger.warning(f"{user.name} did not provide task ID for completion.")
 
 # ToDo List Function - Confirm Removal
 async def confirm_removal(ctx, params, user_id, connection):
     user = ctx.author
     async with connection.cursor(DictCursor) as cursor:
-        if user_id in pending_removals:
-            todo_id = pending_removals.pop(user_id)
+        if user_id in CH.pending_removals:
+            todo_id = CH.pending_removals.pop(user_id)
             await cursor.execute("DELETE FROM todos WHERE id = %s", (todo_id,))
             await connection.commit()
             await send_chat_message(f"{user.name}, task ID {todo_id} has been removed.")
-            chat_logger.info(f"{user.name} confirmed and removed task ID {todo_id}.")
+            CH.chat_logger.info(f"{user.name} confirmed and removed task ID {todo_id}.")
         else:
             await send_chat_message(f"{user.name}, you have no pending task removal to confirm.")
-            chat_logger.warning(f"{user.name} tried to confirm removal without pending task.")
+            CH.chat_logger.warning(f"{user.name} tried to confirm removal without pending task.")
 
 # ToDo List Function - View Task
 async def view_task(ctx, params, user_id, connection):
@@ -20515,16 +20237,16 @@ async def view_task(ctx, params, user_id, connection):
                     completed = result.get("completed")
                     category_name = await fetch_category_name(cursor, category_id)
                     await send_chat_message(f"Task ID {todo_id}: Description: {objective} Category: {category_name or 'Unknown'} Completed: {completed}")
-                    chat_logger.info(f"{user.name} viewed task ID {todo_id}.")
+                    CH.chat_logger.info(f"{user.name} viewed task ID {todo_id}.")
                 else:
                     await send_chat_message(f"{user.name}, task ID {todo_id} does not exist.")
-                    chat_logger.warning(f"{user.name} tried to view non-existing task ID {todo_id}.")
+                    CH.chat_logger.warning(f"{user.name} tried to view non-existing task ID {todo_id}.")
             except ValueError:
                 await send_chat_message(f"{user.name}, please provide a valid task ID to view.")
-                chat_logger.warning(f"{user.name} provided invalid task ID for viewing.")
+                CH.chat_logger.warning(f"{user.name} provided invalid task ID for viewing.")
         else:
             await send_chat_message(f"{user.name}, please provide the task ID to view.")
-            chat_logger.warning(f"{user.name} did not provide task ID for viewing.")
+            CH.chat_logger.warning(f"{user.name} did not provide task ID for viewing.")
 
 def parse_todolist_category_ids(categories=()):
     if not categories:
@@ -20553,7 +20275,7 @@ async def todolist_command_handler(ctx, connection, category_ids=None):
         if category_ids is not None:
             if not category_ids:
                 await send_chat_message(f"{user.name}, please provide a valid category ID for the to-do list.")
-                chat_logger.info(f"{user.name} requested the to-do list with invalid category IDs.")
+                CH.chat_logger.info(f"{user.name} requested the to-do list with invalid category IDs.")
                 return
 
             placeholders = ','.join(['%s'] * len(category_ids))
@@ -20565,7 +20287,7 @@ async def todolist_command_handler(ctx, connection, category_ids=None):
             valid_ids = [row['id'] for row in valid_categories]
             if not valid_ids:
                 await send_chat_message(f"{user.name}, no matching to-do categories were found.")
-                chat_logger.info(f"{user.name} requested the to-do list for unknown category IDs: {category_ids}.")
+                CH.chat_logger.info(f"{user.name} requested the to-do list for unknown category IDs: {category_ids}.")
                 return
 
             cat_placeholders = ','.join(['%s'] * len(valid_ids))
@@ -20582,14 +20304,14 @@ async def todolist_command_handler(ctx, connection, category_ids=None):
         tasks = await cursor.fetchall()
         if not tasks:
             await send_chat_message(f"{user.name}, there are no tasks on the to-do list right now.")
-            chat_logger.info(f"{user.name} viewed the to-do list (empty).")
+            CH.chat_logger.info(f"{user.name} viewed the to-do list (empty).")
             return
         parts = []
         for task in tasks:
             status = '✓' if task.get('completed') == 'Yes' else '○'
             parts.append(f"{status} #{task['id']}: {task['objective']}")
         await send_chat_message(f"{list_label}: {' | '.join(parts)}")
-        chat_logger.info(f"{user.name} viewed the to-do list.")
+        CH.chat_logger.info(f"{user.name} viewed the to-do list.")
 
 # Function to get Category Names for the ToDo List
 async def fetch_category_name(cursor, category_id):
@@ -20608,7 +20330,7 @@ def notes_schema_missing(err):
 # Function to emit metadata-only NOTES_UPDATED WebSocket event
 async def emit_notes_updated(action, note_id=None, folder_id=None, source="chat"):
     payload = {
-        "code": API_TOKEN,
+        "code": CH.API_TOKEN,
         "action": str(action or "updated")[:64],
         "note_id": int(note_id) if note_id is not None else None,
         "folder_id": int(folder_id) if folder_id is not None else None,
@@ -20616,12 +20338,12 @@ async def emit_notes_updated(action, note_id=None, folder_id=None, source="chat"
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     try:
-        if specterSocket and getattr(specterSocket, "connected", False):
-            await specterSocket.emit("NOTES_UPDATED", payload)
+        if CH.specterSocket and getattr(CH.specterSocket, "connected", False):
+            await CH.specterSocket.emit("NOTES_UPDATED", payload)
         else:
-            websocket_logger.debug(f"[NOTES] WebSocket not connected; skipped NOTES_UPDATED ({action})")
+            CH.websocket_logger.debug(f"[NOTES] WebSocket not connected; skipped NOTES_UPDATED ({action})")
     except Exception as e:
-        websocket_logger.warning(f"[NOTES] Failed to emit NOTES_UPDATED: {e}")
+        CH.websocket_logger.warning(f"[NOTES] Failed to emit NOTES_UPDATED: {e}")
 
 # Function to format a note into a single-line Twitch-chat-safe excerpt
 def format_note_chat_excerpt(note, max_length=MAX_CHAT_MESSAGE_LENGTH):
@@ -20660,7 +20382,7 @@ async def notes_list_handler(ctx, connection, query_text=""):
         "ORDER BY n.pinned DESC, n.updated_at DESC, n.id DESC "
         "LIMIT 5"
     )
-    members_url = f"https://members.botofthespecter.com/{CHANNEL_NAME}/"
+    members_url = f"https://members.botofthespecter.com/{CH.CHANNEL_NAME}/"
     async with connection.cursor(DictCursor) as cursor:
         await cursor.execute(sql, params)
         rows = await cursor.fetchall()
@@ -20669,7 +20391,7 @@ async def notes_list_handler(ctx, connection, query_text=""):
             await send_chat_message(f"{user.name}, no matching notes found. View public notes at {members_url}")
         else:
             await send_chat_message(f"{user.name}, there are no notes available right now. View public notes at {members_url}")
-        chat_logger.info(f"{user.name} listed notes (empty, query={search_term!r}).")
+        CH.chat_logger.info(f"{user.name} listed notes (empty, query={search_term!r}).")
         return
     prefix = "Notes: "
     suffix = f" — {members_url}"
@@ -20692,7 +20414,7 @@ async def notes_list_handler(ctx, connection, query_text=""):
         item = f"#{rows[0]['id']}: {clean_title}"
         parts.append((item[:max(1, budget - 3)].rstrip() + "...") if len(item) > budget else item)
     await send_chat_message(f"{prefix}{' | '.join(parts)}{suffix}")
-    chat_logger.info(f"{user.name} listed {len(parts)} note(s) (query={search_term!r}).")
+    CH.chat_logger.info(f"{user.name} listed {len(parts)} note(s) (query={search_term!r}).")
 
 # Function to view a single public or mod note excerpt in chat (never echoes private notes)
 async def note_view_handler(ctx, connection, lookup_text):
@@ -20702,7 +20424,7 @@ async def note_view_handler(ctx, connection, lookup_text):
         await send_chat_message(f"{user.name}, please provide a note ID or title: !note <id|title>")
         return
     is_mod = await command_permissions("mod", user)
-    is_broadcaster = (user.name == CHANNEL_NAME or user.name == bot_owner)
+    is_broadcaster = (user.name == CH.CHANNEL_NAME or user.name == bot_owner)
     async with connection.cursor(DictCursor) as cursor:
         if query.isdigit():
             note_id = int(query)
@@ -20714,13 +20436,13 @@ async def note_view_handler(ctx, connection, lookup_text):
             vis = row.get("visibility") or "private"
             if vis == "private":
                 await send_chat_message(f"{user.name}, note #{note_id} is private and can only be viewed in the dashboard.")
-                chat_logger.info(f"{user.name} requested private note #{note_id}; blocked from chat.")
+                CH.chat_logger.info(f"{user.name} requested private note #{note_id}; blocked from chat.")
                 return
             if vis == "mod" and not is_mod:
                 await send_chat_message(f"{user.name}, note #{note_id} is restricted to moderators.")
                 return
             await send_chat_message(format_note_chat_excerpt(row))
-            chat_logger.info(f"{user.name} viewed note #{note_id}.")
+            CH.chat_logger.info(f"{user.name} viewed note #{note_id}.")
             return
         allowed_visibilities = ("public", "mod") if is_mod else ("public",)
         vis_placeholders = ", ".join(["%s"] * len(allowed_visibilities))
@@ -20741,7 +20463,7 @@ async def note_view_handler(ctx, connection, lookup_text):
             row = await cursor.fetchone()
         if row:
             await send_chat_message(format_note_chat_excerpt(row))
-            chat_logger.info(f"{user.name} viewed note #{row['id']} by title lookup.")
+            CH.chat_logger.info(f"{user.name} viewed note #{row['id']} by title lookup.")
             return
         if is_broadcaster:
             await cursor.execute(
@@ -20751,7 +20473,7 @@ async def note_view_handler(ctx, connection, lookup_text):
             priv_row = await cursor.fetchone()
             if priv_row:
                 await send_chat_message(f"{user.name}, note #{priv_row['id']} is private and can only be viewed in the dashboard.")
-                chat_logger.info(f"{user.name} requested private note #{priv_row['id']} by title; blocked from chat.")
+                CH.chat_logger.info(f"{user.name} requested private note #{priv_row['id']} by title; blocked from chat.")
                 return
         await send_chat_message(f"{user.name}, no matching note was found.")
 
@@ -20785,7 +20507,7 @@ async def note_add_handler(ctx, connection, raw_text):
         await connection.commit()
     await emit_notes_updated("create", note_id=note_id, folder_id=None, source="chat")
     await send_chat_message(f'{user.name}, saved mod note #{note_id}: "{title}"')
-    chat_logger.info(f"{user.name} added mod note #{note_id} ('{title}').")
+    CH.chat_logger.info(f"{user.name} added mod note #{note_id} ('{title}').")
 
 # Function to append a line to an existing mod or public note from chat
 async def note_append_handler(ctx, connection, raw_text):
@@ -20817,7 +20539,7 @@ async def note_append_handler(ctx, connection, raw_text):
         await connection.commit()
     await emit_notes_updated("append", note_id=note_id, folder_id=row.get("folder_id"), source="chat")
     await send_chat_message(f'{user.name}, appended to note #{note_id} ("{row["title"]}").')
-    chat_logger.info(f"{user.name} appended to note #{note_id}.")
+    CH.chat_logger.info(f"{user.name} appended to note #{note_id}.")
 
 # Function to pin or unpin an existing mod or public note from chat
 async def note_pin_handler(ctx, connection, raw_text, pinned=True):
@@ -20843,7 +20565,7 @@ async def note_pin_handler(ctx, connection, raw_text, pinned=True):
     await emit_notes_updated(action_name, note_id=note_id, folder_id=row.get("folder_id"), source="chat")
     state_word = "pinned" if pinned else "unpinned"
     await send_chat_message(f'{user.name}, note #{note_id} ("{row["title"]}") has been {state_word}.')
-    chat_logger.info(f"{user.name} {state_word} note #{note_id}.")
+    CH.chat_logger.info(f"{user.name} {state_word} note #{note_id}.")
 
 # Function to initiate pending deletion for a mod or public note
 async def note_delete_request_handler(ctx, connection, raw_text):
@@ -20862,18 +20584,18 @@ async def note_delete_request_handler(ctx, connection, raw_text):
         if (row.get("visibility") or "private") == "private":
             await send_chat_message(f"{user.name}, note #{note_id} is private and cannot be deleted from chat.")
             return
-        pending_note_removals[str(user.id)] = note_id
+        CH.pending_note_removals[str(user.id)] = note_id
         await send_chat_message(f'{user.name}, please use !note confirm to delete note #{note_id} ("{row["title"]}").')
-        chat_logger.info(f"{user.name} requested deletion of note #{note_id}.")
+        CH.chat_logger.info(f"{user.name} requested deletion of note #{note_id}.")
 
 # Function to confirm and execute a pending note deletion
 async def note_confirm_removal(ctx, connection):
     user = ctx.author
     user_key = str(user.id)
-    if user_key not in pending_note_removals:
+    if user_key not in CH.pending_note_removals:
         await send_chat_message(f"{user.name}, you have no pending note deletion to confirm.")
         return
-    note_id = pending_note_removals.pop(user_key)
+    note_id = CH.pending_note_removals.pop(user_key)
     async with connection.cursor(DictCursor) as cursor:
         await cursor.execute("SELECT id, folder_id, visibility FROM notes WHERE id = %s LIMIT 1", (note_id,))
         row = await cursor.fetchone()
@@ -20887,7 +20609,7 @@ async def note_confirm_removal(ctx, connection):
         await connection.commit()
     await emit_notes_updated("delete", note_id=note_id, folder_id=row.get("folder_id"), source="chat")
     await send_chat_message(f"{user.name}, note #{note_id} has been deleted.")
-    chat_logger.info(f"{user.name} confirmed deletion of note #{note_id}.")
+    CH.chat_logger.info(f"{user.name} confirmed deletion of note #{note_id}.")
 
 # Function to start subathon timer
 # A paused subathon keeps its time left; a stopped or expired one is paused with nothing left, so it can't be resumed
@@ -20899,7 +20621,7 @@ def subathon_has_time_saved(subathon_state):
 async def start_subathon(ctx):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             subathon_state = await get_subathon_state()
             if subathon_state and not subathon_state["paused"]:
@@ -20936,7 +20658,7 @@ async def stop_subathon(ctx):
     subathon_state = await get_subathon_state()
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             # Stop ends a running subathon or a paused one, clearing the saved time so it can't be resumed
             if subathon_state and (not subathon_state["paused"] or subathon_has_time_saved(subathon_state)):
@@ -20955,7 +20677,7 @@ async def stop_subathon(ctx):
 async def pause_subathon(ctx):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             subathon_state = await get_subathon_state()
             if subathon_state and not subathon_state["paused"]:
@@ -20981,7 +20703,7 @@ async def pause_subathon(ctx):
 async def resume_subathon(ctx):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             subathon_state = await get_subathon_state()
             if subathon_state and subathon_state["paused"]:
@@ -21010,7 +20732,7 @@ async def resume_subathon(ctx):
 async def addtime_subathon(ctx, minutes):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             subathon_state = await get_subathon_state()
             if subathon_state and not subathon_state["paused"]:
@@ -21063,7 +20785,7 @@ async def subathon_countdown():
                 await send_chat_message(f"Subathon has ended!")
                 connection = None
                 try:
-                    connection = await mysql_handler.get_connection()
+                    connection = await CH.mysql_handler.get_connection()
                     async with connection.cursor(DictCursor) as cursor:
                         await cursor.execute("UPDATE subathon SET paused = %s WHERE id = %s", (True, subathon_state["id"]))
                         await connection.commit()
@@ -21083,7 +20805,7 @@ async def get_subathon_add_minutes(column):
         return 0
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute(f"SELECT {column} FROM subathon_settings ORDER BY id DESC LIMIT 1")
             row = await cursor.fetchone()
@@ -21095,7 +20817,7 @@ async def get_subathon_add_minutes(column):
 async def get_subathon_state():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT * FROM subathon ORDER BY id DESC LIMIT 1")
             return await cursor.fetchone()
@@ -21113,7 +20835,7 @@ async def midnight():
             if tz_loaded_at is None or time.monotonic() - tz_loaded_at >= 600:
                 connection = None
                 try:
-                    connection = await mysql_handler.get_connection()
+                    connection = await CH.mysql_handler.get_connection()
                     async with connection.cursor(DictCursor) as cursor:
                         await cursor.execute("SELECT timezone FROM profile")
                         result = await cursor.fetchone()
@@ -21121,7 +20843,7 @@ async def midnight():
                     if connection:
                         await connection.release()
                 if tz_loaded_at is None and not (result and result.get("timezone")):
-                    bot_logger.info("No timezone set for the user. Defaulting to UTC.")
+                    CH.bot_logger.info("No timezone set for the user. Defaulting to UTC.")
                 tz = resolve_profile_timezone(result.get("timezone") if result else None)
                 tz_loaded_at = time.monotonic()
             # Get the current time in the user's timezone
@@ -21135,14 +20857,14 @@ async def midnight():
                 cur_date = current_time.strftime("%d %B %Y")
                 cur_time = current_time.strftime("%I %p")
                 cur_day = current_time.strftime("%A")
-                if stream_online:
+                if CH.stream_online:
                     message = f"Welcome to {cur_day}, {cur_date}. It's currently {cur_time}. Good morning everyone!"
                     await send_chat_message(message)
                 # Sleep for 120 seconds to avoid sending the message multiple times
                 await sleep(120)
                 continue
         except Exception as e:
-            bot_logger.error(f"An error occurred in midnight function: {e}")
+            CH.bot_logger.error(f"An error occurred in midnight function: {e}")
         # Sleep for 10 seconds before checking again
         await sleep(10)
 
@@ -21150,7 +20872,7 @@ async def reload_env_vars():
     # Load in all the globals
     global SQL_HOST, SQL_USER, SQL_PASSWORD, ADMIN_API_KEY
     global OAUTH_TOKEN, CLIENT_ID, CLIENT_SECRET, TWITCH_GQL
-    global SHAZAM_API, STEAM_API, EXCHANGE_RATE_API_KEY, HYPERATE_API_KEY, CHANNEL_AUTH
+    global SHAZAM_API, STEAM_API, EXCHANGE_RATE_API_KEY, HYPERATE_API_KEY
     global TWITCH_OAUTH_API_TOKEN, TWITCH_OAUTH_API_CLIENT_ID
     global OPENAI_API_KEY
     global SSH_USERNAME, SSH_PASSWORD, SSH_HOSTS
@@ -21185,12 +20907,12 @@ async def reload_env_vars():
         'BILLING': os.getenv('BILLING-HOST')
     }
     # Log or handle any environment variable updates
-    bot_logger.info("Reloaded environment variables")
+    CH.bot_logger.info("Reloaded environment variables")
 
 async def get_point_settings():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("""
                 SELECT 
@@ -21220,7 +20942,7 @@ async def get_point_settings():
             else:
                 return None
     except Exception as e:
-        bot_logger.error(f"Error fetching bot settings: {e}")
+        CH.bot_logger.error(f"Error fetching bot settings: {e}")
         return None
     finally:
         if connection:
@@ -21303,7 +21025,7 @@ async def point_store_checkout(connection, cursor, *, settings, item, user_id, u
                     payload = decoded
         except Exception:
             payload = {}
-    async with _store_purchase_locks[str(user_id)]:
+    async with CH._store_purchase_locks[str(user_id)]:
         # Cooldowns / caps (read-only; before transaction)
         await cursor.execute("SHOW TABLES LIKE 'point_store_purchases'")
         has_purchases = bool(await cursor.fetchone())
@@ -21370,7 +21092,7 @@ async def point_store_checkout(connection, cursor, *, settings, item, user_id, u
                     raise RuntimeError("This item is out of stock.")
 
             # The broadcaster has unlimited points, so the purchase is not charged
-            is_broadcaster = str(user_id) == str(CHANNEL_ID)
+            is_broadcaster = str(user_id) == str(CH.CHANNEL_ID)
             if is_broadcaster:
                 await cursor.execute("SELECT points FROM bot_points WHERE user_id = %s LIMIT 1", (user_id,))
             else:
@@ -21432,34 +21154,34 @@ async def point_store_fulfill_media(item, payload):
         elif item_type == "tts" and payload.get("text"):
             safe_create_task(websocket_notice(event="TTS", text=str(payload["text"])))
     except Exception as e:
-        bot_logger.error(f"[STORE] fulfill media error: {e}")
+        CH.bot_logger.error(f"[STORE] fulfill media error: {e}")
 
 async def known_users():
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
-        headers = {"Authorization": f"Bearer {CHANNEL_AUTH}","Client-Id": CLIENT_ID,"Content-Type": "application/json"}
+        connection = await CH.mysql_handler.get_connection()
+        headers = {"Authorization": f"Bearer {CH.CHANNEL_AUTH}","Client-Id": CLIENT_ID,"Content-Type": "application/json"}
         async with httpClientSession() as session:
             # Get all the mods and put them into the database
-            url_mods = f'https://api.twitch.tv/helix/moderation/moderators?broadcaster_id={CHANNEL_ID}'
+            url_mods = f'https://api.twitch.tv/helix/moderation/moderators?broadcaster_id={CH.CHANNEL_ID}'
             async with session.get(url_mods, headers=headers) as response:
                 if response.status == 200:
                     data = await response.json()
                     moderators = data.get('data', [])
                     mod_list = [(mod['user_name'], "MOD") for mod in moderators]
                 else:
-                    api_logger.error(f"Failed to fetch moderators: {response.status} - {await response.text()}")
+                    CH.api_logger.error(f"Failed to fetch moderators: {response.status} - {await response.text()}")
                     mod_list = []
             # Get all the VIPs and put them into the database
-            url_vips = f'https://api.twitch.tv/helix/channels/vips?broadcaster_id={CHANNEL_ID}'
+            url_vips = f'https://api.twitch.tv/helix/channels/vips?broadcaster_id={CH.CHANNEL_ID}'
             async with session.get(url_vips, headers=headers) as response:
                 if response.status == 200:
                     data = await response.json()
                     vips = data.get('data', [])
                     vip_list = [(vip['user_name'], "VIP") for vip in vips]
                 else:
-                    api_logger.error(f"Failed to fetch VIPs: {response.status} - {await response.text()}")
+                    CH.api_logger.error(f"Failed to fetch VIPs: {response.status} - {await response.text()}")
                     vip_list = []
         # Combine lists, prioritizing MOD over VIP for users in both
         user_groups = {}
@@ -21475,48 +21197,48 @@ async def known_users():
                 )
                 await connection.commit()
     except asyncioCancelledError:
-        bot_logger.info("known_users task was cancelled")
+        CH.bot_logger.info("known_users task was cancelled")
         raise
     except Exception as e:
-        bot_logger.error(f"An error occurred in known_users: {e}")
+        CH.bot_logger.error(f"An error occurred in known_users: {e}")
     finally:
         if connection:
             await connection.release()
 
 
 async def check_premium_feature(user):
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID, CHANNEL_NAME, bot_owner
-    api_logger.info("Starting premium feature check")
+    global CLIENT_ID, bot_owner
+    CH.api_logger.info("Starting premium feature check")
     if user == bot_owner:
-        api_logger.info("User is bot owner, returning 4000")
+        CH.api_logger.info("User is bot owner, returning 4000")
         return 4000
     connection = None
     try:
-        connection = await mysql_handler.get_connection(db_name="website")
+        connection = await CH.mysql_handler.get_connection(db_name="website")
         async with connection.cursor(DictCursor) as cursor:
-            await cursor.execute("SELECT beta_access FROM users WHERE username = %s", (CHANNEL_NAME.lower(),))
+            await cursor.execute("SELECT beta_access FROM users WHERE username = %s", (CH.CHANNEL_NAME.lower(),))
             result = await cursor.fetchone()
             if result and result['beta_access'] == 1:
-                api_logger.info("User has beta access, returning 4000")
+                CH.api_logger.info("User has beta access, returning 4000")
                 return 4000
-        api_logger.info("User does not have beta access, checking subscription")
-        twitch_subscriptions_url = f"https://api.twitch.tv/helix/subscriptions/user?broadcaster_id=140296994&user_id={CHANNEL_ID}"
-        headers = {"Client-ID": CLIENT_ID,"Authorization": f"Bearer {CHANNEL_AUTH}",}
-        api_logger.info(f"Fetching subscription from {twitch_subscriptions_url}")
+        CH.api_logger.info("User does not have beta access, checking subscription")
+        twitch_subscriptions_url = f"https://api.twitch.tv/helix/subscriptions/user?broadcaster_id=140296994&user_id={CH.CHANNEL_ID}"
+        headers = {"Client-ID": CLIENT_ID,"Authorization": f"Bearer {CH.CHANNEL_AUTH}",}
+        CH.api_logger.info(f"Fetching subscription from {twitch_subscriptions_url}")
         async with httpClientSession() as session:
             async with session.get(twitch_subscriptions_url, headers=headers) as response:
                 response.raise_for_status()
                 data = await response.json()
-                api_logger.info(f"Subscription data: {data}")
+                CH.api_logger.info(f"Subscription data: {data}")
                 if data.get("data"):
                     tier = int(data["data"][0]["tier"])
-                    api_logger.info(f"User is subscribed with tier {tier}")
+                    CH.api_logger.info(f"User is subscribed with tier {tier}")
                     return tier
                 else:
-                    api_logger.info("User is not subscribed, returning 0")
+                    CH.api_logger.info("User is not subscribed, returning 0")
                     return 0  # Return 0 if not subscribed
     except Exception as e:
-        api_logger.error(f"Error in check_premium_feature: {e}")
+        CH.api_logger.error(f"Error in check_premium_feature: {e}")
         return 0
     finally:
         if connection:
@@ -21525,35 +21247,35 @@ async def check_premium_feature(user):
 # Specter reruns reach Twitch as normal live streams, so this check covers Twitch's no-markers-on-reruns rule
 async def specter_rerun_live():
     try:
-        async with await mysql_handler.get_connection(db_name="website") as connection:
+        async with await CH.mysql_handler.get_connection(db_name="website") as connection:
             async with connection.cursor(DictCursor) as cursor:
-                await cursor.execute("SELECT id FROM vod_reruns WHERE username = %s AND status = 'live' LIMIT 1", (CHANNEL_NAME,))
+                await cursor.execute("SELECT id FROM vod_reruns WHERE username = %s AND status = 'live' LIMIT 1", (CH.CHANNEL_NAME,))
                 return await cursor.fetchone() is not None
     except Exception as e:
-        twitch_logger.warning(f"Could not check for a live rerun: {e}")
+        CH.twitch_logger.warning(f"Could not check for a live rerun: {e}")
         return False
 
 # Make a Stream Marker for events; with_reason=True returns (ok, reason): offline, rerun, vod_disabled, failed
 async def make_stream_marker(description: str, with_reason: bool = False):
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     def result(ok, reason=""):
         return (ok, reason) if with_reason else ok
     # Validate description
     if not description or not description.strip():
-        twitch_logger.error("Stream marker description cannot be empty")
+        CH.twitch_logger.error("Stream marker description cannot be empty")
         return result(False, "failed")
     if len(description) > 140:
-        twitch_logger.error(f"Stream marker description too long: {len(description)} characters (max 140)")
+        CH.twitch_logger.error(f"Stream marker description too long: {len(description)} characters (max 140)")
         return result(False, "failed")
     # Markers only work on a live stream, and never on a rerun
-    if not stream_online:
-        twitch_logger.info("Skipped stream marker: the stream is offline")
+    if not CH.stream_online:
+        CH.twitch_logger.info("Skipped stream marker: the stream is offline")
         return result(False, "offline")
     if await specter_rerun_live():
-        twitch_logger.info("Skipped stream marker: a rerun is playing")
+        CH.twitch_logger.info("Skipped stream marker: a rerun is playing")
         return result(False, "rerun")
-    payload = {"user_id": CHANNEL_ID,"description": description.strip()}
-    headers = {"Client-ID": CLIENT_ID,"Authorization": f"Bearer {CHANNEL_AUTH}","Content-Type": "application/json"}
+    payload = {"user_id": CH.CHANNEL_ID,"description": description.strip()}
+    headers = {"Client-ID": CLIENT_ID,"Authorization": f"Bearer {CH.CHANNEL_AUTH}","Content-Type": "application/json"}
     timeout = ClientTimeout(total=10)  # 10 second timeout
     try:
         async with httpClientSession() as session:
@@ -21562,14 +21284,14 @@ async def make_stream_marker(description: str, with_reason: bool = False):
                     try:
                         data = await marker_response.json()
                         marker_id = data.get("data", [{}])[0].get("id")
-                        twitch_logger.info(f"Stream marker created successfully with ID: {marker_id}")
+                        CH.twitch_logger.info(f"Stream marker created successfully with ID: {marker_id}")
                         return result(True)
                     except (aiohttpClientError, json.JSONDecodeError) as e:
-                        twitch_logger.error(f"Failed to parse response JSON: {e}")
+                        CH.twitch_logger.error(f"Failed to parse response JSON: {e}")
                         return result(False, "failed")
                 else:
                     response_text = await marker_response.text()
-                    twitch_logger.error(f"Failed to create stream marker: HTTP {marker_response.status} - {response_text}")
+                    CH.twitch_logger.error(f"Failed to create stream marker: HTTP {marker_response.status} - {response_text}")
                     # Twitch refuses markers when the channel doesn't save past broadcasts (VODs)
                     lowered = response_text.lower()
                     if "video on demand" in lowered or "vod" in lowered:
@@ -21578,13 +21300,13 @@ async def make_stream_marker(description: str, with_reason: bool = False):
                         return result(False, "offline")
                     return result(False, "failed")
     except asyncioTimeoutError as e:
-        twitch_logger.error(f"Timeout creating stream marker: {e}")
+        CH.twitch_logger.error(f"Timeout creating stream marker: {e}")
         return result(False, "failed")
     except aiohttpClientError as e:
-        twitch_logger.error(f"Client error creating stream marker: {e}")
+        CH.twitch_logger.error(f"Client error creating stream marker: {e}")
         return result(False, "failed")
     except Exception as e:
-        twitch_logger.error(f"Unexpected error creating stream marker: {e}")
+        CH.twitch_logger.error(f"Unexpected error creating stream marker: {e}")
         return result(False, "failed")
 
 # Function to check if a URL or domain matches whitelisted or blacklisted URLs
@@ -21596,7 +21318,7 @@ async def match_domain_or_link(message, domain_list, use_regex=False):
                 if re.search(pattern, message, re.IGNORECASE):
                     return True
             except re.error as e:
-                chat_logger.error(f"Invalid regex pattern '{pattern}': {e}")
+                CH.chat_logger.error(f"Invalid regex pattern '{pattern}': {e}")
                 continue
         else:
             # Literal domain match: not part of a longer name on either side (so "bad.com" matches "bad.com is fun" and "x.bad.com/page" but not "notbad.com" or "bad.com.au")
@@ -21629,10 +21351,10 @@ async def periodic_watch_time_update():
 
 # Function to get a list of users that are active in chat
 async def fetch_active_users():
-    global CLIENT_ID, CHANNEL_AUTH, CHANNEL_ID
+    global CLIENT_ID
     headers = {
         "Client-ID": CLIENT_ID,
-        "Authorization": f"Bearer {CHANNEL_AUTH}"
+        "Authorization": f"Bearer {CH.CHANNEL_AUTH}"
     }
     url = "https://api.twitch.tv/helix/chat/chatters"
     users = []
@@ -21641,12 +21363,12 @@ async def fetch_active_users():
         try:
             # Get Chatters returns at most 1000 per page; follow the cursor so big chats are fully counted
             while True:
-                params = {"broadcaster_id": CHANNEL_ID, "moderator_id": CHANNEL_ID, "first": "1000"}
+                params = {"broadcaster_id": CH.CHANNEL_ID, "moderator_id": CH.CHANNEL_ID, "first": "1000"}
                 if cursor:
                     params["after"] = cursor
                 async with session.get(url, headers=headers, params=params) as response:
                     if response.status != 200:
-                        bot_logger.error(f"Failed to fetch active users: {response.status} {await response.text()}")
+                        CH.bot_logger.error(f"Failed to fetch active users: {response.status} {await response.text()}")
                         return users
                     data = await response.json()
                 users.extend(data.get("data", []))
@@ -21654,15 +21376,15 @@ async def fetch_active_users():
                 if not cursor:
                     return users
         except Exception as e:
-            bot_logger.error(f"Error fetching active users: {e}")
+            CH.bot_logger.error(f"Error fetching active users: {e}")
             return users
 
 # Function to add time in the database
 async def track_watch_time(active_users):
-    global stream_online
+    pass
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             current_time = int(time.time())
             # Fetch the excluded_users list once
@@ -21688,11 +21410,11 @@ async def track_watch_time(active_users):
                 user_login = user['user_login']
                 if user_id in existing_data:
                     data = existing_data[user_id]
-                    total_live = data['total_watch_time_live'] + (60 if stream_online else 0)
-                    total_offline = data['total_watch_time_offline'] + (60 if not stream_online else 0)
+                    total_live = data['total_watch_time_live'] + (60 if CH.stream_online else 0)
+                    total_offline = data['total_watch_time_offline'] + (60 if not CH.stream_online else 0)
                     updates.append((total_live, total_offline, current_time, user_id))
                 else:
-                    inserts.append((user_id, user_login, 60 if stream_online else 0, 60 if not stream_online else 0, current_time))
+                    inserts.append((user_id, user_login, 60 if CH.stream_online else 0, 60 if not CH.stream_online else 0, current_time))
             # Execute batch updates
             if updates:
                 await cursor.executemany("UPDATE watch_time SET total_watch_time_live = %s, total_watch_time_offline = %s, last_active = %s WHERE user_id = %s", updates)
@@ -21701,30 +21423,30 @@ async def track_watch_time(active_users):
                 await cursor.executemany("INSERT INTO watch_time (user_id, username, total_watch_time_live, total_watch_time_offline, last_active) VALUES (%s, %s, %s, %s, %s) AS new_watch_time ON DUPLICATE KEY UPDATE total_watch_time_live = watch_time.total_watch_time_live + new_watch_time.total_watch_time_live, total_watch_time_offline = watch_time.total_watch_time_offline + new_watch_time.total_watch_time_offline, last_active = new_watch_time.last_active, username = new_watch_time.username", inserts)
             await connection.commit()
     except Exception as e:
-        bot_logger.error(f"Error in track_watch_time: {e}", exc_info=True)
+        CH.bot_logger.error(f"Error in track_watch_time: {e}", exc_info=True)
     finally:
         if connection:
             await connection.release()
 
 async def load_song_request_cache():
-    global song_requests
+    pass
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         loaded = await load_open_song_requests(connection)
         for song_id, info in loaded.items():
-            song_requests.setdefault(song_id, info)
+            CH.song_requests.setdefault(song_id, info)
         if loaded:
-            api_logger.info(f"Restored {len(loaded)} open song request(s) from the database.")
+            CH.api_logger.info(f"Restored {len(loaded)} open song request(s) from the database.")
     except Exception as e:
-        api_logger.error(f"Could not restore open song requests: {e}")
+        CH.api_logger.error(f"Could not restore open song requests: {e}")
     finally:
         if connection:
             await connection.release()
 
 # Function to periodically check the queue
 async def check_song_requests():
-    global song_requests
+    pass
     while True:
         await sleep(180)
         access_token = await get_spotify_access_token()
@@ -21732,19 +21454,19 @@ async def check_song_requests():
             continue
         connection = None
         try:
-            connection = await mysql_handler.get_connection()
-            if not song_requests:
+            connection = await CH.mysql_handler.get_connection()
+            if not CH.song_requests:
                 loaded = await load_open_song_requests(connection)
                 for song_id, info in loaded.items():
-                    song_requests.setdefault(song_id, info)
-            if not song_requests:
+                    CH.song_requests.setdefault(song_id, info)
+            if not CH.song_requests:
                 continue
             headers = {"Authorization": f"Bearer {access_token}"}
             queue_url = "https://api.spotify.com/v1/me/player/queue"
             async with httpClientSession() as session:
                 async with session.get(queue_url, headers=headers) as response:
                     if response.status != 200:
-                        api_logger.error(f"Failed to fetch queue from Spotify, status code: {response.status}")
+                        CH.api_logger.error(f"Failed to fetch queue from Spotify, status code: {response.status}")
                         continue
                     data = await response.json()
             if not data or "queue" not in data:
@@ -21753,11 +21475,11 @@ async def check_song_requests():
             currently_playing = data.get("currently_playing")
             if currently_playing and "uri" in currently_playing:
                 queue_ids.add(currently_playing["uri"])
-            removed = await sync_song_request_cache(connection, song_requests, queue_ids)
+            removed = await sync_song_request_cache(connection, CH.song_requests, queue_ids)
             for _song_id, song_info in removed:
-                api_logger.info(f"Song \"{song_info.get('song_name')} by {song_info.get('artist_name')}\" removed from tracking list.")
+                CH.api_logger.info(f"Song \"{song_info.get('song_name')} by {song_info.get('artist_name')}\" removed from tracking list.")
         except Exception as e:
-            api_logger.error(f"Failed to sync open song requests: {e}")
+            CH.api_logger.error(f"Failed to sync open song requests: {e}")
         finally:
             if connection:
                 await connection.release()
@@ -21775,7 +21497,7 @@ async def return_the_action_back(ctx, author, action):
     display_action = "high five" if action == "highfive" else action
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute(
                 f'INSERT INTO {table} (username, {column}) VALUES (%s, 1) '
@@ -21794,15 +21516,15 @@ async def return_the_action_back(ctx, author, action):
 
 # Function to remove the temp user from the shoutout_user dict
 async def remove_shoutout_user(username: str, delay: int):
-    global shoutout_user
+    pass
     await sleep(delay)
     key = (username or "").lower()
-    if isinstance(shoutout_user, dict) and key in shoutout_user:
-        del shoutout_user[key]
-        chat_logger.info(f"Removed temporary shoutout data for {username}")
-    elif isinstance(shoutout_user, dict) and username in shoutout_user:
-        del shoutout_user[username]
-        chat_logger.info(f"Removed temporary shoutout data for {username}")
+    if isinstance(CH.shoutout_user, dict) and key in CH.shoutout_user:
+        del CH.shoutout_user[key]
+        CH.chat_logger.info(f"Removed temporary shoutout data for {username}")
+    elif isinstance(CH.shoutout_user, dict) and username in CH.shoutout_user:
+        del CH.shoutout_user[username]
+        CH.chat_logger.info(f"Removed temporary shoutout data for {username}")
 
 # Helper function to format duration
 def format_duration(duration_seconds):
@@ -21817,13 +21539,13 @@ def format_duration(duration_seconds):
 
 # Helper function to get ad settings with caching (refreshed every minute to ensure accuracy)
 async def get_ad_settings():
-    global ad_settings_cache, ad_settings_cache_time
+    pass
     current_time = time.time()
-    if ad_settings_cache and (current_time - ad_settings_cache_time) < CACHE_DURATION:
-        return ad_settings_cache
+    if CH.ad_settings_cache and (current_time - CH.ad_settings_cache_time) < CACHE_DURATION:
+        return CH.ad_settings_cache
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT * FROM ad_notice_settings WHERE id = 1")
             settings = await cursor.fetchone()
@@ -21833,7 +21555,7 @@ async def get_ad_settings():
                 except (TypeError, ValueError):
                     _raid_window = 10
                 _raid_window = max(1, min(30, _raid_window))
-                ad_settings_cache = {
+                CH.ad_settings_cache = {
                     'ad_start_message': settings.get("ad_start_message", "Ads are running for (duration). We'll be right back after these ads."),
                     'ad_end_message': settings.get("ad_end_message", "Thanks for sticking with us through the ads! Welcome back, everyone!"),
                     'ad_upcoming_message': settings.get("ad_upcoming_message", "Heads up! An ad break is coming up in (minutes) minutes and will last (duration)."),
@@ -21852,7 +21574,7 @@ async def get_ad_settings():
                     'raid_ad_snooze_message': settings.get("raid_ad_snooze_message") or "Snoozed the next ad for the raid from (user).",
                 }
             else:
-                ad_settings_cache = {
+                CH.ad_settings_cache = {
                     'ad_start_message': "Ads are running for (duration). We'll be right back after these ads.",
                     'ad_end_message': "Thanks for sticking with us through the ads! Welcome back, everyone!",
                     'ad_upcoming_message': "Heads up! An ad break is coming up in (minutes) minutes and will last (duration).",
@@ -21871,23 +21593,23 @@ async def get_ad_settings():
                     'raid_ad_snooze_message': "Snoozed the next ad for the raid from (user).",
                 }
             # Ensure messages are distinct to avoid confusion
-            if ad_settings_cache['ad_upcoming_message'] == ad_settings_cache['ad_snoozed_message']:
-                ad_settings_cache['ad_upcoming_message'] = "Heads up! An ad break is coming up in (minutes) minutes and will last (duration)."
-                ad_settings_cache['ad_snoozed_message'] = "Ads have been snoozed."
-            ad_settings_cache_time = current_time
-            return ad_settings_cache
+            if CH.ad_settings_cache['ad_upcoming_message'] == CH.ad_settings_cache['ad_snoozed_message']:
+                CH.ad_settings_cache['ad_upcoming_message'] = "Heads up! An ad break is coming up in (minutes) minutes and will last (duration)."
+                CH.ad_settings_cache['ad_snoozed_message'] = "Ads have been snoozed."
+            CH.ad_settings_cache_time = current_time
+            return CH.ad_settings_cache
     except Exception as e:
         # Log full exception and fall back to defaults so ad-notice paths can continue
         try:
-            api_logger.error(f"Error fetching ad settings from DB: {e}")
+            CH.api_logger.error(f"Error fetching ad settings from DB: {e}")
         except Exception:
             # If api_logger is not available for some reason, fallback to bot_logger
             try:
-                bot_logger.error(f"Error fetching ad settings from DB: {e}")
+                CH.bot_logger.error(f"Error fetching ad settings from DB: {e}")
             except Exception:
                 pass
         # Ensure we still return reasonable defaults so ad notifications continue
-        ad_settings_cache = {
+        CH.ad_settings_cache = {
             'ad_start_message': "Ads are running for (duration). We'll be right back after these ads.",
             'ad_end_message': "Thanks for sticking with us through the ads! Welcome back, everyone!",
             'ad_upcoming_message': "Heads up! An ad break is coming up in (minutes) minutes and will last (duration).",
@@ -21905,8 +21627,8 @@ async def get_ad_settings():
             'enable_raid_ad_snooze_message': True,
             'raid_ad_snooze_message': "Snoozed the next ad for the raid from (user).",
         }
-        ad_settings_cache_time = current_time
-        return ad_settings_cache
+        CH.ad_settings_cache_time = current_time
+        return CH.ad_settings_cache
     finally:
         if connection:
             await connection.release()
@@ -21948,14 +21670,14 @@ def analyze_chat_vibe(chat_history):
         summary = f"Tone: {tone}. Detected topics: {', '.join(topics) if topics else 'none'}."
         return {"summary": summary, "topics": topics, "tone": tone}
     except Exception as e:
-        event_logger.error(f"Error analyzing chat vibe: {e}")
+        CH.event_logger.error(f"Error analyzing chat vibe: {e}")
         return {"summary": "No recent chat.", "topics": [], "tone": "neutral"}
 
 def try_mark_ad_message_sent_after(success):
-    global last_ad_message_ts
+    pass
     try:
         if success:
-            last_ad_message_ts = datetime.now(timezone.utc).timestamp()
+            CH.last_ad_message_ts = datetime.now(timezone.utc).timestamp()
             return True
     except Exception:
         pass
@@ -21964,7 +21686,7 @@ def try_mark_ad_message_sent_after(success):
 def can_send_ad_message():
     try:
         now_ts = datetime.now(timezone.utc).timestamp()
-        if now_ts - last_ad_message_ts < AD_DEDUPE_COOLDOWN_SECONDS:
+        if now_ts - CH.last_ad_message_ts < AD_DEDUPE_COOLDOWN_SECONDS:
             return False
         return True
     except Exception:
@@ -21976,22 +21698,22 @@ def can_send_1min_ad_notice(next_ad_at):
         return False
     try:
         now_ts = datetime.now(timezone.utc).timestamp()
-        if now_ts - ad_1min_last_notified_ts < AD_1MIN_NOTIFY_COOLDOWN_SECONDS:
+        if now_ts - CH.ad_1min_last_notified_ts < AD_1MIN_NOTIFY_COOLDOWN_SECONDS:
             return False
-        if ad_1min_last_notified_next_ad_at == normalized:
+        if CH.ad_1min_last_notified_next_ad_at == normalized:
             return False
     except Exception:
         return True
     return True
 
 def mark_1min_ad_notice_sent(next_ad_at):
-    global ad_1min_last_notified_ts, ad_1min_last_notified_next_ad_at
+    pass
     normalized = normalize_next_ad_at(next_ad_at)
     if normalized is None:
         return
     try:
-        ad_1min_last_notified_ts = datetime.now(timezone.utc).timestamp()
-        ad_1min_last_notified_next_ad_at = normalized
+        CH.ad_1min_last_notified_ts = datetime.now(timezone.utc).timestamp()
+        CH.ad_1min_last_notified_next_ad_at = normalized
     except Exception:
         pass
 
@@ -22005,59 +21727,59 @@ def normalize_next_ad_at(value):
 
 def mark_bot_initiated_ad_snooze(ttl_seconds=60):
     """Mark that the bot just snoozed an ad so the poller skips generic ad_snoozed chat."""
-    global bot_initiated_ad_snooze_until
+    pass
     try:
-        bot_initiated_ad_snooze_until = datetime.now(timezone.utc).timestamp() + float(ttl_seconds)
+        CH.bot_initiated_ad_snooze_until = datetime.now(timezone.utc).timestamp() + float(ttl_seconds)
     except Exception:
-        bot_initiated_ad_snooze_until = time.time() + float(ttl_seconds)
+        CH.bot_initiated_ad_snooze_until = time.time() + float(ttl_seconds)
 
 def is_bot_initiated_ad_snooze_active():
     """True while the bot-initiated raid-snooze suppression window is open."""
     try:
-        return datetime.now(timezone.utc).timestamp() < bot_initiated_ad_snooze_until
+        return datetime.now(timezone.utc).timestamp() < CH.bot_initiated_ad_snooze_until
     except Exception:
-        return time.time() < bot_initiated_ad_snooze_until
+        return time.time() < CH.bot_initiated_ad_snooze_until
 
 # Function to remember a chat line for AI ad-break messages (timed messages are skipped)
 def record_ad_break_chat(user_name, message_text):
     if not message_text:
         return
-    timed_messages = {m.get('message') for m in active_timed_messages.values() if m.get('message')}
+    timed_messages = {m.get('message') for m in CH.active_timed_messages.values() if m.get('message')}
     if message_text in timed_messages:
         return
-    ad_break_chat_history.append({"user": user_name, "message": message_text, "timestamp": time.time()})
+    CH.ad_break_chat_history.append({"user": user_name, "message": message_text, "timestamp": time.time()})
 
 def clear_ad_break_chat_history(context=""):
     try:
-        ad_break_chat_history.clear()
+        CH.ad_break_chat_history.clear()
         if context:
-                event_logger.info(f"Cleared ad break chat history ({context})")
+                CH.event_logger.info(f"Cleared ad break chat history ({context})")
     except Exception as e:
-        event_logger.error(f"Error clearing ad break chat history ({context or 'unknown'}): {e}")
+        CH.event_logger.error(f"Error clearing ad break chat history ({context or 'unknown'}): {e}")
 
 async def get_remote_instruction_messages(discord=False, ad_messages=False, home_ai=False):
     global OPENAI_INSTRUCTIONS_ENDPOINT, INSTRUCTIONS_CACHE_TTL
-    global _cached_instructions, _cached_instructions_time
-    global _cached_ad_instructions, _cached_ad_instructions_time
-    global _cached_home_instructions, _cached_home_instructions_time
+    pass
+    pass
+    pass
     try:
         now = time.time()
         if ad_messages:
-            if _cached_ad_instructions and (now - _cached_ad_instructions_time) < INSTRUCTIONS_CACHE_TTL:
-                return list(_cached_ad_instructions)
+            if CH._cached_ad_instructions and (now - CH._cached_ad_instructions_time) < INSTRUCTIONS_CACHE_TTL:
+                return list(CH._cached_ad_instructions)
         elif home_ai:
-            if _cached_home_instructions and (now - _cached_home_instructions_time) < INSTRUCTIONS_CACHE_TTL:
-                return list(_cached_home_instructions)
+            if CH._cached_home_instructions and (now - CH._cached_home_instructions_time) < INSTRUCTIONS_CACHE_TTL:
+                return list(CH._cached_home_instructions)
         else:
-            if _cached_instructions and (now - _cached_instructions_time) < INSTRUCTIONS_CACHE_TTL:
+            if CH._cached_instructions and (now - CH._cached_instructions_time) < INSTRUCTIONS_CACHE_TTL:
                 parsed = []
-                if isinstance(_cached_instructions, list):
-                    parsed.extend(_cached_instructions)
-                elif isinstance(_cached_instructions, dict):
-                    if 'system' in _cached_instructions and isinstance(_cached_instructions['system'], str):
-                        parsed.append({'role': 'system', 'content': _cached_instructions['system']})
-                    elif 'messages' in _cached_instructions and isinstance(_cached_instructions['messages'], list):
-                        parsed.extend(_cached_instructions['messages'])
+                if isinstance(CH._cached_instructions, list):
+                    parsed.extend(CH._cached_instructions)
+                elif isinstance(CH._cached_instructions, dict):
+                    if 'system' in CH._cached_instructions and isinstance(CH._cached_instructions['system'], str):
+                        parsed.append({'role': 'system', 'content': CH._cached_instructions['system']})
+                    elif 'messages' in CH._cached_instructions and isinstance(CH._cached_instructions['messages'], list):
+                        parsed.extend(CH._cached_instructions['messages'])
                 return parsed
         params = []
         if discord:
@@ -22071,7 +21793,7 @@ async def get_remote_instruction_messages(discord=False, ad_messages=False, home
         async with httpClientSession() as session:
             async with session.get(url, timeout=10) as resp:
                 if resp.status != 200:
-                    api_logger.error(f"Failed to fetch instructions from {url}: HTTP {resp.status}")
+                    CH.api_logger.error(f"Failed to fetch instructions from {url}: HTTP {resp.status}")
                     return []
                 payload = await resp.json()
         parsed_messages = []
@@ -22083,17 +21805,17 @@ async def get_remote_instruction_messages(discord=False, ad_messages=False, home
             elif 'messages' in payload and isinstance(payload['messages'], list):
                 parsed_messages.extend(payload['messages'])
         if ad_messages:
-            _cached_ad_instructions = parsed_messages
-            _cached_ad_instructions_time = now
+            CH._cached_ad_instructions = parsed_messages
+            CH._cached_ad_instructions_time = now
         elif home_ai:
-            _cached_home_instructions = parsed_messages
-            _cached_home_instructions_time = now
+            CH._cached_home_instructions = parsed_messages
+            CH._cached_home_instructions_time = now
         else:
-            _cached_instructions = payload
-            _cached_instructions_time = now
+            CH._cached_instructions = payload
+            CH._cached_instructions_time = now
         return parsed_messages
     except Exception as e:
-        api_logger.error(f"Error fetching remote instruction messages: {e}")
+        CH.api_logger.error(f"Error fetching remote instruction messages: {e}")
         return []
 
 # Function to parse EventSub/Helix ad timestamps to UTC unix seconds
@@ -22133,9 +21855,9 @@ def parse_ad_break_started_at(value):
 
 # Function to stop a pending ad-end chat routine
 def stop_ad_break_end_routine():
-    global ad_break_end_routine
-    routine = ad_break_end_routine
-    ad_break_end_routine = None
+    pass
+    routine = CH.ad_break_end_routine
+    CH.ad_break_end_routine = None
     if routine is None:
         return
     try:
@@ -22150,7 +21872,7 @@ def stop_ad_break_end_routine():
 async def save_ad_break_state(started_at, duration_seconds, eta_end):
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor() as cursor:
             await cursor.execute(
                 "INSERT INTO ad_break_state (id, started_at, duration_seconds, eta_end, end_notice_sent) VALUES (1, %s, %s, %s, 0) ON DUPLICATE KEY UPDATE started_at = VALUES(started_at), duration_seconds = VALUES(duration_seconds), eta_end = VALUES(eta_end), end_notice_sent = 0",
@@ -22158,7 +21880,7 @@ async def save_ad_break_state(started_at, duration_seconds, eta_end):
             )
             await connection.commit()
     except Exception as e:
-        api_logger.error(f"Error saving ad break state: {e}")
+        CH.api_logger.error(f"Error saving ad break state: {e}")
     finally:
         if connection:
             await connection.release()
@@ -22167,12 +21889,12 @@ async def save_ad_break_state(started_at, duration_seconds, eta_end):
 async def load_ad_break_state():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT started_at, duration_seconds, eta_end, end_notice_sent FROM ad_break_state WHERE id = 1")
             return await cursor.fetchone()
     except Exception as e:
-        api_logger.error(f"Error loading ad break state: {e}")
+        CH.api_logger.error(f"Error loading ad break state: {e}")
         return None
     finally:
         if connection:
@@ -22195,12 +21917,12 @@ def emit_ad_overlay_end():
 async def mark_ad_break_end_sent():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor() as cursor:
             await cursor.execute("UPDATE ad_break_state SET end_notice_sent = 1 WHERE id = 1")
             await connection.commit()
     except Exception as e:
-        api_logger.error(f"Error marking ad break end sent: {e}")
+        CH.api_logger.error(f"Error marking ad break end sent: {e}")
     finally:
         if connection:
             await connection.release()
@@ -22221,28 +21943,28 @@ async def send_ad_break_end_notice():
         try:
             sent_ok = await send_chat_message(settings['ad_end_message'])
         except Exception as e:
-            api_logger.error(f"Exception while sending ad end message ({attempt}): {e}")
+            CH.api_logger.error(f"Exception while sending ad end message ({attempt}): {e}")
         if sent_ok:
             break
-        api_logger.error(f"Ad end message failed to send ({attempt}): {settings.get('ad_end_message')}")
+        CH.api_logger.error(f"Ad end message failed to send ({attempt}): {settings.get('ad_end_message')}")
     if sent_ok:
         try_mark_ad_message_sent_after(True)
         await mark_ad_break_end_sent()
     try:
-        ads_api_url = f"https://api.twitch.tv/helix/channels/ads?broadcaster_id={CHANNEL_ID}"
-        headers = { "Client-ID": CLIENT_ID, "Authorization": f"Bearer {CHANNEL_AUTH}" }
+        ads_api_url = f"https://api.twitch.tv/helix/channels/ads?broadcaster_id={CH.CHANNEL_ID}"
+        headers = { "Client-ID": CLIENT_ID, "Authorization": f"Bearer {CH.CHANNEL_AUTH}" }
         create_task(check_next_ad_after_completion(ads_api_url, headers))
     except Exception as e:
-        api_logger.error(f"Exception scheduling next-ad check after ad end: {e}")
+        CH.api_logger.error(f"Exception scheduling next-ad check after ad end: {e}")
 
 # Function to schedule the ad-end chat notice for eta_end
 async def schedule_ad_break_end_notice(eta_end):
-    global ad_break_end_routine
+    pass
     stop_ad_break_end_routine()
     try:
         eta_end = int(eta_end)
     except (TypeError, ValueError):
-        api_logger.error(f"Invalid ad break eta_end: {eta_end}")
+        CH.api_logger.error(f"Invalid ad break eta_end: {eta_end}")
         return
     remaining = eta_end - datetime.now(timezone.utc).timestamp()
     if remaining <= 0:
@@ -22254,15 +21976,15 @@ async def schedule_ad_break_end_notice(eta_end):
         await send_ad_break_end_notice()
     try:
         handle_ad_break_end.start()
-        ad_break_end_routine = handle_ad_break_end
-        api_logger.info(f"Scheduled ad-end notice in {wait_seconds}s")
+        CH.ad_break_end_routine = handle_ad_break_end
+        CH.api_logger.info(f"Scheduled ad-end notice in {wait_seconds}s")
     except Exception as e:
-        api_logger.error(f"Failed to start ad-end routine: {e}")
+        CH.api_logger.error(f"Failed to start ad-end routine: {e}")
 
 # Function to restore the ad-end chat notice after a bot reboot
 async def recover_ad_break_end_notice():
-    global stream_online, stream_session_started_at
-    if not stream_online:
+    pass
+    if not CH.stream_online:
         return
     state = await load_ad_break_state()
     if not state:
@@ -22277,14 +21999,14 @@ async def recover_ad_break_end_notice():
     if eta_end <= 0:
         return
     now_ts = datetime.now(timezone.utc).timestamp()
-    session_start = float(stream_session_started_at or 0)
+    session_start = float(CH.stream_session_started_at or 0)
     if session_start > 0 and (now_ts - session_start) > 15 and started_at and started_at < (session_start - 5):
-        api_logger.info("Clearing stale ad break state from a previous stream")
+        CH.api_logger.info("Clearing stale ad break state from a previous stream")
         await mark_ad_break_end_sent()
         return
     remaining = eta_end - now_ts
     if remaining > 0:
-        api_logger.info(f"Recovered in-progress ad break, end in {remaining:.0f}s")
+        CH.api_logger.info(f"Recovered in-progress ad break, end in {remaining:.0f}s")
         try:
             recover_duration = int(state.get("duration_seconds") or 0)
         except (TypeError, ValueError):
@@ -22294,18 +22016,18 @@ async def recover_ad_break_end_notice():
         emit_ad_overlay_start(recover_duration, started_at, eta_end)
         await schedule_ad_break_end_notice(eta_end)
     else:
-        api_logger.info("Recovered ad break already ended, sending end notice now")
+        CH.api_logger.info("Recovered ad break already ended, sending end notice now")
         await send_ad_break_end_notice()
 
 async def handle_ad_break_start(duration_seconds, started_at=None):
-    global stream_session_started_at
+    pass
     try:
         duration_seconds = int(float(duration_seconds))
     except (TypeError, ValueError):
-        api_logger.error(f"Invalid ad break duration: {duration_seconds}")
+        CH.api_logger.error(f"Invalid ad break duration: {duration_seconds}")
         return
     if duration_seconds <= 0:
-        api_logger.error(f"Non-positive ad break duration: {duration_seconds}")
+        CH.api_logger.error(f"Non-positive ad break duration: {duration_seconds}")
         return
     started_at_ts = parse_ad_break_started_at(started_at)
     eta_end = int(started_at_ts) + duration_seconds
@@ -22320,7 +22042,7 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
     ad_break_count = 1
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("UPDATE stream_session_stats SET ad_break_count = ad_break_count + 1 WHERE id = 1")
             await connection.commit()
@@ -22329,18 +22051,18 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
             if result:
                 ad_break_count = result['ad_break_count']
     except Exception as e:
-        api_logger.error(f"Error updating ad break count in handle_ad_break_start: {e}")
+        CH.api_logger.error(f"Error updating ad break count in handle_ad_break_start: {e}")
     finally:
         if connection:
             await connection.release()
     # Filter out only timed messages for AI context (keep command responses)
-    timed_messages = {m.get('message') for m in active_timed_messages.values() if m.get('message')}
-    chat_history = [entry for entry in ad_break_chat_history if entry.get('message', '') not in timed_messages]
+    timed_messages = {m.get('message') for m in CH.active_timed_messages.values() if m.get('message')}
+    chat_history = [entry for entry in CH.ad_break_chat_history if entry.get('message', '') not in timed_messages]
     # Limit AI context to current stream session only
-    if stream_session_started_at > 0:
-        chat_history = [entry for entry in chat_history if entry['timestamp'] >= stream_session_started_at]
+    if CH.stream_session_started_at > 0:
+        chat_history = [entry for entry in chat_history if entry['timestamp'] >= CH.stream_session_started_at]
     enable_ai = settings.get('enable_ai_ad_breaks', 0)
-    premium_tier = await check_premium_feature(CHANNEL_NAME)
+    premium_tier = await check_premium_feature(CH.CHANNEL_NAME)
     ai_enabled_for_start = bool(enable_ai and premium_tier >= 2000)
     ai_message_sent = False
     start_notice_sent = False
@@ -22354,18 +22076,18 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
                     if not ai_enabled_for_start:
                         try_mark_ad_message_sent_after(True)
                 else:
-                    api_logger.error(f"Ad start message failed to send: {ad_start_message}")
+                    CH.api_logger.error(f"Ad start message failed to send: {ad_start_message}")
             else:
-                api_logger.info("Skipped ad start immediate message due to cooldown")
+                CH.api_logger.info("Skipped ad start immediate message due to cooldown")
         except Exception as e:
-            api_logger.error(f"Exception while sending immediate ad start message: {e}")
+            CH.api_logger.error(f"Exception while sending immediate ad start message: {e}")
     if ai_enabled_for_start:
         try:
             uses_ad_manager = False
             try:
-                global CHANNEL_ID, CLIENT_ID, CHANNEL_AUTH
-                ads_api_url = f"https://api.twitch.tv/helix/channels/ads?broadcaster_id={CHANNEL_ID}"
-                headers = { "Client-ID": CLIENT_ID, "Authorization": f"Bearer {CHANNEL_AUTH}" }
+                global CLIENT_ID
+                ads_api_url = f"https://api.twitch.tv/helix/channels/ads?broadcaster_id={CH.CHANNEL_ID}"
+                headers = { "Client-ID": CLIENT_ID, "Authorization": f"Bearer {CH.CHANNEL_AUTH}" }
                 async with httpClientSession() as session:
                     async with session.get(ads_api_url, headers=headers) as response:
                         if response.status == 200:
@@ -22375,17 +22097,17 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
                                 if int(ads_data[0].get("duration", 0)) > 0:
                                     uses_ad_manager = True
             except Exception as e:
-                api_logger.error(f"Error checking ad manager status: {e}")
+                CH.api_logger.error(f"Error checking ad manager status: {e}")
             if ad_break_count == 1 and uses_ad_manager:
                 user_content = "This is the FIRST ad break (automated start-of-stream). Write a catch-up style break message, welcome everyone in, and mention we are getting these automated ads out of the way early so we can enjoy the stream. Keep the vibe high and welcoming."
             else:
                 user_content = "Ad break is now live. Write a catch-up style break message about what's been happening in chat/stream, and let viewers know we'll be back shortly. "
             try:
                 recent_activity = ""
-                if 'stream_title' in globals() and stream_title:
-                    recent_activity += f"Stream title: {stream_title}. "
-                if 'current_game' in globals() and current_game:
-                    recent_activity += f"Current category: {current_game}. "
+                if getattr(CH, 'stream_title', None):
+                    recent_activity += f"Stream title: {CH.stream_title}. "
+                if getattr(CH, 'current_game', None):
+                    recent_activity += f"Current category: {CH.current_game}. "
                 if recent_activity:
                     user_content += f"Stream context: {recent_activity}"
             except Exception:
@@ -22399,7 +22121,7 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
                 if vibe.get('topics'):
                     user_content += f"Detected topics: {', '.join(vibe.get('topics'))}."
             except Exception as e:
-                event_logger.debug(f"Could not analyze chat vibe for ad start: {e}")
+                CH.event_logger.debug(f"Could not analyze chat vibe for ad start: {e}")
             messages = await get_remote_instruction_messages(ad_messages=True)
             if not messages:
                 raise RuntimeError("Ad AI instructions unavailable from API endpoint")
@@ -22407,7 +22129,7 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
             try:
                 ai_text = await _call_openai_chat(messages, OPENAI_MODEL, log_prefix="[ADS]")
                 if not ai_text:
-                    api_logger.error("Chat completion returned no usable text for ad break")
+                    CH.api_logger.error("Chat completion returned no usable text for ad break")
                 else:
                     ai_text = ai_text.strip()
                     clear_ad_break_chat_history("first-ai-ad-response-received")
@@ -22417,17 +22139,17 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
                             if sent_ok:
                                 try_mark_ad_message_sent_after(True)
                             else:
-                                api_logger.error(f"AI Ad start message reported not sent: {ai_text}")
+                                CH.api_logger.error(f"AI Ad start message reported not sent: {ai_text}")
                         else:
-                            api_logger.info("Skipped AI ad start message due to cooldown")
+                            CH.api_logger.info("Skipped AI ad start message due to cooldown")
                     except Exception as e:
-                        api_logger.error(f"Error sending AI ad start message: {e}")
+                        CH.api_logger.error(f"Error sending AI ad start message: {e}")
                     ai_message_sent = True
-                    api_logger.info(f"Sent AI Ad Break message: {ai_text}")
+                    CH.api_logger.info(f"Sent AI Ad Break message: {ai_text}")
             except Exception as e:
-                api_logger.error(f"Error calling chat completion API for ad break: {e}")
+                CH.api_logger.error(f"Error calling chat completion API for ad break: {e}")
         except Exception as e:
-            event_logger.error(f"Error in AI Ad Break logic in handle_ad_break_start: {e}")
+            CH.event_logger.error(f"Error in AI Ad Break logic in handle_ad_break_start: {e}")
     if not ai_message_sent and not start_notice_sent:
         if settings['enable_ad_notice'] and settings.get('enable_start_ad_message', True):
             ad_start_message = settings['ad_start_message'].replace("(duration)", formatted_duration)
@@ -22437,35 +22159,35 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
                     if sent_ok:
                         try_mark_ad_message_sent_after(True)
                     else:
-                        api_logger.error(f"Ad start message failed to send: {ad_start_message}")
+                        CH.api_logger.error(f"Ad start message failed to send: {ad_start_message}")
                 else:
-                    api_logger.info("Skipped ad start fallback due to cooldown")
+                    CH.api_logger.info("Skipped ad start fallback due to cooldown")
             except Exception as e:
-                api_logger.error(f"Exception while sending ad start message: {e}")
+                CH.api_logger.error(f"Exception while sending ad start message: {e}")
 
 # Handle upcoming Twitch Ads
 async def handle_upcoming_ads():
-    global CHANNEL_NAME, stream_online
+    pass
     last_notification_time = None
     last_1min_notification_time = None
     last_ad_time = None
     last_snooze_count = None
-    while stream_online:
+    while CH.stream_online:
         try:
             last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count = await check_and_handle_ads(
                 last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count
             )
             await sleep(10)  # Check every 10 seconds
         except Exception as e:
-            api_logger.error(f"[ADS] Error in handle_upcoming_ads loop: {e}")
+            CH.api_logger.error(f"[ADS] Error in handle_upcoming_ads loop: {e}")
             await sleep(10)
 
 # Separate function to check for ads and handle notifications, allowing it to be called after ad completion as well
 async def check_and_handle_ads(last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count=None):
-    global stream_online, CHANNEL_ID, CLIENT_ID, CHANNEL_AUTH, ad_upcoming_notified, ad_upcoming_last_notified_next_ad_at, ad_1min_last_notified_next_ad_at
-    ads_api_url = f"https://api.twitch.tv/helix/channels/ads?broadcaster_id={CHANNEL_ID}"
-    headers = { "Client-ID": CLIENT_ID, "Authorization": f"Bearer {CHANNEL_AUTH}" }
-    if not stream_online:
+    global CLIENT_ID
+    ads_api_url = f"https://api.twitch.tv/helix/channels/ads?broadcaster_id={CH.CHANNEL_ID}"
+    headers = { "Client-ID": CLIENT_ID, "Authorization": f"Bearer {CH.CHANNEL_AUTH}" }
+    if not CH.stream_online:
         return last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count
     try:
         async with httpClientSession() as session:
@@ -22476,12 +22198,12 @@ async def check_and_handle_ads(last_notification_time, last_1min_notification_ti
                         body = await response.text()
                     except Exception:
                         body = '<could not read response body>'
-                    api_logger.error(f"[ADS] Failed to fetch ad data. Status: {response.status}, body: {body}")
+                    CH.api_logger.error(f"[ADS] Failed to fetch ad data. Status: {response.status}, body: {body}")
                     return last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count
                 data = await response.json()
                 ads_data = data.get("data", [])
                 if not ads_data:
-                    api_logger.debug("[ADS] No ad data available")
+                    CH.api_logger.debug("[ADS] No ad data available")
                     return last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count
                 ad_info = ads_data[0]
                 next_ad_at = normalize_next_ad_at(ad_info.get("next_ad_at"))
@@ -22489,24 +22211,24 @@ async def check_and_handle_ads(last_notification_time, last_1min_notification_ti
                 preroll_free_time = int(ad_info.get("preroll_free_time", 0))
                 snooze_count = int(ad_info.get("snooze_count", 0))
                 last_ad_at = ad_info.get("last_ad_at")
-                api_logger.debug(f"[ADS] Ad info - next_ad_at: {next_ad_at}, duration: {duration}, preroll_free_time: {preroll_free_time}")
+                CH.api_logger.debug(f"[ADS] Ad info - next_ad_at: {next_ad_at}, duration: {duration}, preroll_free_time: {preroll_free_time}")
                 skip_upcoming_check = False
                 if last_snooze_count is not None and snooze_count < last_snooze_count:
                     settings = await get_ad_settings()
                     # Skip generic chat when this drop was caused by bot raid auto-snooze
                     if is_bot_initiated_ad_snooze_active():
-                        api_logger.info("[ADS] Skipping generic ad snoozed chat (bot-initiated raid snooze)")
+                        CH.api_logger.info("[ADS] Skipping generic ad snoozed chat (bot-initiated raid snooze)")
                     # Check global and individual settings for snoozed message
                     elif settings and settings['enable_ad_notice'] and settings.get('enable_snoozed_ad_message', True):
                         snooze_message = settings['ad_snoozed_message'] if settings and settings['ad_snoozed_message'] else "Ads have been snoozed."
                         try:
                             sent_ok = await send_chat_message(snooze_message)
                             if not sent_ok:
-                                api_logger.error(f"[ADS] Failed to send snooze message: {snooze_message}")
+                                CH.api_logger.error(f"[ADS] Failed to send snooze message: {snooze_message}")
                             else:
-                                api_logger.info(f"[ADS] Sent ad snoozed notification: {snooze_message}")
+                                CH.api_logger.info(f"[ADS] Sent ad snoozed notification: {snooze_message}")
                         except Exception as e:
-                            api_logger.error(f"[ADS] Exception sending snooze message: {e}")
+                            CH.api_logger.error(f"[ADS] Exception sending snooze message: {e}")
                     last_snooze_count = snooze_count
                     skip_upcoming_check = True
                     return last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count
@@ -22523,8 +22245,8 @@ async def check_and_handle_ads(last_notification_time, last_1min_notification_ti
                         settings = await get_ad_settings()
                         # Notify if ad is coming up in the 5-minute window
                         if 270 <= time_until_ad <= 330:
-                            if ad_upcoming_last_notified_next_ad_at != next_ad_at and last_notification_time != next_ad_at:
-                                ad_upcoming_last_notified_next_ad_at = next_ad_at
+                            if CH.ad_upcoming_last_notified_next_ad_at != next_ad_at and last_notification_time != next_ad_at:
+                                CH.ad_upcoming_last_notified_next_ad_at = next_ad_at
                                 minutes_until = 5
                                 # Check global and individual settings for 5-min upcoming message
                                 if settings and settings['enable_ad_notice'] and settings.get('enable_upcoming_ad_message', True):
@@ -22538,18 +22260,18 @@ async def check_and_handle_ads(last_notification_time, last_1min_notification_ti
                                         try:
                                             sent_ok = await send_chat_message(message)
                                             if not sent_ok:
-                                                api_logger.error(f"[ADS] Failed to send 5-minute ad notification: {message}")
+                                                CH.api_logger.error(f"[ADS] Failed to send 5-minute ad notification: {message}")
                                             else:
                                                 try_mark_ad_message_sent_after(True)
-                                                api_logger.info(f"[ADS] Sent 5-minute ad notification: {message}")
+                                                CH.api_logger.info(f"[ADS] Sent 5-minute ad notification: {message}")
                                         except Exception as e:
-                                            api_logger.error(f"[ADS] Exception while sending 5-minute ad notification: {e}")
+                                            CH.api_logger.error(f"[ADS] Exception while sending 5-minute ad notification: {e}")
                                     else:
-                                        api_logger.info("[ADS] Skipped 5-minute ad notification due to cooldown")
+                                        CH.api_logger.info("[ADS] Skipped 5-minute ad notification due to cooldown")
                                 else:
-                                    api_logger.debug("[ADS] Ad 5-minute upcoming notification disabled by settings")
+                                    CH.api_logger.debug("[ADS] Ad 5-minute upcoming notification disabled by settings")
                                 last_notification_time = next_ad_at
-                                ad_upcoming_notified = True
+                                CH.ad_upcoming_notified = True
                         # Notify if ad is coming up in the 1-minute window
                         elif 30 <= time_until_ad <= 90:
                             if last_1min_notification_time != next_ad_at:
@@ -22566,51 +22288,51 @@ async def check_and_handle_ads(last_notification_time, last_1min_notification_ti
                                             try:
                                                 sent_ok = await send_chat_message(message)
                                                 if not sent_ok:
-                                                    api_logger.error(f"[ADS] Failed to send 1-minute ad notification: {message}")
+                                                    CH.api_logger.error(f"[ADS] Failed to send 1-minute ad notification: {message}")
                                                 else:
                                                     try_mark_ad_message_sent_after(True)
                                                     mark_1min_ad_notice_sent(next_ad_at)
-                                                    api_logger.info(f"[ADS] Sent 1-minute ad notification: {message}")
+                                                    CH.api_logger.info(f"[ADS] Sent 1-minute ad notification: {message}")
                                             except Exception as e:
-                                                api_logger.error(f"[ADS] Exception while sending 1-minute ad notification: {e}")
+                                                CH.api_logger.error(f"[ADS] Exception while sending 1-minute ad notification: {e}")
                                         else:
-                                            api_logger.info("[ADS] Skipped 1-minute ad notification due to cooldown")
+                                            CH.api_logger.info("[ADS] Skipped 1-minute ad notification due to cooldown")
                                     else:
-                                        api_logger.debug("[ADS] Ad 1-minute upcoming notification disabled by settings")
+                                        CH.api_logger.debug("[ADS] Ad 1-minute upcoming notification disabled by settings")
                                 else:
-                                    api_logger.debug("[ADS] Skipped 1-minute ad notification (dedupe)")
+                                    CH.api_logger.debug("[ADS] Skipped 1-minute ad notification (dedupe)")
                                 last_1min_notification_time = next_ad_at
                     except Exception as e:
-                        api_logger.error(f"[ADS] Error parsing ad time: {e}")
+                        CH.api_logger.error(f"[ADS] Error parsing ad time: {e}")
                 if last_ad_at and last_ad_at != last_ad_time:
                     if last_ad_time is None:
                         # First poll after a (re)start: remember the last ad without treating it as a new break, so the notice state is not wiped and the 5 min/1 min warnings are re-armed from next_ad_at
                         last_ad_time = last_ad_at
                     else:
                         # A new ad just finished, reset notification time
-                        api_logger.info("[ADS] Ad break completed, resetting notification states")
+                        CH.api_logger.info("[ADS] Ad break completed, resetting notification states")
                         last_notification_time = None
                         last_1min_notification_time = None
                         last_ad_time = last_ad_at
-                        ad_upcoming_notified = False
+                        CH.ad_upcoming_notified = False
                 # Log preroll free time for debugging
                 if preroll_free_time > 0:
-                    api_logger.debug(f"[ADS] Preroll free time remaining: {preroll_free_time} seconds")
+                    CH.api_logger.debug(f"[ADS] Preroll free time remaining: {preroll_free_time} seconds")
                 return last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count
     except Exception as e:
-        api_logger.error(f"[ADS] Error in check_and_handle_ads: {e}")
+        CH.api_logger.error(f"[ADS] Error in check_and_handle_ads: {e}")
         return last_notification_time, last_1min_notification_time, last_ad_time, last_snooze_count
 
 async def maybe_snooze_ad_for_raid(raider_name, viewer_count, attempt=0):
     """On incoming raid: if next ad is within the window and snoozes remain, POST Helix snooze once."""
-    global stream_online, CHANNEL_ID, CLIENT_ID, CHANNEL_AUTH
+    global CLIENT_ID
     try:
         settings = await get_ad_settings()
         if not settings or not settings.get('enable_raid_ad_snooze', True):
-            api_logger.debug(f"[ADS] Raid ad snooze disabled; skip (raider={raider_name})")
+            CH.api_logger.debug(f"[ADS] Raid ad snooze disabled; skip (raider={raider_name})")
             return
-        if not stream_online:
-            api_logger.debug(f"[ADS] Raid ad snooze skipped: stream not live (raider={raider_name})")
+        if not CH.stream_online:
+            CH.api_logger.debug(f"[ADS] Raid ad snooze skipped: stream not live (raider={raider_name})")
             return
         try:
             window_minutes = int(settings.get('raid_ad_snooze_window_minutes', 10) or 10)
@@ -22618,9 +22340,9 @@ async def maybe_snooze_ad_for_raid(raider_name, viewer_count, attempt=0):
             window_minutes = 10
         window_minutes = max(1, min(30, window_minutes))
         window_seconds = window_minutes * 60
-        ads_api_url = f"https://api.twitch.tv/helix/channels/ads?broadcaster_id={CHANNEL_ID}"
-        snooze_url = f"https://api.twitch.tv/helix/channels/ads/schedule/snooze?broadcaster_id={CHANNEL_ID}"
-        headers = {"Client-ID": CLIENT_ID, "Authorization": f"Bearer {CHANNEL_AUTH}"}
+        ads_api_url = f"https://api.twitch.tv/helix/channels/ads?broadcaster_id={CH.CHANNEL_ID}"
+        snooze_url = f"https://api.twitch.tv/helix/channels/ads/schedule/snooze?broadcaster_id={CH.CHANNEL_ID}"
+        headers = {"Client-ID": CLIENT_ID, "Authorization": f"Bearer {CH.CHANNEL_AUTH}"}
 
         retry_reason = None
         try:
@@ -22636,7 +22358,7 @@ async def maybe_snooze_ad_for_raid(raider_name, viewer_count, attempt=0):
                         if get_status >= 500:
                             retry_reason = f"GET ads status={get_status} body={body_snip}"
                         else:
-                            api_logger.warning(f"[ADS] Raid ad snooze: GET ads failed status={get_status} body={body_snip} (raider={raider_name})")
+                            CH.api_logger.warning(f"[ADS] Raid ad snooze: GET ads failed status={get_status} body={body_snip} (raider={raider_name})")
                     else:
                         try:
                             data = await response.json()
@@ -22646,7 +22368,7 @@ async def maybe_snooze_ad_for_raid(raider_name, viewer_count, attempt=0):
                         if data is not None:
                             ads_data = data.get("data") or []
                             if not ads_data:
-                                api_logger.debug(f"[ADS] Raid ad snooze: no ad schedule data (raider={raider_name})")
+                                CH.api_logger.debug(f"[ADS] Raid ad snooze: no ad schedule data (raider={raider_name})")
                             else:
                                 ad_info = ads_data[0]
                                 next_ad_at = normalize_next_ad_at(ad_info.get("next_ad_at"))
@@ -22655,14 +22377,14 @@ async def maybe_snooze_ad_for_raid(raider_name, viewer_count, attempt=0):
                                 except (TypeError, ValueError):
                                     snooze_count = 0
                                 if not next_ad_at:
-                                    api_logger.debug(f"[ADS] Raid ad snooze: no upcoming ad (raider={raider_name})")
+                                    CH.api_logger.debug(f"[ADS] Raid ad snooze: no upcoming ad (raider={raider_name})")
                                 elif snooze_count < 1:
-                                    api_logger.debug(f"[ADS] Raid ad snooze: no snoozes remaining (raider={raider_name})")
+                                    CH.api_logger.debug(f"[ADS] Raid ad snooze: no snoozes remaining (raider={raider_name})")
                                 else:
                                     now_utc = datetime.now(timezone.utc).timestamp()
                                     time_until = next_ad_at - now_utc
                                     if not (0 < time_until <= window_seconds):
-                                        api_logger.debug(
+                                        CH.api_logger.debug(
                                             f"[ADS] Raid ad snooze: next ad outside window "
                                             f"(time_until={time_until:.0f}s window={window_seconds}s raider={raider_name})"
                                         )
@@ -22684,7 +22406,7 @@ async def maybe_snooze_ad_for_raid(raider_name, viewer_count, attempt=0):
                                                 except Exception:
                                                     pass
                                                 mark_bot_initiated_ad_snooze(60)
-                                                api_logger.info(
+                                                CH.api_logger.info(
                                                     f"[ADS] Raid ad snooze success raider={raider_name} viewers={viewer_count} "
                                                     f"old_next_ad_at={next_ad_at} new_next_ad_at={new_next} "
                                                     f"snooze_remaining={new_snooze} pre_seconds={time_until:.0f}"
@@ -22702,38 +22424,38 @@ async def maybe_snooze_ad_for_raid(raider_name, viewer_count, attempt=0):
                                                         try:
                                                             sent_ok = await send_chat_message(chat_msg)
                                                             if not sent_ok:
-                                                                api_logger.error(f"[ADS] Failed to send raid ad snooze chat: {chat_msg}")
+                                                                CH.api_logger.error(f"[ADS] Failed to send raid ad snooze chat: {chat_msg}")
                                                             else:
-                                                                api_logger.info(f"[ADS] Sent raid ad snooze chat: {chat_msg}")
+                                                                CH.api_logger.info(f"[ADS] Sent raid ad snooze chat: {chat_msg}")
                                                         except Exception as e:
-                                                            api_logger.error(f"[ADS] Exception sending raid ad snooze chat: {e}")
+                                                            CH.api_logger.error(f"[ADS] Exception sending raid ad snooze chat: {e}")
                                             elif post_resp.status in (400, 429):
-                                                api_logger.warning(
+                                                CH.api_logger.warning(
                                                     f"[ADS] Raid ad snooze refused status={post_resp.status} body={body_snip} (raider={raider_name})"
                                                 )
                                             elif post_resp.status >= 500:
                                                 retry_reason = f"POST snooze status={post_resp.status} body={body_snip}"
                                             else:
-                                                api_logger.warning(
+                                                CH.api_logger.warning(
                                                     f"[ADS] Raid ad snooze unexpected status={post_resp.status} body={body_snip} (raider={raider_name})"
                                                 )
         except Exception as e:
             retry_reason = f"network/error: {e}"
         if retry_reason:
             if attempt == 0:
-                api_logger.warning(f"[ADS] Raid ad snooze transient failure ({retry_reason}); retrying once in 15s (raider={raider_name})")
+                CH.api_logger.warning(f"[ADS] Raid ad snooze transient failure ({retry_reason}); retrying once in 15s (raider={raider_name})")
                 await sleep(15)
                 await maybe_snooze_ad_for_raid(raider_name, viewer_count, attempt=1)
             else:
-                api_logger.warning(f"[ADS] Raid ad snooze failed after retry ({retry_reason}); giving up (raider={raider_name})")
+                CH.api_logger.warning(f"[ADS] Raid ad snooze failed after retry ({retry_reason}); giving up (raider={raider_name})")
     except Exception as e:
         try:
-            api_logger.error(f"[ADS] maybe_snooze_ad_for_raid unexpected error: {e}")
+            CH.api_logger.error(f"[ADS] maybe_snooze_ad_for_raid unexpected error: {e}")
         except Exception:
             pass
 
 async def check_next_ad_after_completion(ads_api_url, headers):
-    global ad_upcoming_notified, ad_upcoming_last_notified_next_ad_at
+    pass
     await sleep(300)  # Wait 5 minutes after ad completion
     try:
         async with httpClientSession() as session:
@@ -22743,17 +22465,17 @@ async def check_next_ad_after_completion(ads_api_url, headers):
                         body = await response.text()
                     except Exception:
                         body = '<could not read response body>'
-                    api_logger.warning(f"Failed to fetch next ad data after completion. Status: {response.status}, body: {body}")
+                    CH.api_logger.warning(f"Failed to fetch next ad data after completion. Status: {response.status}, body: {body}")
                     return
                 try:
                     data = await response.json()
                 except Exception as e:
                     # Log and bail out if the JSON cannot be parsed
-                    api_logger.error(f"Failed to parse JSON from next-ad response: {e}")
+                    CH.api_logger.error(f"Failed to parse JSON from next-ad response: {e}")
                     return
                 ads_data = data.get("data", [])
                 if not ads_data:
-                    api_logger.debug("No next ad data available after completion")
+                    CH.api_logger.debug("No next ad data available after completion")
                     return
                 ad_info = ads_data[0]
                 next_ad_at = ad_info.get("next_ad_at")
@@ -22764,9 +22486,9 @@ async def check_next_ad_after_completion(ads_api_url, headers):
                         next_ad_datetime = datetime.fromtimestamp(int(next_ad_at), set_timezone.UTC)
                         current_time = time_right_now(set_timezone.UTC)
                         time_until_ad = (next_ad_datetime - current_time).total_seconds()
-                        api_logger.info(f"Next ad scheduled in {time_until_ad} seconds ({time_until_ad/60:.1f} minutes)")
+                        CH.api_logger.info(f"Next ad scheduled in {time_until_ad} seconds ({time_until_ad/60:.1f} minutes)")
                         if time_until_ad <= 300:  # 5 minutes or less
-                            if not ad_upcoming_notified and ad_upcoming_last_notified_next_ad_at != normalize_next_ad_at(next_ad_at):
+                            if not CH.ad_upcoming_notified and CH.ad_upcoming_last_notified_next_ad_at != normalize_next_ad_at(next_ad_at):
                                 minutes_until = max(1, int(time_until_ad / 60))
                                 duration_text = format_duration(duration)
                                 settings = await get_ad_settings()
@@ -22780,24 +22502,24 @@ async def check_next_ad_after_completion(ads_api_url, headers):
                                 try:
                                     sent_ok = await send_chat_message(message)
                                     if not sent_ok:
-                                        api_logger.warning(f"Failed to send immediate next-ad notification: {message}")
+                                        CH.api_logger.warning(f"Failed to send immediate next-ad notification: {message}")
                                     else:
-                                        api_logger.info(f"Sent immediate next-ad notification: {message}")
+                                        CH.api_logger.info(f"Sent immediate next-ad notification: {message}")
                                 except Exception as e:
-                                    api_logger.error(f"Exception while sending immediate next-ad notification: {e}")
-                                ad_upcoming_notified = True
-                                ad_upcoming_last_notified_next_ad_at = normalize_next_ad_at(next_ad_at)
+                                    CH.api_logger.error(f"Exception while sending immediate next-ad notification: {e}")
+                                CH.ad_upcoming_notified = True
+                                CH.ad_upcoming_last_notified_next_ad_at = normalize_next_ad_at(next_ad_at)
                     except Exception as e:
-                        api_logger.error(f"Error parsing next ad time after completion: {e}")
+                        CH.api_logger.error(f"Error parsing next ad time after completion: {e}")
     except Exception as e:
-        api_logger.error(f"Error checking next ad after completion: {e}")
+        CH.api_logger.error(f"Error checking next ad after completion: {e}")
 
 # Function to track chat messages for the bot counter
 async def track_chat_message():
     # Construct bot_system identifier using SYSTEM variable (e.g., 'twitch_beta', 'twitch_stable')
-    bot_system = f"twitch_{SYSTEM.lower()}"
+    bot_system = f"twitch_{CH.SYSTEM.lower()}"
     try:
-        async with await mysql_handler.get_connection('website') as connection:
+        async with await CH.mysql_handler.get_connection('website') as connection:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
                     "SELECT messages_sent, counted_since FROM bot_messages WHERE bot_system = %s",
@@ -22810,7 +22532,7 @@ async def track_chat_message():
                            VALUES (%s, NOW(), 1, NOW())""",
                         (bot_system,)
                     )
-                    chat_logger.info(f"Created initial tracking record for {bot_system}")
+                    CH.chat_logger.info(f"Created initial tracking record for {bot_system}")
                 elif record['messages_sent'] == 0 or record['counted_since'] is None:
                     await cursor.execute(
                         """UPDATE bot_messages 
@@ -22818,7 +22540,7 @@ async def track_chat_message():
                            WHERE bot_system = %s""",
                         (bot_system,)
                     )
-                    chat_logger.debug(f"Initialized message counting for {bot_system}")
+                    CH.chat_logger.debug(f"Initialized message counting for {bot_system}")
                 else:
                     await cursor.execute(
                         """UPDATE bot_messages 
@@ -22828,20 +22550,20 @@ async def track_chat_message():
                     )
                 await connection.commit()
     except Exception as e:
-        chat_logger.error(f"Error tracking message for {bot_system}: {e}")
+        CH.chat_logger.error(f"Error tracking message for {bot_system}: {e}")
 
 # Function to get custom bot credentials from database
 async def get_custom_bot_credentials():
     try:
-        async with await mysql_handler.get_connection('website') as connection:
+        async with await CH.mysql_handler.get_connection('website') as connection:
             async with connection.cursor(DictCursor) as cursor:
                 await cursor.execute(
                     "SELECT bot_channel_id, access_token, token_expires FROM custom_bots WHERE bot_username = %s AND is_verified = 1 LIMIT 1",
-                    (BOT_USERNAME,)
+                    (CH.BOT_USERNAME,)
                 )
                 result = await cursor.fetchone()
                 if result:
-                    system_logger.debug(f"Fetched custom bot creds from DB for {BOT_USERNAME}")
+                    CH.system_logger.debug(f"Fetched custom bot creds from DB for {CH.BOT_USERNAME}")
                     token_expires = None
                     if result.get('token_expires'):
                         try:
@@ -22864,40 +22586,40 @@ async def get_custom_bot_credentials():
                         'token_expires': token_expires
                     }
                 else:
-                    system_logger.error(f"No verified custom bot found for username: {BOT_USERNAME}")
+                    CH.system_logger.error(f"No verified custom bot found for username: {CH.BOT_USERNAME}")
                     return None
     except Exception as e:
-        system_logger.error(f"Error fetching custom bot credentials: {e}")
+        CH.system_logger.error(f"Error fetching custom bot credentials: {e}")
         return None
 
-_custom_creds_cache = {}
-_custom_token_retry_count = 0
+
+
 
 async def get_current_custom_credentials():
-    global _custom_creds_cache
-    cache_entry = _custom_creds_cache.get(BOT_USERNAME)
+    pass
+    cache_entry = CH._custom_creds_cache.get(CH.BOT_USERNAME)
     now = datetime.now(timezone.utc)
     if cache_entry:
         expires_at = cache_entry.get('expires_at')
         if expires_at and expires_at > now + timedelta(seconds=2):
-            system_logger.debug(f"Using cached custom token for {BOT_USERNAME}, expires at {expires_at}")
+            CH.system_logger.debug(f"Using cached custom token for {CH.BOT_USERNAME}, expires at {expires_at}")
             return cache_entry
     creds = await get_custom_bot_credentials()
     if not creds:
-        system_logger.debug(f"No custom creds available from DB for {BOT_USERNAME}")
+        CH.system_logger.debug(f"No custom creds available from DB for {CH.BOT_USERNAME}")
         return None
     access_token = creds.get('access_token')
     expires_at = creds.get('token_expires')
     if expires_at and isinstance(expires_at, datetime):
-        _custom_creds_cache[BOT_USERNAME] = {
+        CH._custom_creds_cache[CH.BOT_USERNAME] = {
             'bot_channel_id': creds.get('bot_channel_id'),
             'access_token': access_token,
             'expires_at': expires_at
         }
-        system_logger.debug(f"Cached custom token for {BOT_USERNAME} until {expires_at}")
+        CH.system_logger.debug(f"Cached custom token for {CH.BOT_USERNAME} until {expires_at}")
     else:
-        _custom_creds_cache.pop(BOT_USERNAME, None)
-        system_logger.debug(f"Not caching custom token for {BOT_USERNAME} (no expiry set)")
+        CH._custom_creds_cache.pop(CH.BOT_USERNAME, None)
+        CH.system_logger.debug(f"Not caching custom token for {CH.BOT_USERNAME} (no expiry set)")
     return {
         'bot_channel_id': creds.get('bot_channel_id'),
         'access_token': access_token,
@@ -22928,13 +22650,13 @@ def _save_bot_reply_to_ai_history(bot_message: str) -> None:
         with history_file.open('w', encoding='utf-8') as hf:
             json.dump(history, hf, ensure_ascii=False, indent=2)
     except Exception as e:
-        api_logger.debug(f"Failed to save bot reply to AI history for {author_id}: {e}")
+        CH.api_logger.debug(f"Failed to save bot reply to AI history for {author_id}: {e}")
 
 # Clear temporary VIPs granted with (vip.today) at end of stream
 async def clear_temporary_vips():
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT user_id, username FROM vip_today")
             rows = await cursor.fetchall()
@@ -22943,28 +22665,28 @@ async def clear_temporary_vips():
             async with httpClientSession() as session:
                 headers_vip = {
                     'Client-Id': CLIENT_ID,
-                    'Authorization': f'Bearer {CHANNEL_AUTH}'
+                    'Authorization': f'Bearer {CH.CHANNEL_AUTH}'
                 }
                 for row in rows:
                     uid = row.get('user_id')
                     uname = row.get('username') or uid
                     try:
-                        params = {'broadcaster_id': CHANNEL_ID, 'user_id': uid}
+                        params = {'broadcaster_id': CH.CHANNEL_ID, 'user_id': uid}
                         url = 'https://api.twitch.tv/helix/channels/vips'
                         async with session.delete(url, headers=headers_vip, params=params) as resp:
                             if resp.status == 204:
-                                bot_logger.info(f"Removed temporary VIP for {uname} ({uid})")
+                                CH.bot_logger.info(f"Removed temporary VIP for {uname} ({uid})")
                             else:
                                 text = await resp.text()
-                                bot_logger.error(f"Failed to remove VIP for {uname} ({uid}): {resp.status} {text}")
+                                CH.bot_logger.error(f"Failed to remove VIP for {uname} ({uid}): {resp.status} {text}")
                         await sleep(0.25)
                     except Exception as e:
-                        bot_logger.error(f"Exception removing VIP for {uname} ({uid}): {e}")
+                        CH.bot_logger.error(f"Exception removing VIP for {uname} ({uid}): {e}")
             await cursor.execute('TRUNCATE TABLE vip_today')
             await connection.commit()
-            bot_logger.info('Cleared vip_today table after attempting removals.')
+            CH.bot_logger.info('Cleared vip_today table after attempting removals.')
     except MySQLOtherErrors as err:
-        bot_logger.error(f'Failed to clear vip_today table: {err}')
+        CH.bot_logger.error(f'Failed to clear vip_today table: {err}')
     finally:
         if connection:
             await connection.release()
@@ -23007,26 +22729,26 @@ async def fetch_joke(blacklist):
                     data = await response.json(content_type=None)
             if isinstance(data, dict) and not data.get('error'):
                 return data, None
-            api_logger.error(f"JokeAPI returned an error (attempt {attempt + 1}): {data}")
+            CH.api_logger.error(f"JokeAPI returned an error (attempt {attempt + 1}): {data}")
         except Exception as e:
-            api_logger.error(f"JokeAPI request failed (attempt {attempt + 1}): {e}")
+            CH.api_logger.error(f"JokeAPI request failed (attempt {attempt + 1}): {e}")
     return None, "Couldn't fetch a joke right now. Please try again later."
 
 # Function to send chat message via Twitch API
 async def send_chat_message(message, for_source_only=True, reply_parent_message_id=None):
-    global CLIENT_ID, CHANNEL_ID, CHANNEL_AUTH, TWITCH_OAUTH_API_TOKEN, TWITCH_OAUTH_API_CLIENT_ID
+    global CLIENT_ID, TWITCH_OAUTH_API_TOKEN, TWITCH_OAUTH_API_CLIENT_ID
     if not message:
         return False
     # Messages over the limit are sent in parts instead of being dropped; only the first part is a threaded reply
     if len(message) > MAX_CHAT_MESSAGE_LENGTH:
         parts = split_chat_message(message)
         if len(parts) > MAX_CHAT_MESSAGE_PARTS:
-            chat_logger.warning(f"Message is {len(message)} characters ({len(parts)} parts); sending only the first {MAX_CHAT_MESSAGE_PARTS}")
+            CH.chat_logger.warning(f"Message is {len(message)} characters ({len(parts)} parts); sending only the first {MAX_CHAT_MESSAGE_PARTS}")
             parts = parts[:MAX_CHAT_MESSAGE_PARTS]
             last = parts[-1]
             parts[-1] = (last[:MAX_CHAT_MESSAGE_LENGTH - 1] if len(last) >= MAX_CHAT_MESSAGE_LENGTH else last) + '…'
         else:
-            chat_logger.info(f"Message is {len(message)} characters; sending it in {len(parts)} parts")
+            CH.chat_logger.info(f"Message is {len(message)} characters; sending it in {len(parts)} parts")
         sent_all = True
         for index, part in enumerate(parts):
             if index:
@@ -23034,21 +22756,21 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
             sent = await send_chat_message(part, for_source_only, reply_parent_message_id if index == 0 else None)
             sent_all = sent_all and bool(sent)
         return sent_all
-    if SELF_MODE:
-        sender_id = CHANNEL_ID
-        access_token = CHANNEL_AUTH
+    if CH.SELF_MODE:
+        sender_id = CH.CHANNEL_ID
+        access_token = CH.CHANNEL_AUTH
         client_id = CLIENT_ID
-    elif CUSTOM_MODE:
+    elif CH.CUSTOM_MODE:
         creds = await get_current_custom_credentials()
         if not creds or not creds.get('bot_channel_id'):
-            chat_logger.error(f"Failed to get custom bot credentials for {BOT_USERNAME}")
+            CH.chat_logger.error(f"Failed to get custom bot credentials for {CH.BOT_USERNAME}")
             return False
         sender_id = creds['bot_channel_id']
         website_creds = await get_website_twitch_app_credentials()
         access_token = website_creds.get("access_token") or TWITCH_OAUTH_API_TOKEN
         client_id = website_creds.get("client_id") or TWITCH_OAUTH_API_CLIENT_ID
         if not access_token or not client_id:
-            chat_logger.error("Missing Twitch app credentials for custom bot chat message")
+            CH.chat_logger.error("Missing Twitch app credentials for custom bot chat message")
             return False
     else:
         website_creds = await get_website_twitch_app_credentials()
@@ -23056,7 +22778,7 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
         access_token = website_creds.get("access_token") or TWITCH_OAUTH_API_TOKEN
         client_id = website_creds.get("client_id") or TWITCH_OAUTH_API_CLIENT_ID
         if not access_token or not client_id:
-            chat_logger.error("Missing Twitch app credentials for chat message API")
+            CH.chat_logger.error("Missing Twitch app credentials for chat message API")
             return False
     url = "https://api.twitch.tv/helix/chat/messages"
     headers = {
@@ -23065,20 +22787,20 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
         "Content-Type": "application/json"
     }
     data = {
-        "broadcaster_id": CHANNEL_ID,
+        "broadcaster_id": CH.CHANNEL_ID,
         "sender_id": sender_id,
         "message": message
     }
     if reply_parent_message_id:
         data["reply_parent_message_id"] = reply_parent_message_id
     async def _get_shared_session():
-        global _shared_http_session
+        pass
         try:
-            if _shared_http_session is None:
-                _shared_http_session = httpClientSession()
+            if CH._shared_http_session is None:
+                CH._shared_http_session = httpClientSession()
         except Exception:
-            _shared_http_session = httpClientSession()
-        return _shared_http_session
+            CH._shared_http_session = httpClientSession()
+        return CH._shared_http_session
     async def _do_post(token_to_use):
         hdrs = headers.copy()
         hdrs['Authorization'] = f"Bearer {token_to_use}"
@@ -23110,68 +22832,68 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
                     is_sent = msg_data.get("is_sent", False)
                     drop_reason = msg_data.get("drop_reason")
                     if is_sent:
-                        chat_logger.info(f"Successfully sent chat message: {message} (ID: {message_id})")
+                        CH.chat_logger.info(f"Successfully sent chat message: {message} (ID: {message_id})")
                         await track_chat_message()
                         _save_bot_reply_to_ai_history(message)
                         return True
                     else:
-                        chat_logger.error(f"Message not sent. Drop reason: {drop_reason}")
+                        CH.chat_logger.error(f"Message not sent. Drop reason: {drop_reason}")
                         return False
                 else:
-                    chat_logger.error(f"No data in response; text={resp_text}")
+                    CH.chat_logger.error(f"No data in response; text={resp_text}")
                     return False
-            if status in (401, 403) and not SELF_MODE:
-                chat_logger.warning(f"App Access Token rejected ({status}). Force-refreshing from website DB and retrying.")
+            if status in (401, 403) and not CH.SELF_MODE:
+                CH.chat_logger.warning(f"App Access Token rejected ({status}). Force-refreshing from website DB and retrying.")
                 fresh_website = await get_website_twitch_app_credentials(force_refresh=True)
                 fresh_token = fresh_website.get("access_token") or TWITCH_OAUTH_API_TOKEN
                 if not fresh_token or fresh_token == access_token:
                     text = resp_text
-                    chat_logger.error(f"App token unchanged after refresh; cannot send message: {status} - {text}")
+                    CH.chat_logger.error(f"App token unchanged after refresh; cannot send message: {status} - {text}")
                     return False
                 try:
-                    global _custom_token_retry_count
-                    _custom_token_retry_count += 1
-                    system_logger.info(f"App token retry for {BOT_USERNAME} count={_custom_token_retry_count}")
+                    pass
+                    CH._custom_token_retry_count += 1
+                    CH.system_logger.info(f"App token retry for {CH.BOT_USERNAME} count={CH._custom_token_retry_count}")
                 except Exception:
                     pass
                 status2, resp_text2, resp_json2 = await _do_post(fresh_token)
                 if status2 == 200:
                     response_data = resp_json2
                     if response_data and response_data.get("data") and response_data["data"][0].get("is_sent"):
-                        chat_logger.info(f"Sent chat message after app token refresh: {message}")
+                        CH.chat_logger.info(f"Sent chat message after app token refresh: {message}")
                         await track_chat_message()
                         return True
                     else:
                         text = resp_text2
-                        chat_logger.error(f"Failed on retry after app token refresh: {status2} - {text}")
+                        CH.chat_logger.error(f"Failed on retry after app token refresh: {status2} - {text}")
                         return False
                 else:
                     text = resp_text2
-                    chat_logger.error(f"Retry failed after app token refresh: {status2} - {text}")
+                    CH.chat_logger.error(f"Retry failed after app token refresh: {status2} - {text}")
                     return False
             if status in retryable_statuses:
                 text = resp_text
-                chat_logger.warning(f"Transient error sending chat message (status {status}): {text}. Attempt {attempt}/{max_attempts}")
+                CH.chat_logger.warning(f"Transient error sending chat message (status {status}): {text}. Attempt {attempt}/{max_attempts}")
                 if attempt < max_attempts:
                     await sleep(0.5 * attempt + (random.random() * 0.2))
                     continue
                 else:
                     return False
             error_text = resp_text
-            chat_logger.error(f"Failed to send chat message: {status} - {error_text}")
+            CH.chat_logger.error(f"Failed to send chat message: {status} - {error_text}")
             return False
         except aiohttpClientError as net_err:
-            chat_logger.warning(f"Network error sending chat message (attempt {attempt}/{max_attempts}): {net_err}")
+            CH.chat_logger.warning(f"Network error sending chat message (attempt {attempt}/{max_attempts}): {net_err}")
             if attempt < max_attempts:
                 await sleep(0.5 * attempt + (random.random() * 0.2))
                 continue
             else:
-                chat_logger.error(f"Error sending chat message: {net_err}")
+                CH.chat_logger.error(f"Error sending chat message: {net_err}")
                 return False
         except Exception as e:
-            chat_logger.error(f"Error sending chat message: {e}")
+            CH.chat_logger.error(f"Error sending chat message: {e}")
             return False
-    chat_logger.error("Exhausted retries sending chat message")
+    CH.chat_logger.error("Exhausted retries sending chat message")
     return False
 
 # Function to generate shoutout message with game info
@@ -23188,7 +22910,7 @@ async def get_shoutout_message(user_id, user_name, action="command"):
 async def manage_user_points(user_id: str, user_name: str, action: str, amount: int = 0) -> dict:
     connection = None
     try:
-        connection = await mysql_handler.get_connection()
+        connection = await CH.mysql_handler.get_connection()
         async with connection.cursor(DictCursor) as cursor:
             if action == "get":
                 await cursor.execute("SELECT points FROM bot_points WHERE user_id = %s", (user_id,))
@@ -23252,7 +22974,7 @@ async def manage_user_points(user_id: str, user_name: str, action: str, amount: 
                     "error": f"Invalid action: {action}. Use 'get', 'credit', or 'debit'."
                 }
     except Exception as e:
-        bot_logger.error(f"Error in manage_user_points (action={action}, user={user_name}): {e}")
+        CH.bot_logger.error(f"Error in manage_user_points (action={action}, user={user_name}): {e}")
         return {
             "success": False,
             "points": 0,
@@ -23268,50 +22990,42 @@ async def process_chat_message_event(user_id: str, user_name: str, message: str 
     # Dead dual-path: channel.chat.message is not in the EventSub subscribe list; TwitchIO owns chat.
     # If re-enabled, do not call user_points here — message_counting finally already awards points.
     try:
-        get_function_from = BOTS_TWITCH_BOT
+        get_function_from = CH.BOTS_TWITCH_BOT
         await get_function_from.message_counting_and_welcome_messages(
             user_name, user_id, False, message, user_display_name=user_name
         )
-        event_logger.info(f"Processed chat message from {user_name}: welcome check only (no double points)")
+        CH.event_logger.info(f"Processed chat message from {user_name}: welcome check only (no double points)")
     except Exception as e:
-        event_logger.error(f"Error processing chat message event for {user_name}: {e}")
+        CH.event_logger.error(f"Error processing chat message event for {user_name}: {e}")
 
 async def cleanup_gift_sub_tracking():
-    global gift_sub_recipients
+    pass
     while True:
         try:
             await sleep(60)
             current_time = time.time()
             expired_ids = [
-                user_id for user_id, timestamp in gift_sub_recipients.items()
+                user_id for user_id, timestamp in CH.gift_sub_recipients.items()
                 if current_time - timestamp > GIFT_SUB_TRACKING_DURATION
             ]
             for user_id in expired_ids:
-                del gift_sub_recipients[user_id]
+                del CH.gift_sub_recipients[user_id]
             if expired_ids:
-                event_logger.debug(f"Cleaned up {len(expired_ids)} expired gift sub tracking entries")
+                CH.event_logger.debug(f"Cleaned up {len(expired_ids)} expired gift sub tracking entries")
         except Exception as e:
-            event_logger.error(f"Error in gift sub tracking cleanup: {e}")
+            CH.event_logger.error(f"Error in gift sub tracking cleanup: {e}")
 
 # Determine the correct OAuth token based on mode
-if CUSTOM_MODE:
-    BOT_OAUTH_TOKEN = CHANNEL_AUTH
-    if SELF_MODE and not args.custom_mode:
-        bot_logger.info(f"Running in CUSTOM mode (self) using broadcaster account: {BOT_USERNAME}")
-    else:
-        bot_logger.info(f"Running in CUSTOM mode with bot username: {BOT_USERNAME}")
-else:
-    BOT_OAUTH_TOKEN = OAUTH_TOKEN
-    bot_logger.info(f"Running in BETA mode with bot username: {BOT_USERNAME}")
+
 
 # Initialize SSH Connection Manager
-ssh_manager = SSHConnectionManager(system_logger)
+
 
 async def _fetch_custom_bot_user_id() -> str:
     """Fetch the custom bot's Twitch user ID using its access token."""
     try:
         async with httpClientSession() as _session:
-            _headers = {"Authorization": f"Bearer {BOT_OAUTH_TOKEN}", "Client-ID": CLIENT_ID}
+            _headers = {"Authorization": f"Bearer {CH.BOT_OAUTH_TOKEN}", "Client-ID": CLIENT_ID}
             async with _session.get(f"{HOST_HELIX_BASE}users", headers=_headers) as _resp:
                 if _resp.status == 200:
                     _data = await _resp.json()
@@ -23319,140 +23033,280 @@ async def _fetch_custom_bot_user_id() -> str:
                     if _users:
                         return str(_users[0]["id"])
     except Exception as _e:
-        system_logger.error(f"Failed to fetch custom bot user ID: {_e}")
-    return CHANNEL_ID
+        CH.system_logger.error(f"Failed to fetch custom bot user ID: {_e}")
+    return CH.CHANNEL_ID
 
 async def hosted_prepare():
     # Build this channel's bot object without logging in: the host owns the Twitch connection and conduit.
     # Returns the chat user id the host must subscribe as for this channel.
-    global BOTS_TWITCH_BOT, CHAT_SUB_USER_ID, CONDUIT_ID
-    if SELF_MODE:
-        bot_user_id = CHANNEL_ID
-    elif CUSTOM_MODE:
+    pass
+    if CH.SELF_MODE:
+        bot_user_id = CH.CHANNEL_ID
+    elif CH.CUSTOM_MODE:
         bot_user_id = await _fetch_custom_bot_user_id()
     else:
         bot_user_id = "971436498"
-    CHAT_SUB_USER_ID = bot_user_id
-    CONDUIT_ID = HOST_CONFIG.get("conduit_id")
+    CH.CHAT_SUB_USER_ID = bot_user_id
+    CH.CONDUIT_ID = CH.HOST_CONFIG.get("conduit_id")
     bot = TwitchBot(prefix='!', client_id=CLIENT_ID, client_secret=CLIENT_SECRET, bot_id=BOT_ID, owner_id=OWNER_ID, subscriptions=[], force_subscribe=False)
     await bot.setup_hook()
-    BOTS_TWITCH_BOT = bot
+    CH.BOTS_TWITCH_BOT = bot
     return bot, bot_user_id
 
 async def hosted_stop():
     # Stop everything this channel started, leaving the other channels in the process alone
-    global _shared_http_session
-    for fn in (lambda: specterSocket.disconnect(), lambda: streamelements_socket.disconnect()):
+    pass
+    for fn in (lambda: CH.specterSocket.disconnect(), lambda: CH.streamelements_socket.disconnect()):
         try:
             await fn()
         except Exception:
             pass
     try:
-        ssh_manager.close_all_connections()
+        CH.ssh_manager.close_all_connections()
     except Exception:
         pass
-    pending = [t for t in list(scheduled_tasks) + list(looped_tasks.values()) + list(_hosted_tasks) if not t.done()]
+    pending = [t for t in list(CH.scheduled_tasks) + list(CH.looped_tasks.values()) + list(CH._tasks) if not t.done()]
     for task in pending:
         task.cancel()
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
-    scheduled_tasks.clear()
-    looped_tasks.clear()
-    if _shared_http_session is not None:
+    CH.scheduled_tasks.clear()
+    CH.looped_tasks.clear()
+    if CH._shared_http_session is not None:
         try:
-            await _shared_http_session.close()
+            await CH._shared_http_session.close()
         except Exception:
             pass
-        _shared_http_session = None
+        CH._shared_http_session = None
 
-async def main() -> None:
-    global BOTS_TWITCH_BOT, CHAT_SUB_USER_ID
-    if SELF_MODE:
-        bot_user_id = CHANNEL_ID
-    elif CUSTOM_MODE:
-        bot_user_id = await _fetch_custom_bot_user_id()
-    else:
-        bot_user_id = "971436498"
-    CHAT_SUB_USER_ID = bot_user_id
-    subs = [eventsub.ChatMessageSubscription(broadcaster_user_id=CHANNEL_ID, user_id=bot_user_id)]
-    backoff = CHAT_BACKOFF_START
-    while True:
-        try:
-            # Each channel owns its own conduit; an app token is needed to look them up
-            if await chat_ws_status() == 429:
-                bot_logger.warning(f"[CHAT CONDUIT] Twitch is rate limiting websocket connections from this IP (HTTP 429). Not connecting, waiting {CHAT_RATE_LIMIT_WAIT}s")
-                await sleep(CHAT_RATE_LIMIT_WAIT)
-                continue
-            conduit_choice = await resolve_chat_conduit()
-            if conduit_choice is True:
-                bot_logger.info("[CHAT CONDUIT] No conduit of our own yet, a new one will be created")
-            else:
-                bot_logger.info(f"[CHAT CONDUIT] Using conduit {conduit_choice}")
-            async with TwitchBot(
-                prefix='!',
-                client_id=CLIENT_ID,
-                client_secret=CLIENT_SECRET,
-                bot_id=BOT_ID,
-                owner_id=OWNER_ID,
-                subscriptions=subs,
-                force_subscribe=True,
-                conduit_id=conduit_choice,
-                shard_ids=list(range(CHAT_SHARD_COUNT)) if conduit_choice is True else None
-            ) as bot:
-                BOTS_TWITCH_BOT = bot
-                await bot.add_token(BOT_OAUTH_TOKEN, REFRESH_TOKEN)
-                await bot.start(load_tokens=False, save_tokens=False, with_adapter=False)
-            return
-        except (KeyboardInterrupt, asyncioCancelledError):
-            raise
-        except Exception as e:
-            if chat_ready_once:
-                raise
-            # Setup failed before the bot was ready (for example a Twitch API error). Keep trying.
-            note = await chat_ws_failure_note() if "associate" in str(e) else ""
-            if "HTTP 429" in note:
-                backoff = max(backoff, CHAT_RATE_LIMIT_WAIT)
-            bot_logger.error(f"[CHAT CONDUIT] Startup failed: {type(e).__name__}: {e}{note}. Retrying in {backoff}s")
-            await sleep(backoff)
-            backoff = min(backoff * 2, CHAT_BACKOFF_MAX)
 
 # Pet module (modules/pet.py) is shared by beta.py and beta-v6.py, so hand it this bot's own helpers
 async def pet_close_connection(connection):
     await connection.release()
 
-pet_configure(
-    logger=bot_logger,
-    open_connection=mysql_handler.get_connection,
-    close_connection=pet_close_connection,
-    send_chat_message=send_chat_message,
-    websocket_notice=websocket_notice,
-    safe_create_task=safe_create_task,
-    check_cooldown=check_cooldown,
-    add_usage=add_usage,
-    get_api_token=lambda: API_TOKEN,
-    get_channel_name=lambda: CHANNEL_NAME,
-    is_stream_online=lambda: stream_online,
-)
 
-# Run the bot
-def start_bot():
-    if CUSTOM_MODE and not BOT_USERNAME:
-        system_logger.error("Custom mode requires -botusername argument")
-        raise ValueError("Custom mode enabled but no bot username provided. Use -botusername flag.")
-    if not BOT_OAUTH_TOKEN:
-        system_logger.error(f"No OAuth token available for bot mode: {'CUSTOM' if CUSTOM_MODE else 'BETA'}")
-        raise ValueError("OAuth token is missing. Check configuration.")
-    system_logger.info("===== Initializing Twitch Bot =====")
-    system_logger.info(f"Starting bot for channel: {CHANNEL_NAME}")
-    system_logger.info(f"Bot username: {BOT_USERNAME}")
-    system_logger.info(f"System: {'Custom Bot Name' if SYSTEM == 'CUSTOM' else SYSTEM}")
-    system_logger.info(f"Version: {VERSION}")
-    system_logger.info(f"Start Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    system_logger.info("===== Initialization Complete =====")
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+def init_channel_state(CH, HOST_CONFIG):
+    # Everything that used to run once at import time for the one channel, now run once per joined channel
+    CH.HOST_CONFIG = HOST_CONFIG
+    CH._MODULE_CLASSES: list = []
+    CH._channel_modules: list = []
+    CH._loaded_custom_module = None
+    CH.botofthespecter_module = None
+    CH.args = argparse.Namespace(
+        target_channel=CH.HOST_CONFIG["channel"],
+        channel_id=str(CH.HOST_CONFIG["channel_id"]),
+        channel_auth_token=CH.HOST_CONFIG["token"],
+        refresh_token=CH.HOST_CONFIG["refresh"],
+        api_token=CH.HOST_CONFIG.get("apitoken"),
+        custom_mode=bool(CH.HOST_CONFIG.get("custom")),
+        bot_username=CH.HOST_CONFIG.get("botusername"),
+        self_mode=bool(CH.HOST_CONFIG.get("self_mode")),
+        load_custom_module=bool(CH.HOST_CONFIG.get("load_custom_module")),
+    )
+    CH.CHANNEL_NAME = CH.args.target_channel
+    CH.CHANNEL_ID = CH.args.channel_id
+    CH.CHANNEL_AUTH = CH.args.channel_auth_token
+    CH.REFRESH_TOKEN = CH.args.refresh_token
+    CH.API_TOKEN = CH.args.api_token
+    CH.SELF_MODE = CH.args.self_mode
+    CH.CUSTOM_MODE = CH.args.custom_mode or CH.SELF_MODE
+    CH.LOAD_CUSTOM_MODULE = bool(CH.args.load_custom_module)
+    if CH.args.custom_mode:
+        CH.BOT_USERNAME = CH.args.bot_username
+    elif CH.SELF_MODE:
+        CH.BOT_USERNAME = CH.args.target_channel
+    else:
+        CH.BOT_USERNAME = "botofthespecter"
+    CH.IGNORED_WELCOME_USERNAMES = {"botofthespecter", (CH.BOT_USERNAME or "").lower()}
+    _load_opt_in_custom_module(CH.CHANNEL_NAME)
+    if CH.CUSTOM_MODE:
+        CH.SYSTEM = "CUSTOM"
+    else:
+        CH.SYSTEM = "V6"
+    CH._website_twitch_creds_cache = {
+        "loaded_at": 0.0,
+        "access_token": TWITCH_OAUTH_API_TOKEN,
+        "client_id": TWITCH_OAUTH_API_CLIENT_ID,
+    }
+    CH._cached_instructions = None
+    CH._cached_instructions_time = 0
+    CH._cached_ad_instructions = None
+    CH._cached_ad_instructions_time = 0
+    CH._cached_home_instructions = None
+    CH._cached_home_instructions_time = 0
+    CH.ad_break_chat_history = deque(maxlen=AD_BREAK_CHAT_MAX_LINES)
+    CH.builtin_commands = {
+        "commands", "bot", "roadmap", "quote", "rps", "story", "roulette", "songrequest", "songqueue", "watchtime",
+        "version", "convert", "subathon", "todo", "todolist", "note", "notes", "kill", "points", "store", "slots", "game", "joke", "ping",
+        "weather", "time", "song", "translate", "cheerleader", "steam", "schedule", "mybits", "lurk", "unlurk", "lurking",
+        "lurklead", "userslurking", "clip", "subscription", "hug", "highfive", "kiss", "uptime", "typo", "typos", "followage",
+        "deaths", "heartrate", "gamble", "joinraffle", "leaveraffle", "puzzles",
+        "task", "done", "rename", "remove", "taskclear", "mytasks",
+        "now", "later", "soon", "backlog",
+        "project", "projects", "personaltimer", "checktimer", "stoptimer", "tasktimer", "taskhelp", "timerhelp",
+        "wordreplaceoff", "wordreplaceon",
+        "pet", "feed", "play", "sad", "sleep",
+        "mybirthday", "updatebirthday"
+    }
+    CH.per_user_cooldown_commands = {
+        # Task list / personal timer
+        "task", "done", "rename", "remove", "mytasks",
+        "now", "later", "soon", "backlog",
+        "project", "projects", "personaltimer", "checktimer", "stoptimer",
+        # Social / self-targeted interactions
+        "hug", "highfive", "kiss",
+        "lurk", "unlurk", "lurking", "lurklead",
+        "points", "mybits", "typo", "typos",
+        "followage", "subscription", "watchtime",
+        "rps", "roulette", "gamble", "slots",
+        "pet", "feed", "play", "sad", "sleep",
+        "joinraffle", "leaveraffle",
+        "mybirthday", "updatebirthday", "addbirthday",
+        "note", "notes",
+    }
+    CH.mod_commands = {
+        "addcommand", "removecommand", "disablecommand", "enablecommand", "editcommand", "removetypos", "addpoints", "removepoints", "permit", "removequote", "quoteadd",
+        "settitle", "setgame", "edittypos", "deathadd", "deathremove", "shoutout", "marker", "checkupdate", "startlotto", "drawlotto",
+        "skipsong", "wsstatus", "dbstatus", "obs", "createraffle", "startraffle", "stopraffle", "drawraffle", "forceoffline", "forceonline", "craft", "removesong",
+        "puzzledone", "warn", "addbirthday", "permitsong", "srreset"
+    }
+    CH.builtin_aliases = {
+        "cmds", "back", "so", "typocount", "edittypo", "removetypo", "death+", "death-", "mysub", "sr", "lurkleader", "skip",
+        "rafflejoin", "raffle", "ttimer", "stimer", "ptimer", "mytimer", "timer", "focus", "ctimer", "thelp", "warning"
+    }
+    for CH.log_type in log_types:
+        CH.directory_path = os.path.join(logs_directory, CH.log_type)
+        os.makedirs(CH.directory_path, mode=0o755, exist_ok=True)
+    CH._log_rotate_date = None
+    CH.loggers = {}
+    for CH.log_type in log_types:
+        CH.log_file = os.path.join(logs_directory, CH.log_type, f"{CH.CHANNEL_NAME}.txt")
+        CH.loggers[CH.log_type] = setup_logger(f"bot.{CH.CHANNEL_NAME}.{CH.log_type}", CH.log_file)
+    CH.bot_logger = CH.loggers['bot']
+    CH.chat_logger = CH.loggers['chat']
+    CH.twitch_logger = CH.loggers['twitch']
+    CH.api_logger = CH.loggers['api']
+    CH.chat_history_logger = CH.loggers['chat_history']
+    CH.event_logger = CH.loggers['event_log']
+    CH.websocket_logger = CH.loggers['websocket']
+    CH.system_logger = CH.loggers['system']
+    CH.integrations_logger = CH.loggers['integrations']
+    CH.startup_msg = f"Logger initialized for channel: {CH.CHANNEL_NAME} (Bot Version: {VERSION}{CH.SYSTEM})"
+    for CH.logger in CH.loggers.values():
+        CH.logger.info(CH.startup_msg)
+    CH.scheduled_tasks = set()
+    CH._background_tasks = set()
+    CH.shoutout_queue = Queue()
+    CH.shoutout_queued_ids = set()
+    CH.recent_shoutouts = {}
+    CH.permitted_users = {}
+    CH.song_request_permits = {}
+    CH.connected = set()
+    CH.pending_removals = {}
+    CH.pending_note_removals = {}
+    CH.shoutout_tracker = {}
+    CH.shoutout_user = {}
+    CH.command_usage = {}
+    CH.last_poll_progress_update = 0
+    CH.poll_half_message_routine = None
+    CH.last_message_time = 0
+    CH.chat_line_count = 0
+    CH.chat_trigger_tasks = {}
+    CH.song_requests = {}
+    CH.looped_tasks = {}
+    CH.active_timed_messages = {}
+    CH.message_tasks = {}
+    CH.timed_messages_paused_for_rerun = False
+    CH.active_timer_routines = {}
+    CH.gift_sub_recipients = {}
+    CH._streak_schema_ready = False
+    CH._current_bingo_game_id = None
+    CH._bingo_pending_events = []
+    CH._bingo_first_event_time = 0.0
+    CH._bingo_last_event_time = 0.0
+    CH._bingo_flush_task = None
+    CH._bingo_flush_lock = asyncio.Lock()
+    CH._stream_bingo_no_creds_logged = False
+    CH._tanggle_rejected_creds = None
+    CH.specterSocket = AsyncClient(reconnection=False)
+    CH._ws_reg_epoch = 0
+    CH._ws_register_sent = False
+    CH.streamelements_socket = AsyncClient()
+    CH.openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY)
+    CH._shared_http_session = None
+    CH.bot_started = time_right_now()
+    CH.stream_online = False
+    CH.lotto_drawn_this_stream = False
+    CH.rerun_notice_state = {"rerun_id": None, "checked_at": 0.0, "notified": set()}
+    CH.current_game = None
+    CH.current_game_id = None
+    CH.HEARTRATE = None
+    CH.hyperate_task = None
+    CH.last_shoutout_time = datetime.min
+    CH.shoutout_in_flight = False
+    CH.websocket_connected = False
+    CH._pending_chat_overlay = []
+    CH.MEDIA_MIGRATED = False
+    CH._pronouns_list_cache = None
+    CH._pronouns_list_cache_time = 0
+    CH._user_pronouns_cache: dict = {}
+    CH.streamelements_token = None
+    CH.streamlabs_token = None
+    CH.ad_settings_cache = None
+    CH.ad_settings_cache_time = 0
+    CH.ad_upcoming_notified = False
+    CH.ad_upcoming_last_notified_next_ad_at = None
+    CH.ad_1min_last_notified_next_ad_at = None
+    CH.ad_1min_last_notified_ts = 0.0
+    CH.last_ad_message_ts = 0.0
+    CH.ad_break_end_routine = None
+    CH.stream_session_started_at = 0.0
+    CH.bot_initiated_ad_snooze_until = 0.0
+    CH.pending_outgoing_raid = None
+    CH.outgoing_raid_task = None
+    CH._store_purchase_locks = defaultdict(asyncio.Lock)
+    CH.mysql_handler = _MySQLCompat()
+    CH._seen_eventsub_message_ids: dict = {}
+    CH._app_token_cache = {"token": None, "expires": 0.0}
+    CH.chat_last_received = None
+    CH.chat_ready_once = False
+    CH.CONDUIT_ID = None
+    CH.CHAT_SUB_USER_ID = None
+    CH._hyphenator = None
+    CH._word_replace_cache = None
+    CH._word_replace_cache_time = 0.0
+    CH._last_word_replace_echo = 0.0
+    CH._known_bots_cache = {"loaded_at": 0.0, "bots": frozenset()}
+    CH._custom_creds_cache = {}
+    CH._custom_token_retry_count = 0
+    if CH.CUSTOM_MODE:
+        CH.BOT_OAUTH_TOKEN = CH.CHANNEL_AUTH
+        if CH.SELF_MODE and not CH.args.custom_mode:
+            CH.bot_logger.info(f"Running in CUSTOM mode (self) using broadcaster account: {CH.BOT_USERNAME}")
+        else:
+            CH.bot_logger.info(f"Running in CUSTOM mode with bot username: {CH.BOT_USERNAME}")
+    else:
+        CH.BOT_OAUTH_TOKEN = OAUTH_TOKEN
+        CH.bot_logger.info(f"Running in BETA mode with bot username: {CH.BOT_USERNAME}")
+    CH.ssh_manager = SSHConnectionManager(CH.system_logger)
+    pet_configure(
+        logger=CH.bot_logger,
+        open_connection=CH.mysql_handler.get_connection,
+        close_connection=pet_close_connection,
+        send_chat_message=send_chat_message,
+        websocket_notice=websocket_notice,
+        safe_create_task=safe_create_task,
+        check_cooldown=check_cooldown,
+        add_usage=add_usage,
+        get_api_token=lambda: CH.API_TOKEN,
+        get_channel_name=lambda: CH.CHANNEL_NAME,
+        is_stream_online=lambda: CH.stream_online,
+    )
+    for _event, _handler in _socket_handlers["specterSocket"]:
+        CH.specterSocket.on(_event, _handler)
+    for _event, _handler in _socket_handlers["streamelements_socket"]:
+        CH.streamelements_socket.on(_event, _handler)
 
-if __name__ == '__main__':
-    start_bot()
+
+if HOST_MODE:
+    sys.exit(run_host())
