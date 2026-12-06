@@ -36,10 +36,19 @@ function isSafeColumnName($column) {
 }
 
 function fetchWebsiteTwitchSettings($conn) {
+    // The page overwrites these globals with posted form values, so keep what the config file gave on the first call
+    static $configValues = null;
+    if ($configValues === null) {
+        $configValues = [
+            'client_id' => isset($GLOBALS['clientID']) ? trim((string) $GLOBALS['clientID']) : '',
+            'client_secret' => isset($GLOBALS['clientSecret']) ? trim((string) $GLOBALS['clientSecret']) : '',
+            'chat_token' => isset($GLOBALS['oauth']) ? trim((string) $GLOBALS['oauth']) : '',
+        ];
+    }
     $settings = [
-        'client_id' => isset($GLOBALS['clientID']) ? trim((string) $GLOBALS['clientID']) : '',
-        'client_secret' => isset($GLOBALS['clientSecret']) ? trim((string) $GLOBALS['clientSecret']) : '',
-        'chat_token' => isset($GLOBALS['oauth']) ? trim((string) $GLOBALS['oauth']) : '',
+        'client_id' => $configValues['client_id'],
+        'client_secret' => $configValues['client_secret'],
+        'chat_token' => $configValues['chat_token'],
         'expires_at' => null,
         'row' => null,
         'columns' => [
