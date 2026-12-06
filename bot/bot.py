@@ -200,7 +200,7 @@ class TaskCursorWrapper:
             query = query.replace("user_tasks", "streamer_tasks")
         return await self.cursor.execute(query, params)
 
-VERSION = "5.9.6"
+VERSION = "5.9.7"
 if CUSTOM_MODE:
     SYSTEM = "CUSTOM"
 else:
@@ -985,7 +985,9 @@ _seen_chat_message_ids: dict = {}  # chat message_id -> received_timestamp
 # Setup Twitch EventSub
 async def twitch_eventsub():
     twitch_websocket_uri = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=600"
+    empty_subscribe_attempts = 0
     while True:
+        subscribe_backoff = 0
         try:
             async with WebSocketConnect(twitch_websocket_uri) as twitch_websocket:
                 # Receive and parse the welcome message
@@ -1000,9 +1002,19 @@ async def twitch_eventsub():
                     # Save session ID to database
                     await save_eventsub_session_id(session_id)
                     # Subscribe to the events using the session ID and auth token
-                    await subscribe_to_events(session_id)
-                    # Manage keepalive and listen for messages concurrently
-                    await gather(twitch_receive_messages(twitch_websocket, keepalive_timeout))
+                    subscribed_count = await subscribe_to_events(session_id)
+                    if subscribed_count == 0:
+                        # Twitch closes a socket that holds no subscriptions within seconds, so reconnecting straight away only loops and
+                        # gets this IP rate limited for every bot on the server. Wait, with a growing pause, before opening another socket.
+                        empty_subscribe_attempts += 1
+                        subscribe_backoff = min(30 * (2 ** (empty_subscribe_attempts - 1)), 1800)
+                        event_logger.error(f"[EVENTSUB] No subscriptions were accepted (attempt {empty_subscribe_attempts}). Waiting {subscribe_backoff}s before reconnecting")
+                    else:
+                        empty_subscribe_attempts = 0
+                        # Manage keepalive and listen for messages concurrently
+                        await gather(twitch_receive_messages(twitch_websocket, keepalive_timeout))
+            if subscribe_backoff:
+                await sleep(subscribe_backoff)
         except EventSubReconnect as e:
             # Reconnect to the server-provided URL; subscriptions transfer automatically
             event_logger.info(f"[EVENTSUB] EventSub server-initiated reconnect to: {e.reconnect_url}")
@@ -1103,6 +1115,7 @@ async def subscribe_to_events(session_id):
         if events_failed_to_subscribe:
             twitch_logger.error(f"[EVENTSUB SUBSCRIBE] Failed to subscribe to {failed_events} events: {', '.join(events_failed_to_subscribe)}")
     twitch_logger.info("[EVENTSUB SUBSCRIBE] ===== Twitch EventSub Subscription Complete =====")
+    return subscribed_events
 
 async def twitch_receive_messages(twitch_websocket, keepalive_timeout):
     while True:
