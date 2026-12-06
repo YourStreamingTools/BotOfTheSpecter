@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { getJson, LoadErr, Loading, useLoad } from '../ui'
 
 // Port of dashboard/admin/logs.php: category, then user + type / system type / token type,
@@ -37,8 +37,9 @@ export default function Logs() {
       else out = j.data
     } catch { out = l('js_connection_failed') }
     setHtml(out); setBusy(false)
-    requestAnimationFrame(() => { if (pane.current) pane.current.scrollTop = cat === 'audit' ? 0 : pane.current.scrollHeight })
   }
+  // Scroll after React has committed the new log HTML (audit is newest-first, so it stays at the top).
+  useLayoutEffect(() => { if (pane.current) pane.current.scrollTop = cat === 'audit' ? 0 : pane.current.scrollHeight }, [html]) // eslint-disable-line react-hooks/exhaustive-deps
   // A new selection loads straight away (as the old selects did) and stops auto refresh.
   useEffect(() => { setAuto(false); setHtml(''); if (ready) void fetchLog() }, [cat, user, type]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { if (!auto) return; const t = setInterval(() => void fetchLog(), 10000); return () => clearInterval(t) }, [auto, cat, user, type]) // eslint-disable-line react-hooks/exhaustive-deps
