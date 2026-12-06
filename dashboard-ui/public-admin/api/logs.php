@@ -574,7 +574,7 @@ if (isset($_GET['admin_system_log_type'])) {
             break;
         case 'twitch-recorder':
             // Twitch recorder uses a single fixed log file (rotated by size)
-            $logPath = "/home/botofthespecter/logs/twitch-recorder.log";
+            $logPath = "/opt/specter-stream/logs/twitch-recorder.log";
             $result = read_recorder_log_over_ssh($logPath);
             break;
         default:
