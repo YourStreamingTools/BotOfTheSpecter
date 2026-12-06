@@ -69,7 +69,7 @@ export default function AdminApp() {
           {state.kind === 'signed-out' && (
             <div className="card">
               <h2 className="card-h"><i className="fas fa-lock" /> Sign in required <span className="pill pill-warn">401</span></h2>
-              {lapsed && <div className="notice notice-warn sess-note" role="alert"><i className="fas fa-clock-rotate-left" /> <span>Your session expired, please sign in again.{stuck ? ' Signing in did not stick, so try once more.' : ' Taking you to sign in.'}</span></div>}
+              {lapsed && <div className="notice notice-warn" role="alert"><i className="fas fa-clock-rotate-left" /> <span>Your session expired, please sign in again.{stuck ? ' Signing in did not stick, so try once more.' : ' Taking you to sign in.'}</span></div>}
               {signinIssue === 'failed' && <div className="notice notice-error" role="alert"><i className="fas fa-triangle-exclamation" /> <span>The sign-in link was invalid or expired.</span></div>}
               {signinIssue === 'denied' && <div className="notice notice-error" role="alert"><i className="fas fa-shield-halved" /> <span>That account does not have admin access.</span></div>}
               <p><a className="btn btn-block" href={loginHref()} onClick={(e) => { e.preventDefault(); signInNow() }}><i className="fas fa-right-to-bracket" /> Sign in with BotOfTheSpecter</a></p>
