@@ -19,6 +19,7 @@ type Def = [string, string, string, string, string]
 const GROUPS: [string, string, string, Def[]][] = [
   ['BOTS', 'blue', 'group_bots_host', [
     ['discordbot', 'discordbot.service', 'svc_discord_bot', '', 'fab fa-discord'],
+    ['v6_host', 'v6-host.service', 'svc_v6_host', '', 'fab fa-twitch'],
     ['bots_api', 'bots-api.service', 'svc_bots_api', '', 'fas fa-server'],
     ['export_queue_worker', 'export_queue_worker.service', 'svc_export_queue_worker', '', 'fas fa-file-export']]],
   ['API', 'accent', 'group_api_host', [['fastapi', 'fastapi.service', 'svc_api_server', '', 'fas fa-code']]],

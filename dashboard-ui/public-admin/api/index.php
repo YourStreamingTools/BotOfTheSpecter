@@ -352,7 +352,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['action']) && isset($_P
     $success = false;
     $output = '';
     // Define allowed services
-    $allowedServices = ['discordbot.service', 'bots-api.service', 'bots-caddy.service', 'fastapi.service', 'api-caddy.service', 'websocket.service', 'websocket-control.service', 'yourchat-piper.service', 'ws-caddy.service', 'mysql.service', 'sql-api.service', 'sql-caddy.service', 'export_queue_worker.service', 'twitch-recorder.service', 'stream.service', 'rerun-scheduler.service', 'caddy.service'];
+    $allowedServices = ['discordbot.service', 'v6-host.service', 'bots-api.service', 'bots-caddy.service', 'fastapi.service', 'api-caddy.service', 'websocket.service', 'websocket-control.service', 'yourchat-piper.service', 'ws-caddy.service', 'mysql.service', 'sql-api.service', 'sql-caddy.service', 'export_queue_worker.service', 'twitch-recorder.service', 'stream.service', 'rerun-scheduler.service', 'caddy.service'];
     // Some allowed "service" identifiers are dashboard-only aliases so the same real unit name
     // (e.g. caddy.service) can be routed to different hosts; map alias -> actual systemd unit here.
     $serviceUnitOverrides = [
@@ -439,6 +439,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['action']) && isset($_P
                     if ($success && empty(trim($output))) {
                         $serviceNames = [
                             'discordbot.service' => 'Discord Bot',
+                            'v6-host.service' => 'Twitch Bot v6 Host',
                             'bots-api.service' => 'Bots API',
                             'bots-caddy.service' => 'CADDY - BOTS SERVER',
                             'fastapi.service' => 'FastAPI',
