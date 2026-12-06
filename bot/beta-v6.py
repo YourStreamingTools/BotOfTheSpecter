@@ -246,7 +246,8 @@ class V6Host:
                     "u.use_custom_module, u.v6_joined, u.v6_status, cb.bot_username AS custom_bot_username, cb.is_verified AS custom_bot_verified, "
                     "tba.twitch_access_token AS bot_access_token "
                     "FROM users u "
-                    "LEFT JOIN custom_bots cb ON cb.channel_id IN (CAST(u.id AS CHAR), u.twitch_user_id) "
+                    # The dashboard writes users.id. Older rows hold a Twitch id, which only counts when no user has that value as their users.id
+                    "LEFT JOIN custom_bots cb ON (cb.channel_id = CAST(u.id AS CHAR) OR (cb.channel_id = u.twitch_user_id AND NOT EXISTS (SELECT 1 FROM users other WHERE CAST(other.id AS CHAR) = cb.channel_id))) "
                     "LEFT JOIN twitch_bot_access tba ON tba.twitch_user_id = u.twitch_user_id "
                     "WHERE u.v6_joined = 1 OR u.v6_status IN ('joined','joining','checking','not_mod','leaving')"
                 )
