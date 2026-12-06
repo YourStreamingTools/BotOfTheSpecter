@@ -176,6 +176,8 @@ HOST_SPECTER_USER_ID = "971436498"
 HOST_HELIX_BASE = os.getenv("V6_HOST_HELIX_BASE", "https://api.twitch.tv/helix/")
 HOST_ID_BASE = os.getenv("V6_HOST_ID_BASE", "https://id.twitch.tv/")
 HOST_SPECTER_LOGIN = "botofthespecter"
+HOST_WS_URL = os.getenv("V6_HOST_WS_URL", "https://eventsub.wss.twitch.tv/ws")
+HOST_RATE_LIMIT_WAIT = int(os.getenv("V6_HOST_RATE_LIMIT_WAIT", "300"))
 HOST_CUSTOM_MODULES_DIR = os.path.join(os.path.dirname(HOST_FILE), "custom_channel_modules")
 host_logger = getLogger("v6host")
 if not host_logger.handlers:
@@ -480,30 +482,54 @@ class V6Host:
         except Exception:
             pass
 
+    async def chat_ws_status(self):
+        # A plain GET on the eventsub websocket host: Twitch answers 429 here while this IP is rate limited. None when it cannot be reached.
+        try:
+            async with httpClientSession() as session:
+                async with session.get(HOST_WS_URL, timeout=ClientTimeout(total=10)) as response:
+                    return response.status
+        except Exception:
+            return None
+
+    async def wait_or_stop(self, seconds):
+        # True when the host was told to stop while waiting
+        try:
+            await asyncio.wait_for(self.stopping.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
     async def start_chat_with_retry(self):
-        # A failed first connect is common right after a restart (old sessions still closing), so try again with a growing wait before giving up
-        for attempt, wait in enumerate((15, 30, 60, 120, None), start=1):
+        # A failed connect is common after a restart (old sessions still closing) and Twitch rate limits websocket connects per IP,
+        # so never hammer it: wait out a 429, otherwise try again with a growing wait, and keep trying instead of exiting and restart-looping.
+        waits = [15, 30, 60, 120, 300]
+        attempt = 0
+        while not self.stopping.is_set():
             self.chat_ready.clear()
+            if await self.chat_ws_status() == 429:
+                host_logger.warning(f"Twitch is rate limiting websocket connections from this IP (HTTP 429), not connecting. Waiting {HOST_RATE_LIMIT_WAIT}s")
+                if await self.wait_or_stop(HOST_RATE_LIMIT_WAIT):
+                    return
+                continue
+            attempt += 1
             try:
                 await self.start_chat()
                 return
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                host_logger.error(f"Chat connection attempt {attempt} failed: {type(e).__name__}: {e}")
+                status = await self.chat_ws_status()
+                note = " (Twitch is rate limiting websocket connections, HTTP 429)" if status == 429 else " (the eventsub websocket host is unreachable from this server)" if status is None else ""
+                host_logger.error(f"Chat connection attempt {attempt} failed: {type(e).__name__}: {e}{note}")
                 if self.bot is not None:
                     try:
                         await self.bot.close()
                     except Exception:
                         pass
-                if wait is None:
-                    raise
+                wait = waits[min(attempt - 1, len(waits) - 1)]
                 host_logger.info(f"Trying the chat connection again in {wait}s")
-                try:
-                    await asyncio.wait_for(self.stopping.wait(), timeout=wait)
+                if await self.wait_or_stop(wait):
                     return
-                except asyncio.TimeoutError:
-                    pass
 
     async def route_chat(self, payload):
         room = getattr(payload, "broadcaster", None)
