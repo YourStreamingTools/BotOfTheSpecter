@@ -44,6 +44,25 @@ export type MemorialData = {
   watchtime: Array<{ username: string; total_watch_time_live: number }>
 }
 
+export type ChannelNote = {
+  id: number
+  folder_id: number | string | null
+  title: string
+  content: string
+  tags: string
+  color: string | null
+  pinned: number | string | boolean
+  created_at: string
+  updated_at: string
+}
+
+export type ChannelNoteFolder = {
+  id: number
+  name: string
+  color: string | null
+  sort_order: number
+}
+
 export type ChannelData = {
   ok: boolean
   channel: string
@@ -74,6 +93,8 @@ export type ChannelData = {
     updated_at: string
   }>
   todo_categories?: Array<{ id: number; category: string }>
+  notes?: ChannelNote[]
+  note_folders?: ChannelNoteFolder[]
 }
 
 export type FreeGame = {

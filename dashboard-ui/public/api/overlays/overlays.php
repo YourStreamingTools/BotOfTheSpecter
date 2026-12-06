@@ -81,7 +81,7 @@ header('Content-Type: application/json');
 $bKey = (string) ($api_key ?? ($user['api_key'] ?? ''));
 if (($_GET['beta'] ?? '') === 'url') {
     // Same URLs as the live cards, with the key filled in. Only these files.
-    $bFiles = ['alerts' => '', 'maker' => 'maker.php', 'credits' => 'credits.php', 'todolist' => 'todolist.php', 'mediaplayer' => 'mediaplayer.php', 'closed-captions' => 'closed-captions.php', 'avatar' => 'avatar.php', 'pet' => 'pet.php', 'subathon' => 'subathon.php', 'chat' => 'chat.php', 'music' => 'music.php', 'spotify' => 'spotify.php', 'counters' => 'counters.php'];
+    $bFiles = ['alerts' => '', 'maker' => 'maker.php', 'credits' => 'credits.php', 'todolist' => 'todolist.php', 'notes' => 'notes.php', 'mediaplayer' => 'mediaplayer.php', 'closed-captions' => 'closed-captions.php', 'avatar' => 'avatar.php', 'pet' => 'pet.php', 'subathon' => 'subathon.php', 'chat' => 'chat.php', 'music' => 'music.php', 'spotify' => 'spotify.php', 'counters' => 'counters.php'];
     $o = (string) ($_GET['o'] ?? '');
     if (!array_key_exists($o, $bFiles)) beta_ov_fail('Unknown overlay.');
     if ($bKey === '') beta_ov_fail('Your account has no channel key yet.', 409);

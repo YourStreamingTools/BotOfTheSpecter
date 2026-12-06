@@ -182,6 +182,21 @@ ob_start();
             </div>
         </div>
     </div>
+    <!-- Notes -->
+    <div class="sp-card" style="margin-bottom:0;">
+        <div class="sp-card-header" style="display:flex; justify-content:space-between; align-items:center;">
+            <div class="sp-card-title"><i class="fas fa-note-sticky"></i> <?= t('overlays_notes') ?></div>
+            <a href="https://beta.dashboard.botofthespecter.com/notes" class="sp-btn sp-btn-sm sp-btn-secondary" title="<?= htmlspecialchars(t('overlays_notes_settings_title')) ?>"><i class="fas fa-cog"></i></a>
+        </div>
+        <div class="sp-card-body">
+            <?= t('overlays_notes_desc') ?>
+            <div class="info-box" style="font-family:monospace; margin-top:1rem; margin-bottom:0.5rem;">
+                https://overlay.botofthespecter.com/notes.php?code=API_KEY_HERE
+            </div>
+            <p style="font-size:0.8rem; margin-top:0.5rem; color:var(--text-secondary); margin-bottom:0;">
+                <?= t('overlays_notes_note') ?></p>
+        </div>
+    </div>
     <!-- Death Overlay -->
     <div class="sp-card" style="margin-bottom:0;">
         <div class="sp-card-header">

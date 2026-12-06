@@ -1481,6 +1481,55 @@ try {
                 user_name VARCHAR(255) DEFAULT NULL,
                 notified_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (rerun_id, user_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        'note_folders' => "
+            CREATE TABLE IF NOT EXISTS note_folders (
+                id INT(11) NOT NULL AUTO_INCREMENT,
+                name VARCHAR(100) NOT NULL,
+                color VARCHAR(20) DEFAULT NULL,
+                sort_order INT(11) NOT NULL DEFAULT 0,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        'notes' => "
+            CREATE TABLE IF NOT EXISTS notes (
+                id INT(11) NOT NULL AUTO_INCREMENT,
+                folder_id INT(11) DEFAULT NULL,
+                title VARCHAR(160) NOT NULL,
+                content MEDIUMTEXT NOT NULL,
+                tags VARCHAR(500) NOT NULL DEFAULT '',
+                color VARCHAR(20) DEFAULT NULL,
+                visibility VARCHAR(16) NOT NULL DEFAULT 'private',
+                pinned TINYINT(1) NOT NULL DEFAULT 0,
+                archived TINYINT(1) NOT NULL DEFAULT 0,
+                show_on_overlay TINYINT(1) NOT NULL DEFAULT 0,
+                author_name VARCHAR(100) NOT NULL DEFAULT '',
+                author_source VARCHAR(32) NOT NULL DEFAULT 'dashboard',
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                PRIMARY KEY (id),
+                INDEX idx_notes_active (archived, pinned, updated_at),
+                INDEX idx_notes_folder (folder_id),
+                INDEX idx_notes_visibility (visibility, archived),
+                INDEX idx_notes_overlay (show_on_overlay, archived)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+        'notes_obs_settings' => "
+            CREATE TABLE IF NOT EXISTS notes_obs_settings (
+                id TINYINT(1) NOT NULL DEFAULT 1,
+                font VARCHAR(50) NOT NULL DEFAULT 'Arial',
+                font_size INT(11) NOT NULL DEFAULT 18,
+                text_color VARCHAR(20) NOT NULL DEFAULT '#ffffff',
+                bg_color VARCHAR(20) NOT NULL DEFAULT '#111827',
+                bg_opacity TINYINT(3) NOT NULL DEFAULT 80,
+                accent_color VARCHAR(20) NOT NULL DEFAULT '#6366f1',
+                max_width INT(11) NOT NULL DEFAULT 480,
+                shadow TINYINT(1) NOT NULL DEFAULT 1,
+                bold TINYINT(1) NOT NULL DEFAULT 0,
+                show_title TINYINT(1) NOT NULL DEFAULT 1,
+                show_tags TINYINT(1) NOT NULL DEFAULT 0,
+                cycle_seconds INT(11) NOT NULL DEFAULT 0,
+                PRIMARY KEY (id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"
     ];
     // Build $columns mapping from the CREATE TABLE statements in $tables to keep definitions in sync automatically

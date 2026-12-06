@@ -262,7 +262,7 @@ SSH_HOSTS = {
 }
 builtin_commands = {
     "commands", "bot", "roadmap", "quote", "rps", "story", "roulette", "songrequest", "songqueue", "watchtime",
-    "version", "convert", "subathon", "todo", "todolist", "kill", "points", "store", "slots", "game", "joke", "ping",
+    "version", "convert", "subathon", "todo", "todolist", "note", "notes", "kill", "points", "store", "slots", "game", "joke", "ping",
     "weather", "time", "song", "translate", "cheerleader", "steam", "schedule", "mybits", "lurk", "unlurk", "lurking",
     "lurklead", "userslurking", "clip", "subscription", "hug", "highfive", "kiss", "uptime", "typo", "typos", "followage",
     "deaths", "heartrate", "gamble", "joinraffle", "leaveraffle", "puzzles",
@@ -288,6 +288,7 @@ per_user_cooldown_commands = {
     "pet", "feed", "play", "sad", "sleep",
     "joinraffle", "leaveraffle",
     "mybirthday", "updatebirthday", "addbirthday",
+    "note", "notes",
 }
 mod_commands = {
     "addcommand", "removecommand", "disablecommand", "enablecommand", "editcommand", "removetypos", "addpoints", "removepoints", "permit", "removequote", "quoteadd",
@@ -417,6 +418,7 @@ permitted_users = {}                                    # Dictionary for permitt
 song_request_permits = {}                               # login -> one-use bypass of the same-song gap
 connected = set()                                       # Set for connected users
 pending_removals = {}                                   # Dictionary for pending removals
+pending_note_removals = {}                              # Dictionary for pending note deletions
 shoutout_tracker = {}                                   # Dictionary for tracking shoutouts
 shoutout_user = {}                                      # Dictionary for temporary shoutout user data
 command_usage = {}                                      # Dictionary for tracking command usage with timestamps
@@ -12035,6 +12037,127 @@ class TwitchBot(commands.AutoBot):
             if connection:
                 await connection.release()
 
+    @commands.command(name='note')
+    async def note_command(self, ctx: commands.Context):
+        global bot_owner
+        message_content = (getattr(ctx.message, 'text', None) or getattr(ctx.message, 'content', '') or '').strip()
+        user = ctx.author
+        user_id = user.id
+        connection = None
+        permissions = "everyone"
+        cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(None)
+        cooldown_bucket = "user"
+        connection = await mysql_handler.get_connection()
+        try:
+            async with connection.cursor(DictCursor) as cursor:
+                # Fetch the status and permissions for the note command
+                await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("note",))
+                result = await cursor.fetchone()
+                if result:
+                    status = result.get("status")
+                    permissions = result.get("permission")
+                    cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
+                    # If the command is disabled, stop execution
+                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                        return
+                # Verify user permissions
+                if not await command_permissions(permissions, ctx.author):
+                    await send_chat_message("You do not have the required permissions to use this command.")
+                    return
+                # Check cooldown
+                bucket_key = await resolve_cooldown_bucket_key(cooldown_bucket, ctx.author)
+                if not await check_cooldown('note', bucket_key, cooldown_bucket, cooldown_rate, cooldown_time):
+                    return
+                # Record usage right away so overlapping uses can't both pass the cooldown
+                add_usage('note', bucket_key, cooldown_bucket)
+            parts = message_content.split(None, 1)
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if not rest:
+                await send_chat_message(f"{user.name}, use !notes to browse notes, !note <id|title> to read one, or visit https://members.botofthespecter.com/{CHANNEL_NAME}/")
+                chat_logger.info(f"{user.name} checked !note usage.")
+                return
+            sub_parts = rest.split(None, 1)
+            subcommand = sub_parts[0].lower()
+            sub_arg = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+            mod_actions = ('add', 'append', 'pin', 'unpin', 'del', 'delete', 'confirm')
+            if subcommand in mod_actions:
+                if not await command_permissions("mod", user):
+                    await send_chat_message(f"{user.name}, you do not have the required permissions for this action.")
+                    chat_logger.warning(f"{user.name} attempted !note {subcommand} without mod permissions.")
+                    return
+                if subcommand == 'add':
+                    await note_add_handler(ctx, connection, sub_arg)
+                elif subcommand == 'append':
+                    await note_append_handler(ctx, connection, sub_arg)
+                elif subcommand == 'pin':
+                    await note_pin_handler(ctx, connection, sub_arg, pinned=True)
+                elif subcommand == 'unpin':
+                    await note_pin_handler(ctx, connection, sub_arg, pinned=False)
+                elif subcommand in ('del', 'delete'):
+                    await note_delete_request_handler(ctx, connection, sub_arg)
+                elif subcommand == 'confirm':
+                    await note_confirm_removal(ctx, connection)
+            elif subcommand == 'view':
+                await note_view_handler(ctx, connection, sub_arg)
+            else:
+                await note_view_handler(ctx, connection, rest)
+        except MySQLOtherErrors as db_err:
+            if notes_schema_missing(db_err):
+                chat_logger.warning(f"Notes tables missing when {user.name} ran !note: {db_err}")
+                await send_chat_message(f"{user.name}, notes are not set up for this channel yet. Open the Notes page in the dashboard to initialize them.")
+            else:
+                bot_logger.error(f"Database error in note_command: {db_err}")
+                await send_chat_message("An unexpected error occurred while accessing notes.")
+        except Exception as e:
+            bot_logger.error(f"An error occurred in note_command: {e}")
+        finally:
+            if connection:
+                await connection.release()
+
+    @commands.command(name='notes')
+    async def notes_command(self, ctx: commands.Context):
+        global bot_owner
+        message_content = (getattr(ctx.message, 'text', None) or getattr(ctx.message, 'content', '') or '').strip()
+        user = ctx.author
+        connection = None
+        permissions = "everyone"
+        cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(None)
+        cooldown_bucket = "user"
+        connection = await mysql_handler.get_connection()
+        try:
+            async with connection.cursor(DictCursor) as cursor:
+                await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("notes",))
+                result = await cursor.fetchone()
+                if result:
+                    status = result.get("status")
+                    permissions = result.get("permission")
+                    cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
+                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                        return
+                if not await command_permissions(permissions, ctx.author):
+                    await send_chat_message("You do not have the required permissions to use this command.")
+                    return
+                bucket_key = await resolve_cooldown_bucket_key(cooldown_bucket, ctx.author)
+                if not await check_cooldown('notes', bucket_key, cooldown_bucket, cooldown_rate, cooldown_time):
+                    return
+                # Record usage right away so overlapping uses can't both pass the cooldown
+                add_usage('notes', bucket_key, cooldown_bucket)
+            parts = message_content.split(None, 1)
+            query_text = parts[1].strip() if len(parts) > 1 else ""
+            await notes_list_handler(ctx, connection, query_text)
+        except MySQLOtherErrors as db_err:
+            if notes_schema_missing(db_err):
+                chat_logger.warning(f"Notes tables missing when {user.name} ran !notes: {db_err}")
+                await send_chat_message(f"{user.name}, notes are not set up for this channel yet. Open the Notes page in the dashboard to initialize them.")
+            else:
+                bot_logger.error(f"Database error in notes_command: {db_err}")
+                await send_chat_message("An unexpected error occurred while listing notes.")
+        except Exception as e:
+            bot_logger.error(f"An error occurred in notes_command: {e}")
+        finally:
+            if connection:
+                await connection.release()
+
     @commands.command(name='watchtime')
     async def watchtime_command(self, ctx: commands.Context):
         global bot_owner
@@ -14960,7 +15083,7 @@ DYNAMIC_VARIABLE_SWITCHES = (
     '(random.percent)', '(random.number)', '(random.percent.',
     '(random.number.', '(random.pick)', '(random.pick.', '(math.',
     '(usercount)', '(timeuntil.', '(game)', '(json.', '(if.',
-    '(call.', '(shoutout.', '(count.', '(clearcount.', '(todo.add.',
+    '(call.', '(shoutout.', '(count.', '(clearcount.', '(todo.add.', '(note.add.',
     # Channel-point-specific variables (only processed when channel_point_data is provided)
     '(userstreak)', '(track)', '(tts)', '(tts.message)',
     '(lotto)', '(fortune)', '(message)',
@@ -15343,6 +15466,50 @@ async def process_dynamic_variables(
                         except Exception as e:
                             chat_logger.error(f"Error processing (todo.add.): {e}")
                             response = response.replace(todo_full, "")
+                # Handle (note.add.folder.[content])
+                if '(note.add.' in response:
+                    note_match = re.search(r'\(note\.add\.([^.\[\]]+)\.\[([^\]]*)\]\)', response)
+                    if note_match:
+                        note_full = note_match.group(0)
+                        note_folder_raw = note_match.group(1)
+                        note_content_raw = note_match.group(2)
+                        try:
+                            note_content = restore_viewer_text(note_content_raw).strip()[:50000]
+                            if note_content:
+                                resolved_folder_id = None
+                                folder_token = restore_viewer_text(note_folder_raw).strip()
+                                if folder_token:
+                                    if folder_token.isdigit():
+                                        fid = int(folder_token)
+                                        if fid > 0:
+                                            await cursor.execute("SELECT id FROM note_folders WHERE id = %s LIMIT 1", (fid,))
+                                            folder_row = await cursor.fetchone()
+                                            if folder_row:
+                                                resolved_folder_id = folder_row["id"]
+                                    if resolved_folder_id is None and folder_token.lower() not in ("0", "unfiled", "none", "null"):
+                                        await cursor.execute("SELECT id FROM note_folders WHERE LOWER(name) = LOWER(%s) LIMIT 1", (folder_token,))
+                                        folder_row = await cursor.fetchone()
+                                        if folder_row:
+                                            resolved_folder_id = folder_row["id"]
+                                collapsed_text = re.sub(r'\s+', ' ', note_content).strip()
+                                title_words = collapsed_text.split()[:6]
+                                note_title = (' '.join(title_words) if title_words else f"Chat note from {user}")[:160]
+                                await cursor.execute(
+                                    "INSERT INTO notes (folder_id, title, content, visibility, author_name, author_source) "
+                                    "VALUES (%s, %s, %s, 'mod', %s, 'chat')",
+                                    (resolved_folder_id, note_title, note_content, str(user or '')[:100])
+                                )
+                                new_note_id = cursor.lastrowid
+                                await connection.commit()
+                                chat_logger.info(f"Added note #{new_note_id} via variable in folder {resolved_folder_id}: '{note_title}'.")
+                                await emit_notes_updated("create", note_id=new_note_id, folder_id=resolved_folder_id, source="chat")
+                            response = response.replace(note_full, "")
+                        except Exception as e:
+                            if notes_schema_missing(e):
+                                chat_logger.warning(f"Notes tables missing when processing (note.add.): {e}")
+                            else:
+                                chat_logger.error(f"Error processing (note.add.): {e}")
+                            response = response.replace(note_full, "")
                 # Handle (command.) - reference other commands
                 if '(command.' in response:
                     command_match = re.search(r'\(command\.(\w+)\)', response)
@@ -19898,6 +20065,298 @@ async def fetch_category_name(cursor, category_id):
     await cursor.execute("SELECT category FROM categories WHERE id = %s", (category_id,))
     result = await cursor.fetchone()
     return result.get("category") if result else None
+
+# Function to check whether a MySQL error indicates the notes tables are not yet migrated
+def notes_schema_missing(err):
+    args = getattr(err, "args", None) or ()
+    if args and args[0] == 1146:
+        return True
+    text = str(err).lower()
+    return "1146" in text or ("doesn't exist" in text and "note" in text)
+
+# Function to emit metadata-only NOTES_UPDATED WebSocket event
+async def emit_notes_updated(action, note_id=None, folder_id=None, source="chat"):
+    payload = {
+        "code": API_TOKEN,
+        "action": str(action or "updated")[:64],
+        "note_id": int(note_id) if note_id is not None else None,
+        "folder_id": int(folder_id) if folder_id is not None else None,
+        "source": str(source or "chat")[:32],
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        if specterSocket and getattr(specterSocket, "connected", False):
+            await specterSocket.emit("NOTES_UPDATED", payload)
+        else:
+            websocket_logger.debug(f"[NOTES] WebSocket not connected; skipped NOTES_UPDATED ({action})")
+    except Exception as e:
+        websocket_logger.warning(f"[NOTES] Failed to emit NOTES_UPDATED: {e}")
+
+# Function to format a note into a single-line Twitch-chat-safe excerpt
+def format_note_chat_excerpt(note, max_length=MAX_CHAT_MESSAGE_LENGTH):
+    title = re.sub(r"\s+", " ", str(note.get("title") or "")).strip() or "(Untitled)"
+    if len(title) > 160:
+        title = title[:157].rstrip() + "..."
+    body = re.sub(r"\s+", " ", str(note.get("content") or "")).strip()
+    prefix = f"Note #{note['id']} — {title}"
+    full = f"{prefix}: {body}" if body else prefix
+    if len(full) > max_length:
+        full = full[:max(1, max_length - 3)].rstrip() + "..."
+    return full
+
+# Function to list up to 5 visible notes in chat
+async def notes_list_handler(ctx, connection, query_text=""):
+    user = ctx.author
+    is_mod = await command_permissions("mod", user)
+    allowed_visibilities = ("public", "mod") if is_mod else ("public",)
+    vis_placeholders = ", ".join(["%s"] * len(allowed_visibilities))
+    where_parts = ["n.archived = 0", f"n.visibility IN ({vis_placeholders})"]
+    params = list(allowed_visibilities)
+    search_term = (query_text or "").strip()
+    if search_term:
+        like_pattern = f"%{search_term}%"
+        if search_term.isdigit():
+            where_parts.append("(n.folder_id = %s OR LOWER(f.name) = LOWER(%s) OR LOWER(n.title) LIKE LOWER(%s) OR LOWER(n.content) LIKE LOWER(%s) OR LOWER(n.tags) LIKE LOWER(%s))")
+            params.extend([int(search_term), search_term, like_pattern, like_pattern, like_pattern])
+        else:
+            where_parts.append("(LOWER(f.name) = LOWER(%s) OR LOWER(n.title) LIKE LOWER(%s) OR LOWER(n.content) LIKE LOWER(%s) OR LOWER(n.tags) LIKE LOWER(%s))")
+            params.extend([search_term, like_pattern, like_pattern, like_pattern])
+    sql = (
+        "SELECT n.id, n.title, n.visibility, n.pinned "
+        "FROM notes n "
+        "LEFT JOIN note_folders f ON n.folder_id = f.id "
+        f"WHERE {' AND '.join(where_parts)} "
+        "ORDER BY n.pinned DESC, n.updated_at DESC, n.id DESC "
+        "LIMIT 5"
+    )
+    members_url = f"https://members.botofthespecter.com/{CHANNEL_NAME}/"
+    async with connection.cursor(DictCursor) as cursor:
+        await cursor.execute(sql, params)
+        rows = await cursor.fetchall()
+    if not rows:
+        if search_term:
+            await send_chat_message(f"{user.name}, no matching notes found. View public notes at {members_url}")
+        else:
+            await send_chat_message(f"{user.name}, there are no notes available right now. View public notes at {members_url}")
+        chat_logger.info(f"{user.name} listed notes (empty, query={search_term!r}).")
+        return
+    prefix = "Notes: "
+    suffix = f" — {members_url}"
+    budget = MAX_CHAT_MESSAGE_LENGTH - len(prefix) - len(suffix)
+    parts = []
+    used = 0
+    for row in rows:
+        clean_title = re.sub(r"\s+", " ", str(row.get("title") or "")).strip() or "(Untitled)"
+        if len(clean_title) > 60:
+            clean_title = clean_title[:57].rstrip() + "..."
+        item = f"#{row['id']}: {clean_title}"
+        sep = 3 if parts else 0
+        if used + sep + len(item) <= budget:
+            parts.append(item)
+            used += sep + len(item)
+        else:
+            break
+    if not parts:
+        clean_title = re.sub(r"\s+", " ", str(rows[0].get("title") or "")).strip() or "(Untitled)"
+        item = f"#{rows[0]['id']}: {clean_title}"
+        parts.append((item[:max(1, budget - 3)].rstrip() + "...") if len(item) > budget else item)
+    await send_chat_message(f"{prefix}{' | '.join(parts)}{suffix}")
+    chat_logger.info(f"{user.name} listed {len(parts)} note(s) (query={search_term!r}).")
+
+# Function to view a single public or mod note excerpt in chat (never echoes private notes)
+async def note_view_handler(ctx, connection, lookup_text):
+    user = ctx.author
+    query = (lookup_text or "").strip()
+    if not query:
+        await send_chat_message(f"{user.name}, please provide a note ID or title: !note <id|title>")
+        return
+    is_mod = await command_permissions("mod", user)
+    is_broadcaster = (user.name == CHANNEL_NAME or user.name == bot_owner)
+    async with connection.cursor(DictCursor) as cursor:
+        if query.isdigit():
+            note_id = int(query)
+            await cursor.execute("SELECT id, title, content, visibility, archived FROM notes WHERE id = %s LIMIT 1", (note_id,))
+            row = await cursor.fetchone()
+            if not row or row.get("archived"):
+                await send_chat_message(f"{user.name}, note #{note_id} was not found.")
+                return
+            vis = row.get("visibility") or "private"
+            if vis == "private":
+                await send_chat_message(f"{user.name}, note #{note_id} is private and can only be viewed in the dashboard.")
+                chat_logger.info(f"{user.name} requested private note #{note_id}; blocked from chat.")
+                return
+            if vis == "mod" and not is_mod:
+                await send_chat_message(f"{user.name}, note #{note_id} is restricted to moderators.")
+                return
+            await send_chat_message(format_note_chat_excerpt(row))
+            chat_logger.info(f"{user.name} viewed note #{note_id}.")
+            return
+        allowed_visibilities = ("public", "mod") if is_mod else ("public",)
+        vis_placeholders = ", ".join(["%s"] * len(allowed_visibilities))
+        await cursor.execute(
+            f"SELECT id, title, content, visibility FROM notes "
+            f"WHERE archived = 0 AND visibility IN ({vis_placeholders}) AND LOWER(title) = LOWER(%s) "
+            f"ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT 1",
+            (*allowed_visibilities, query),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            await cursor.execute(
+                f"SELECT id, title, content, visibility FROM notes "
+                f"WHERE archived = 0 AND visibility IN ({vis_placeholders}) AND LOWER(title) LIKE LOWER(%s) "
+                f"ORDER BY pinned DESC, updated_at DESC, id DESC LIMIT 1",
+                (*allowed_visibilities, f"%{query}%"),
+            )
+            row = await cursor.fetchone()
+        if row:
+            await send_chat_message(format_note_chat_excerpt(row))
+            chat_logger.info(f"{user.name} viewed note #{row['id']} by title lookup.")
+            return
+        if is_broadcaster:
+            await cursor.execute(
+                "SELECT id FROM notes WHERE archived = 0 AND visibility = 'private' AND LOWER(title) = LOWER(%s) LIMIT 1",
+                (query,),
+            )
+            priv_row = await cursor.fetchone()
+            if priv_row:
+                await send_chat_message(f"{user.name}, note #{priv_row['id']} is private and can only be viewed in the dashboard.")
+                chat_logger.info(f"{user.name} requested private note #{priv_row['id']} by title; blocked from chat.")
+                return
+        await send_chat_message(f"{user.name}, no matching note was found.")
+
+# Function to create a mod-visible note from chat
+async def note_add_handler(ctx, connection, raw_text):
+    user = ctx.author
+    text = (raw_text or "").strip()
+    if not text:
+        await send_chat_message(f"{user.name}, usage: !note add <title> | <body> (or !note add <text>)")
+        return
+    if "|" in text:
+        raw_title, raw_body = text.split("|", 1)
+        title = re.sub(r"\s+", " ", raw_title).strip()[:160]
+        body = raw_body.strip()[:50000]
+        if not title and body:
+            title = " ".join(re.sub(r"\s+", " ", body).strip().split()[:6])[:160]
+    else:
+        collapsed = re.sub(r"\s+", " ", text).strip()
+        title = " ".join(collapsed.split()[:6])[:160]
+        body = text[:50000]
+    if not title:
+        await send_chat_message(f"{user.name}, please provide a note title or body.")
+        return
+    async with connection.cursor(DictCursor) as cursor:
+        await cursor.execute(
+            "INSERT INTO notes (title, content, visibility, author_name, author_source) "
+            "VALUES (%s, %s, 'mod', %s, 'chat')",
+            (title, body, str(user.name or "")[:100]),
+        )
+        note_id = cursor.lastrowid
+        await connection.commit()
+    await emit_notes_updated("create", note_id=note_id, folder_id=None, source="chat")
+    await send_chat_message(f'{user.name}, saved mod note #{note_id}: "{title}"')
+    chat_logger.info(f"{user.name} added mod note #{note_id} ('{title}').")
+
+# Function to append a line to an existing mod or public note from chat
+async def note_append_handler(ctx, connection, raw_text):
+    user = ctx.author
+    parts = (raw_text or "").strip().split(None, 1)
+    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].strip():
+        await send_chat_message(f"{user.name}, usage: !note append <id> <text>")
+        return
+    note_id = int(parts[0])
+    append_text = parts[1].strip()
+    async with connection.cursor(DictCursor) as cursor:
+        await cursor.execute("SELECT id, folder_id, title, content, visibility FROM notes WHERE id = %s LIMIT 1", (note_id,))
+        row = await cursor.fetchone()
+        if not row:
+            await send_chat_message(f"{user.name}, note #{note_id} does not exist.")
+            return
+        if (row.get("visibility") or "private") == "private":
+            await send_chat_message(f"{user.name}, note #{note_id} is private and cannot be modified from chat.")
+            return
+        existing = row.get("content") or ""
+        new_content = f"{existing}\n{append_text}" if existing else append_text
+        if len(new_content) > 50000:
+            await send_chat_message(f"{user.name}, note #{note_id} would exceed the 50,000-character limit.")
+            return
+        await cursor.execute(
+            "UPDATE notes SET content = %s, author_name = %s WHERE id = %s",
+            (new_content, str(user.name or "")[:100], note_id),
+        )
+        await connection.commit()
+    await emit_notes_updated("append", note_id=note_id, folder_id=row.get("folder_id"), source="chat")
+    await send_chat_message(f'{user.name}, appended to note #{note_id} ("{row["title"]}").')
+    chat_logger.info(f"{user.name} appended to note #{note_id}.")
+
+# Function to pin or unpin an existing mod or public note from chat
+async def note_pin_handler(ctx, connection, raw_text, pinned=True):
+    user = ctx.author
+    id_str = (raw_text or "").strip()
+    if not id_str.isdigit():
+        cmd_word = "pin" if pinned else "unpin"
+        await send_chat_message(f"{user.name}, usage: !note {cmd_word} <id>")
+        return
+    note_id = int(id_str)
+    async with connection.cursor(DictCursor) as cursor:
+        await cursor.execute("SELECT id, folder_id, title, visibility FROM notes WHERE id = %s LIMIT 1", (note_id,))
+        row = await cursor.fetchone()
+        if not row:
+            await send_chat_message(f"{user.name}, note #{note_id} does not exist.")
+            return
+        if (row.get("visibility") or "private") == "private":
+            await send_chat_message(f"{user.name}, note #{note_id} is private and cannot be modified from chat.")
+            return
+        await cursor.execute("UPDATE notes SET pinned = %s WHERE id = %s", (1 if pinned else 0, note_id))
+        await connection.commit()
+    action_name = "pin" if pinned else "unpin"
+    await emit_notes_updated(action_name, note_id=note_id, folder_id=row.get("folder_id"), source="chat")
+    state_word = "pinned" if pinned else "unpinned"
+    await send_chat_message(f'{user.name}, note #{note_id} ("{row["title"]}") has been {state_word}.')
+    chat_logger.info(f"{user.name} {state_word} note #{note_id}.")
+
+# Function to initiate pending deletion for a mod or public note
+async def note_delete_request_handler(ctx, connection, raw_text):
+    user = ctx.author
+    id_str = (raw_text or "").strip()
+    if not id_str.isdigit():
+        await send_chat_message(f"{user.name}, usage: !note del <id>")
+        return
+    note_id = int(id_str)
+    async with connection.cursor(DictCursor) as cursor:
+        await cursor.execute("SELECT id, title, visibility FROM notes WHERE id = %s LIMIT 1", (note_id,))
+        row = await cursor.fetchone()
+        if not row:
+            await send_chat_message(f"{user.name}, note #{note_id} does not exist.")
+            return
+        if (row.get("visibility") or "private") == "private":
+            await send_chat_message(f"{user.name}, note #{note_id} is private and cannot be deleted from chat.")
+            return
+        pending_note_removals[str(user.id)] = note_id
+        await send_chat_message(f'{user.name}, please use !note confirm to delete note #{note_id} ("{row["title"]}").')
+        chat_logger.info(f"{user.name} requested deletion of note #{note_id}.")
+
+# Function to confirm and execute a pending note deletion
+async def note_confirm_removal(ctx, connection):
+    user = ctx.author
+    user_key = str(user.id)
+    if user_key not in pending_note_removals:
+        await send_chat_message(f"{user.name}, you have no pending note deletion to confirm.")
+        return
+    note_id = pending_note_removals.pop(user_key)
+    async with connection.cursor(DictCursor) as cursor:
+        await cursor.execute("SELECT id, folder_id, visibility FROM notes WHERE id = %s LIMIT 1", (note_id,))
+        row = await cursor.fetchone()
+        if not row:
+            await send_chat_message(f"{user.name}, note #{note_id} no longer exists.")
+            return
+        if (row.get("visibility") or "private") == "private":
+            await send_chat_message(f"{user.name}, note #{note_id} is private and cannot be deleted from chat.")
+            return
+        await cursor.execute("DELETE FROM notes WHERE id = %s", (note_id,))
+        await connection.commit()
+    await emit_notes_updated("delete", note_id=note_id, folder_id=row.get("folder_id"), source="chat")
+    await send_chat_message(f"{user.name}, note #{note_id} has been deleted.")
+    chat_logger.info(f"{user.name} confirmed deletion of note #{note_id}.")
 
 # Function to start subathon timer
 # A paused subathon keeps its time left; a stopped or expired one is paused with nothing left, so it can't be resumed

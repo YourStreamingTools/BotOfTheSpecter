@@ -83,6 +83,7 @@ function getMenuItems($role = 'default') {
         ]],
         [ 'divider' => true ],
         [ 'label' => t('navbar_todo_list'), 'icon' => 'fas fa-list-check', 'href' => 'todolist/index.php' ],
+        [ 'label' => t('navbar_notes'), 'icon' => 'fas fa-note-sticky', 'href' => 'https://beta.dashboard.botofthespecter.com/notes' ],
         [ 'label' => t('navbar_premium'), 'icon' => 'fas fa-crown', 'href' => 'premium.php' ],
     ];
     // admin menu (admin panel)

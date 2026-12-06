@@ -7549,4 +7549,9 @@ return [
     'music_overlay_autoplay_help' => '保存到你的账户。关闭后，叠加层会保持安静，直到你在此页面播放歌曲。',
     'music_overlay_autoplay_saved' => '自动播放设置已保存。OBS 下次加载叠加层时生效。',
     'music_overlay_autoplay_failed' => '无法保存自动播放设置，请重试。',
+    'navbar_notes' => '笔记',
+    'overlays_notes' => '笔记',
+    'overlays_notes_settings_title' => '打开笔记与叠加层设置',
+    'overlays_notes_desc' => '在直播中显示你置顶或选中的 Markdown 笔记。前往<a href="https://beta.dashboard.botofthespecter.com/notes">笔记</a>页面配置样式并选择要显示的笔记。',
+    'overlays_notes_note' => '使用 <code>&amp;id=12</code> 筛选单条笔记，或使用 <code>&amp;folder=3</code> 筛选单个文件夹。',
 ];

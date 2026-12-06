@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
-import { fetchChannel, type ChannelData } from '../api'
+import { Fragment, useEffect, useMemo, useState } from 'react'
+import '../index.css'
+import { fetchChannel, type ChannelData, type ChannelNoteFolder } from '../api'
 import MemorialPage from './MemorialPage'
 import { cooldownColor, formatDateTime, formatLurkDuration, formatWatchTime, PERMISSION_LABELS } from '../format'
+import { parseMarkdown, sanitizeHexColor, type InlineToken, type MarkdownBlock } from '../utils/markdown'
 
 export type TabId =
   | 'customCommands'
@@ -18,6 +20,7 @@ export type TabId =
   | 'watchTime'
   | 'quotes'
   | 'todos'
+  | 'notes'
 
 const TABS: Array<{ id: TabId; icon: string; label: string }> = [
   { id: 'customCommands', icon: 'fa-terminal', label: 'Custom Commands' },
@@ -34,6 +37,7 @@ const TABS: Array<{ id: TabId; icon: string; label: string }> = [
   { id: 'watchTime', icon: 'fa-clock', label: 'Watch Time' },
   { id: 'quotes', icon: 'fa-quote-left', label: 'Quotes' },
   { id: 'todos', icon: 'fa-check-square', label: 'To-Do' },
+  { id: 'notes', icon: 'fa-note-sticky', label: 'Notes' },
 ]
 
 export default function ChannelPage({ username, initialTab = 'customCommands' }: { username: string; initialTab?: TabId }) {
@@ -135,9 +139,373 @@ export default function ChannelPage({ username, initialTab = 'customCommands' }:
           </div>
         </div>
       </div>
-      <ChannelTable data={data} tab={tab} rewardFilter={rewardFilter} onRewardFilter={setRewardFilter} />
+      {tab === 'notes' ? (
+        <ChannelNotes data={data} />
+      ) : (
+        <ChannelTable data={data} tab={tab} rewardFilter={rewardFilter} onRewardFilter={setRewardFilter} />
+      )}
     </>
   )
+}
+
+type TableTabId = Exclude<TabId, 'notes'>
+
+function parseTags(raw: string | null | undefined): string[] {
+  if (!raw) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const part of raw.split(',')) {
+    const tag = part.trim().toLowerCase()
+    if (tag && !seen.has(tag)) {
+      seen.add(tag)
+      out.push(tag)
+    }
+  }
+  return out
+}
+
+function isPinnedNote(val: number | string | boolean | undefined): boolean {
+  if (typeof val === 'boolean') return val
+  return Number(val) === 1
+}
+
+function normalizeFolderId(val: number | string | null | undefined): number | null {
+  if (val === null || val === undefined || String(val).trim() === '') return null
+  const n = Number(val)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+function ChannelNotes({ data }: { data: ChannelData }) {
+  const [folderFilter, setFolderFilter] = useState<'all' | 'unfiled' | number>('all')
+  const [tagFilter, setTagFilter] = useState<string | null>(null)
+  const [search, setSearch] = useState('')
+
+  useEffect(() => {
+    setFolderFilter('all')
+    setTagFilter(null)
+    setSearch('')
+  }, [data.channel])
+
+  const notes = data.notes || []
+  const folders = data.note_folders || []
+
+  const folderMap = useMemo(() => {
+    const map = new Map<number, ChannelNoteFolder>()
+    for (const f of folders) {
+      map.set(Number(f.id), f)
+    }
+    return map
+  }, [folders])
+
+  const folderCounts = useMemo(() => {
+    const counts = new Map<number, number>()
+    let unfiled = 0
+    for (const note of notes) {
+      const fid = normalizeFolderId(note.folder_id)
+      if (fid !== null && folderMap.has(fid)) {
+        counts.set(fid, (counts.get(fid) || 0) + 1)
+      } else {
+        unfiled++
+      }
+    }
+    return { counts, unfiled }
+  }, [notes, folderMap])
+
+  const filteredNotes = useMemo(() => {
+    const query = search.trim().toLowerCase()
+    return notes.filter((note) => {
+      const fid = normalizeFolderId(note.folder_id)
+      const folder = fid !== null ? folderMap.get(fid) : undefined
+
+      if (folderFilter === 'unfiled') {
+        if (folder !== undefined) return false
+      } else if (typeof folderFilter === 'number') {
+        if (fid !== folderFilter) return false
+      }
+
+      const tags = parseTags(note.tags)
+      if (tagFilter !== null && !tags.includes(tagFilter)) {
+        return false
+      }
+
+      if (query) {
+        const haystack = [
+          note.title || '',
+          note.content || '',
+          tags.join(' '),
+          folder?.name || '',
+        ]
+          .join('\n')
+          .toLowerCase()
+        if (!haystack.includes(query)) return false
+      }
+
+      return true
+    })
+  }, [notes, folderMap, folderFilter, tagFilter, search])
+
+  const hasActiveFilter = folderFilter !== 'all' || tagFilter !== null || search.trim() !== ''
+
+  return (
+    <div className="sp-card">
+      <h3 id="table-title">Public Notes</h3>
+      <p id="command-totals">
+        {notes.length === 0
+          ? 'No public notes shared in this channel'
+          : hasActiveFilter
+            ? `Showing ${filteredNotes.length} of ${notes.length} public ${notes.length === 1 ? 'note' : 'notes'}`
+            : `${notes.length} public ${notes.length === 1 ? 'note' : 'notes'}`}
+      </p>
+
+      {notes.length > 0 && (
+        <div className="ms-notes-toolbar">
+          <div className="ms-notes-search-wrap">
+            <i className="fa-solid fa-magnifying-glass ms-notes-search-icon" aria-hidden="true" />
+            <input
+              type="search"
+              className="sp-input ms-notes-search-input"
+              placeholder="Search notes by title, content, or tags…"
+              aria-label="Search public notes"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+            {search && (
+              <button
+                type="button"
+                className="ms-notes-search-clear"
+                aria-label="Clear search"
+                onClick={() => setSearch('')}
+              >
+                <i className="fa-solid fa-xmark" />
+              </button>
+            )}
+          </div>
+
+          {(folders.length > 0 || tagFilter !== null) && (
+            <div className="ms-notes-filters">
+              {folders.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className={'reward-filter-btn' + (folderFilter === 'all' ? ' active' : '')}
+                    onClick={() => setFolderFilter('all')}
+                  >
+                    All ({notes.length})
+                  </button>
+                  {folders.map((folder) => {
+                    const fid = Number(folder.id)
+                    const dotColor = sanitizeHexColor(folder.color)
+                    const count = folderCounts.counts.get(fid) || 0
+                    return (
+                      <button
+                        key={fid}
+                        type="button"
+                        className={'reward-filter-btn' + (folderFilter === fid ? ' active' : '')}
+                        onClick={() => setFolderFilter(fid)}
+                      >
+                        {dotColor && (
+                          <span className="ms-notes-folder-dot" style={{ backgroundColor: dotColor }} />
+                        )}
+                        {folder.name} ({count})
+                      </button>
+                    )
+                  })}
+                  {folderCounts.unfiled > 0 && (
+                    <button
+                      type="button"
+                      className={'reward-filter-btn' + (folderFilter === 'unfiled' ? ' active' : '')}
+                      onClick={() => setFolderFilter('unfiled')}
+                    >
+                      Unfiled ({folderCounts.unfiled})
+                    </button>
+                  )}
+                </>
+              )}
+
+              {tagFilter !== null && (
+                <button
+                  type="button"
+                  className="ms-note-tag active"
+                  onClick={() => setTagFilter(null)}
+                  title="Clear tag filter"
+                >
+                  <span>#{tagFilter}</span>
+                  <i className="fa-solid fa-xmark" />
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {notes.length === 0 ? (
+        <div className="sp-empty ms-notes-empty">
+          <i className="fa-regular fa-note-sticky" />
+          <h3>No public notes</h3>
+          <p>This channel hasn&rsquo;t published any notes to the Members Portal yet.</p>
+        </div>
+      ) : filteredNotes.length === 0 ? (
+        <div className="sp-empty ms-notes-empty">
+          <i className="fa-solid fa-filter" />
+          <h3>No matching notes</h3>
+          <p>Try clearing your search query or switching folders.</p>
+          <button
+            type="button"
+            className="sp-btn sp-btn-secondary sp-btn-sm"
+            onClick={() => {
+              setFolderFilter('all')
+              setTagFilter(null)
+              setSearch('')
+            }}
+          >
+            Reset Filters
+          </button>
+        </div>
+      ) : (
+        <div className="ms-notes-list">
+          {filteredNotes.map((note) => {
+            const fid = normalizeFolderId(note.folder_id)
+            const folder = fid !== null ? folderMap.get(fid) : undefined
+            const pinned = isPinnedNote(note.pinned)
+            const tags = parseTags(note.tags)
+            const accentColor = sanitizeHexColor(note.color) || sanitizeHexColor(folder?.color)
+            const folderDot = sanitizeHexColor(folder?.color)
+
+            return (
+              <article
+                key={note.id}
+                className="ms-note-card"
+                style={accentColor ? { borderLeftColor: accentColor } : undefined}
+              >
+                <div className="ms-note-card-head">
+                  <h4 className="ms-note-title">{note.title || 'Untitled Note'}</h4>
+                  <div className="ms-note-badges">
+                    {pinned && (
+                      <span className="sp-badge ms-note-pinned">
+                        <i className="fa-solid fa-thumbtack" /> Pinned
+                      </span>
+                    )}
+                    {folder && (
+                      <span className="ms-note-folder-pill">
+                        {folderDot && (
+                          <span className="ms-notes-folder-dot" style={{ backgroundColor: folderDot }} />
+                        )}
+                        {folder.name}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {note.content && <MarkdownView content={note.content} />}
+
+                <div className="ms-note-card-footer">
+                  {tags.length > 0 && (
+                    <div className="ms-note-tags">
+                      {tags.map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          className={'ms-note-tag' + (tagFilter === tag ? ' active' : '')}
+                          onClick={() => setTagFilter((prev) => (prev === tag ? null : tag))}
+                        >
+                          #{tag}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <span className="ms-note-time">
+                    Updated {formatDateTime(note.updated_at || note.created_at)}
+                  </span>
+                </div>
+              </article>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function MarkdownView({ content }: { content: string }) {
+  const blocks = useMemo(() => parseMarkdown(content), [content])
+  if (blocks.length === 0) return null
+  return <div className="ms-note-md">{renderBlocks(blocks, 'md')}</div>
+}
+
+function renderBlocks(blocks: MarkdownBlock[], keyPrefix: string) {
+  return blocks.map((block, idx) => {
+    const key = `${keyPrefix}-${idx}`
+    switch (block.type) {
+      case 'heading': {
+        const HeadingTag = (`h${block.level}`) as 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6'
+        return <HeadingTag key={key}>{renderInline(block.tokens, key)}</HeadingTag>
+      }
+      case 'paragraph':
+        return <p key={key}>{renderInline(block.tokens, key)}</p>
+      case 'code':
+        return (
+          <pre key={key}>
+            <code>{block.code}</code>
+          </pre>
+        )
+      case 'blockquote':
+        return <blockquote key={key}>{renderBlocks(block.blocks, key)}</blockquote>
+      case 'hr':
+        return <hr key={key} />
+      case 'list': {
+        const ListTag = block.ordered ? 'ol' : 'ul'
+        return (
+          <ListTag key={key}>
+            {block.items.map((item, itemIdx) => {
+              const itemKey = `${key}-i${itemIdx}`
+              if (item.checked !== null) {
+                return (
+                  <li key={itemKey} className="ms-note-task-item">
+                    <span
+                      className={'ms-note-task-box' + (item.checked ? ' is-checked' : '')}
+                      aria-label={item.checked ? 'Completed' : 'Not completed'}
+                    >
+                      {item.checked && <i className="fa-solid fa-check" />}
+                    </span>
+                    <span className={'ms-note-task-text' + (item.checked ? ' is-checked' : '')}>
+                      {renderInline(item.tokens, itemKey)}
+                    </span>
+                  </li>
+                )
+              }
+              return <li key={itemKey}>{renderInline(item.tokens, itemKey)}</li>
+            })}
+          </ListTag>
+        )
+      }
+    }
+  })
+}
+
+function renderInline(tokens: InlineToken[], keyPrefix: string) {
+  return tokens.map((tok, idx) => {
+    const key = `${keyPrefix}-${idx}`
+    switch (tok.type) {
+      case 'text':
+        return <Fragment key={key}>{tok.text}</Fragment>
+      case 'strong':
+        return <strong key={key}>{renderInline(tok.children, key)}</strong>
+      case 'em':
+        return <em key={key}>{renderInline(tok.children, key)}</em>
+      case 'strike':
+        return <del key={key}>{renderInline(tok.children, key)}</del>
+      case 'code':
+        return <code key={key}>{tok.text}</code>
+      case 'link':
+        return (
+          <a key={key} href={tok.href} target="_blank" rel="noopener noreferrer nofollow">
+            {renderInline(tok.children, key)}
+          </a>
+        )
+      case 'break':
+        return <br key={key} />
+    }
+  })
 }
 
 function ChannelTable({
@@ -147,7 +515,7 @@ function ChannelTable({
   onRewardFilter,
 }: {
   data: ChannelData
-  tab: TabId
+  tab: TableTabId
   rewardFilter: string
   onRewardFilter: (v: string) => void
 }) {
@@ -220,7 +588,7 @@ function ChannelTable({
 
 type TableView = { title: string; headers: string[]; rows: Array<Array<string | number>>; totals?: string }
 
-function buildTable(data: ChannelData, tab: TabId, rewardFilter: string): TableView {
+function buildTable(data: ChannelData, tab: TableTabId, rewardFilter: string): TableView {
   switch (tab) {
     case 'customCommands': {
       const all = data.commands || []
@@ -356,7 +724,7 @@ function formatBuiltinCooldown(item: { cooldown_rate: number; cooldown_time: num
   return base + ' (shared)'
 }
 
-function cellClass(tab: TabId, col: number, value: string | number): string | undefined {
+function cellClass(tab: TableTabId, col: number, value: string | number): string | undefined {
   if (tab === 'customCommands' && col === 2) return String(value) === 'Enabled' ? 'text-success' : 'text-danger'
   if (tab === 'lurkers' && col === 1) return 'text-success'
   if (['typos', 'deaths', 'hugs', 'kisses', 'highfives', 'custom'].includes(tab) && col === 1) return 'text-success'
@@ -366,7 +734,7 @@ function cellClass(tab: TabId, col: number, value: string | number): string | un
   return undefined
 }
 
-function cellStyle(tab: TabId, col: number, value: string | number): { color?: string; fontWeight?: number } {
+function cellStyle(tab: TableTabId, col: number, value: string | number): { color?: string; fontWeight?: number } {
   if (tab === 'customCommands' && col === 3) {
     const n = parseInt(String(value), 10)
     return { color: cooldownColor(Number.isNaN(n) ? 0 : n), fontWeight: 600 }

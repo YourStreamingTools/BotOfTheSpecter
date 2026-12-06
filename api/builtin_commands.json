@@ -148,6 +148,28 @@
 			"description": "Posts the top 5 public to-do list tasks directly in chat.",
 			"syntax": "!todolist"
 		},
+		"note": {
+			"description": "Reads a public (or mod, for moderators) channel note by ID or title, or lets moderators add, append, pin, unpin, and delete mod-visible notes from chat. Private notes are never shown in chat.",
+			"syntax": [
+				"!note 12",
+				"!note Boss Guide",
+				"!note add Stream Ideas | Check new indie demos",
+				"!note add Quick reminder for next stream",
+				"!note append 12 Phase 2 starts at 50% HP",
+				"!note pin 12",
+				"!note unpin 12",
+				"!note del 12",
+				"!note confirm"
+			]
+		},
+		"notes": {
+			"description": "Lists up to 5 matching public channel notes (plus mod notes when used by a moderator or the broadcaster), optionally filtered by folder name or search text.",
+			"syntax": [
+				"!notes",
+				"!notes Builds",
+				"!notes boss"
+			]
+		},
 		"task": {
 			"description": "Sets your current task on the Working & Study overlay. One active task per viewer; the new task becomes the one you're working on now, and any task you already had is moved to the front of your backlog. Use !later or !soon to queue a task without switching.",
 			"syntax": "!task Finish the chapter notes"

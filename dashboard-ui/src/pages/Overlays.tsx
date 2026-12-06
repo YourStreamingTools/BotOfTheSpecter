@@ -21,6 +21,7 @@ const OVERLAYS: Ov[] = [
   { id: 'chat', icon: 'fas fa-comments', name: 'Chat', group: 'screen', desc: 'Twitch chat as a transparent source. Every scene using this URL shares one chat history.', opts: <><code>&amp;max=30</code> sets the message cap (default 20).</> },
   { id: 'credits', icon: 'fas fa-scroll', name: 'Stream ending credits', group: 'screen', credits: true, desc: 'Scrolls the followers, subscribers, donors and cheerers from this stream.' },
   { id: 'todolist', icon: 'fas fa-list-check', name: 'To Do List', group: 'screen', desc: 'Your stream tasks.', opts: <><code>&amp;category=1</code> for one category, <code>&amp;category=1,3</code> for several.</> },
+  { id: 'notes', icon: 'fas fa-note-sticky', name: 'Notes', group: 'screen', manage: ['/notes', 'Notes'], desc: 'Pinned or selected Markdown notes for your stream.', opts: <><code>&amp;id=1</code> locks to one note, <code>&amp;folder=1</code> scopes to a folder.</> },
   { id: 'subathon', icon: 'fas fa-hourglass-half', name: 'Subathon', group: 'screen', desc: 'A countdown timer for your subathon.' },
   { id: 'maker', icon: 'fas fa-palette', name: 'Makers & Crafting', group: 'screen', manage: ['/makers', 'Makers & Crafting'], desc: <>Your current project, finished builds or ideas, updated live with <code>!craft</code>.</> },
   { id: 'closed-captions', icon: 'fas fa-closed-captioning', name: 'Closed Captions', group: 'screen', manage: ['/closed-captions', 'Closed Captions'], desc: 'Free live captions of your microphone. Start the captioner on the Closed Captions page.' },

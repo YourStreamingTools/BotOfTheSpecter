@@ -58,7 +58,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from starlette.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Dict, List, Any, Optional
 from jokeapi import Jokes
 from dotenv import load_dotenv, find_dotenv
@@ -859,6 +859,10 @@ tags_metadata = [
         "name": "Channel",
         "description": "Endpoints that act on the authenticated broadcaster's Twitch channel. Requires user API key and a valid Twitch user access token with the necessary scopes.",
     },
+    {
+        "name": "Notes",
+        "description": "Endpoints for managing per-channel Markdown notes, folders, and OBS overlay settings. Requires user API key.",
+    },
 ]
 
 # Function to get API count from database
@@ -1235,6 +1239,7 @@ _V2_PUBLIC_PATHS = [
     "/extension/reward-counts",
     "/extension/watch-time",
     "/extension/todos",
+    "/extension/notes",
     "/camera/pair/redeem",
     "/camera/device/me",
     "/camera/servers",
@@ -8523,6 +8528,84 @@ async def extension_todos(channel_id: str = Query(..., description="Broadcaster'
         logging.error(f"Extension todos error for channel_id {channel_id}: {e}")
         raise HTTPException(status_code=500, detail="Error retrieving todos")
 
+
+@app.get("/extension/notes", tags=["Extension"], summary="Get public notes for a channel")
+async def extension_notes(channel_id: str = Query(..., description="Broadcaster's Twitch user ID")):
+    username = await get_username_by_channel_id(channel_id)
+    if not username:
+        raise HTTPException(status_code=404, detail="Channel not found")
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                try:
+                    await cur.execute(
+                        """
+                        SELECT n.id, n.folder_id, f.name AS folder_name, n.title, n.content,
+                               n.tags, n.color, n.pinned, n.created_at, n.updated_at
+                        FROM notes n
+                        LEFT JOIN note_folders f ON n.folder_id = f.id
+                        WHERE n.visibility = 'public' AND n.archived = 0
+                        ORDER BY n.pinned DESC, n.updated_at DESC, n.id DESC
+                        """
+                    )
+                    note_rows = await cur.fetchall()
+                except Exception as exc:
+                    if _is_missing_table_error(exc):
+                        return {"channel": username, "notes": [], "folders": []}
+                    raise
+
+                notes = [
+                    {
+                        "id": int(r["id"]),
+                        "folder_id": int(r["folder_id"]) if r.get("folder_id") is not None else None,
+                        "folder_name": r.get("folder_name"),
+                        "title": r["title"],
+                        "content": r.get("content") or "",
+                        "tags": r.get("tags") or "",
+                        "color": r.get("color"),
+                        "visibility": "public",
+                        "pinned": bool(r.get("pinned")),
+                        "created_at": _serialize_dt(r.get("created_at")),
+                        "updated_at": _serialize_dt(r.get("updated_at")),
+                    }
+                    for r in note_rows
+                ]
+
+                folder_counts: dict[int, int] = {}
+                for note in notes:
+                    fid = note["folder_id"]
+                    if fid is not None:
+                        folder_counts[fid] = folder_counts.get(fid, 0) + 1
+
+                folders = []
+                if folder_counts:
+                    folder_ids = sorted(folder_counts.keys())
+                    placeholders = ",".join(["%s"] * len(folder_ids))
+                    await cur.execute(
+                        f"SELECT id, name, color, sort_order FROM note_folders "
+                        f"WHERE id IN ({placeholders}) ORDER BY sort_order ASC, id ASC",
+                        folder_ids,
+                    )
+                    for fr in await cur.fetchall():
+                        fid = int(fr["id"])
+                        folders.append({
+                            "id": fid,
+                            "name": fr["name"],
+                            "color": fr.get("color"),
+                            "sort_order": int(fr.get("sort_order") or 0),
+                            "note_count": folder_counts.get(fid, 0),
+                        })
+
+            return {"channel": username, "notes": notes, "folders": folders}
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as e:
+        logging.error(f"Extension notes error for channel_id {channel_id}: {e}")
+        raise HTTPException(status_code=500, detail="Error retrieving notes")
+
 # Twitch Raid Endpoints
 class RaidStartDataItem(BaseModel):
     created_at: str = Field(..., example="2026-04-25T07:20:50.52Z", description="UTC timestamp (RFC3339) of when the raid was requested.")
@@ -8994,6 +9077,1246 @@ async def get_bits_leaderboard(
     except Exception as e:
         logging.error(f"Error fetching bits leaderboard for '{auth_username}': {e}")
         raise HTTPException(status_code=500, detail="Error retrieving bits data")
+
+# ─── Notes Endpoints ──────────────────────────────────────────────────────────
+
+VALID_NOTE_VISIBILITY = ("private", "mod", "public")
+
+ALLOWED_NOTES_OVERLAY_FONTS = {
+    font.lower(): font
+    for font in (
+        "Arial",
+        "Arial Narrow",
+        "Verdana",
+        "Georgia",
+        "Tahoma",
+        "Trebuchet MS",
+        "Times New Roman",
+        "Courier New",
+        "Inter",
+        "Roboto",
+        "Open Sans",
+        "Lato",
+        "Montserrat",
+        "Poppins",
+        "JetBrains Mono",
+        "Fira Code",
+        "Segoe UI",
+        "Helvetica",
+        "sans-serif",
+        "serif",
+        "monospace",
+        "system-ui",
+    )
+}
+
+_DEFAULT_NOTES_OVERLAY_SETTINGS = {
+    "font": "Arial",
+    "font_size": 18,
+    "text_color": "#ffffff",
+    "bg_color": "#111827",
+    "bg_opacity": 80,
+    "accent_color": "#6366f1",
+    "max_width": 480,
+    "shadow": True,
+    "bold": False,
+    "show_title": True,
+    "show_tags": False,
+    "cycle_seconds": 0,
+}
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_NOTES_BG_TASKS: set[asyncio.Task] = set()
+
+_ws_notify_base = (
+    os.getenv("WEBSOCKET_NOTIFY_URL")
+    or os.getenv("WEBSOCKET_URL")
+    or "https://websocket.botofthespecter.com"
+).rstrip("/")
+WEBSOCKET_NOTIFY_URL = _ws_notify_base if _ws_notify_base.endswith("/notify") else f"{_ws_notify_base}/notify"
+
+
+def _is_missing_table_error(exc: Exception) -> bool:
+    return bool(getattr(exc, "args", None)) and exc.args[0] == 1146
+
+
+def _serialize_dt(val) -> str | None:
+    if val is None:
+        return None
+    if hasattr(val, "isoformat"):
+        return val.isoformat()
+    return str(val)
+
+
+def _normalize_note_tags(raw_tags) -> str:
+    if raw_tags is None:
+        return ""
+    if isinstance(raw_tags, str):
+        tokens = raw_tags.split(",")
+    elif isinstance(raw_tags, list):
+        tokens = [str(item) for item in raw_tags]
+    else:
+        raise ValueError("tags must be a comma-separated string or list of strings")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for token in tokens:
+        norm = token.strip().lower()
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        cleaned.append(norm)
+    if len(cleaned) > 10:
+        raise ValueError("Maximum 10 tags allowed per note")
+    joined = ",".join(cleaned)
+    if len(joined) > 500:
+        raise ValueError("Tags exceed maximum length of 500 characters")
+    return joined
+
+
+def _normalize_optional_color(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _validate_note_visibility(value: str) -> str:
+    cleaned = (value or "").strip().lower()
+    if cleaned not in VALID_NOTE_VISIBILITY:
+        raise ValueError(f"visibility must be one of: {', '.join(VALID_NOTE_VISIBILITY)}")
+    return cleaned
+
+
+def _format_folder_row(row: dict) -> dict:
+    return {
+        "id": int(row["id"]),
+        "name": row["name"],
+        "color": row.get("color"),
+        "sort_order": int(row.get("sort_order") or 0),
+        "note_count": int(row.get("note_count") or 0),
+        "created_at": _serialize_dt(row.get("created_at")),
+        "updated_at": _serialize_dt(row.get("updated_at")),
+    }
+
+
+def _format_note_row(row: dict) -> dict:
+    return {
+        "id": int(row["id"]),
+        "folder_id": int(row["folder_id"]) if row.get("folder_id") is not None else None,
+        "folder_name": row.get("folder_name"),
+        "title": row["title"],
+        "content": row.get("content") or "",
+        "tags": row.get("tags") or "",
+        "color": row.get("color"),
+        "visibility": row.get("visibility") or "private",
+        "pinned": bool(row.get("pinned")),
+        "archived": bool(row.get("archived")),
+        "show_on_overlay": bool(row.get("show_on_overlay")),
+        "author_name": row.get("author_name") or "",
+        "author_source": row.get("author_source") or "dashboard",
+        "created_at": _serialize_dt(row.get("created_at")),
+        "updated_at": _serialize_dt(row.get("updated_at")),
+    }
+
+
+def _format_overlay_settings_row(row: dict | None) -> dict:
+    if not row:
+        return dict(_DEFAULT_NOTES_OVERLAY_SETTINGS)
+    return {
+        "font": row.get("font") or _DEFAULT_NOTES_OVERLAY_SETTINGS["font"],
+        "font_size": int(row.get("font_size") if row.get("font_size") is not None else _DEFAULT_NOTES_OVERLAY_SETTINGS["font_size"]),
+        "text_color": row.get("text_color") or _DEFAULT_NOTES_OVERLAY_SETTINGS["text_color"],
+        "bg_color": row.get("bg_color") or _DEFAULT_NOTES_OVERLAY_SETTINGS["bg_color"],
+        "bg_opacity": int(row.get("bg_opacity") if row.get("bg_opacity") is not None else _DEFAULT_NOTES_OVERLAY_SETTINGS["bg_opacity"]),
+        "accent_color": row.get("accent_color") or _DEFAULT_NOTES_OVERLAY_SETTINGS["accent_color"],
+        "max_width": int(row.get("max_width") if row.get("max_width") is not None else _DEFAULT_NOTES_OVERLAY_SETTINGS["max_width"]),
+        "shadow": bool(row.get("shadow") if row.get("shadow") is not None else _DEFAULT_NOTES_OVERLAY_SETTINGS["shadow"]),
+        "bold": bool(row.get("bold") if row.get("bold") is not None else _DEFAULT_NOTES_OVERLAY_SETTINGS["bold"]),
+        "show_title": bool(row.get("show_title") if row.get("show_title") is not None else _DEFAULT_NOTES_OVERLAY_SETTINGS["show_title"]),
+        "show_tags": bool(row.get("show_tags") if row.get("show_tags") is not None else _DEFAULT_NOTES_OVERLAY_SETTINGS["show_tags"]),
+        "cycle_seconds": int(row.get("cycle_seconds") if row.get("cycle_seconds") is not None else _DEFAULT_NOTES_OVERLAY_SETTINGS["cycle_seconds"]),
+    }
+
+
+async def _send_notes_ws_notify(ws_code: str, params: dict) -> None:
+    try:
+        timeout = aiohttp.ClientTimeout(total=2.0)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                WEBSOCKET_NOTIFY_URL,
+                params=params,
+                headers={"X-API-KEY": ws_code},
+            ) as resp:
+                if resp.status >= 400:
+                    logging.warning(f"NOTES_UPDATED notify returned HTTP {resp.status}")
+    except Exception as exc:
+        logging.warning(f"NOTES_UPDATED notify failed (best-effort): {exc}")
+
+
+async def _notify_notes_updated(
+    api_key: str,
+    action: str,
+    note_id: int | None = None,
+    folder_id: int | None = None,
+    source: str = "api",
+) -> None:
+    try:
+        ws_code = await channel_api_key(api_key)
+        params = {
+            "event": "NOTES_UPDATED",
+            "action": action,
+            "source": source or "api",
+            "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        if note_id is not None:
+            params["note_id"] = str(note_id)
+        if folder_id is not None:
+            params["folder_id"] = str(folder_id)
+        task = asyncio.create_task(_send_notes_ws_notify(ws_code, params))
+        _NOTES_BG_TASKS.add(task)
+        task.add_done_callback(_NOTES_BG_TASKS.discard)
+    except Exception as exc:
+        logging.warning(f"NOTES_UPDATED notify scheduling failed: {exc}")
+
+
+async def _require_notes_user(api_key: str) -> str:
+    username = await verify_api_key(api_key)
+    if not username:
+        raise HTTPException(status_code=401, detail="Invalid API Key")
+    return username
+
+
+def _raise_notes_write_error(exc: Exception, username: str, context: str) -> None:
+    if _is_missing_table_error(exc):
+        raise HTTPException(
+            status_code=503,
+            detail="Notes tables are not initialized yet. Open the dashboard once to migrate your channel database.",
+        )
+    logging.error(f"Notes {context} error for '{username}': {exc}")
+    raise HTTPException(status_code=500, detail=f"Error during notes {context}")
+
+
+async def _fetch_folder_by_id(cur, folder_id: int) -> dict | None:
+    await cur.execute(
+        """
+        SELECT f.id, f.name, f.color, f.sort_order, f.created_at, f.updated_at,
+               COUNT(n.id) AS note_count
+        FROM note_folders f
+        LEFT JOIN notes n ON n.folder_id = f.id AND n.archived = 0
+        WHERE f.id = %s
+        GROUP BY f.id
+        LIMIT 1
+        """,
+        (folder_id,),
+    )
+    row = await cur.fetchone()
+    return _format_folder_row(row) if row else None
+
+
+async def _fetch_note_by_id(cur, note_id: int) -> dict | None:
+    await cur.execute(
+        """
+        SELECT n.id, n.folder_id, f.name AS folder_name, n.title, n.content, n.tags,
+               n.color, n.visibility, n.pinned, n.archived, n.show_on_overlay,
+               n.author_name, n.author_source, n.created_at, n.updated_at
+        FROM notes n
+        LEFT JOIN note_folders f ON n.folder_id = f.id
+        WHERE n.id = %s
+        LIMIT 1
+        """,
+        (note_id,),
+    )
+    row = await cur.fetchone()
+    return _format_note_row(row) if row else None
+
+
+class NoteFolderCreate(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100, description="Folder display name (1-100 characters).")
+    color: str | None = Field(None, max_length=20, description="Optional accent hex or color token.")
+    sort_order: int = Field(0, description="Custom sidebar sort order.")
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Folder name cannot be empty")
+        return cleaned
+
+    @field_validator("color")
+    @classmethod
+    def _clean_color(cls, v: str | None) -> str | None:
+        return _normalize_optional_color(v)
+
+
+class NoteFolderUpdate(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=100, description="Updated folder display name.")
+    color: str | None = Field(None, max_length=20, description="Updated accent hex or color token (null clears).")
+    sort_order: int | None = Field(None, description="Updated sidebar sort order.")
+
+    @field_validator("name")
+    @classmethod
+    def _clean_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Folder name cannot be empty")
+        return cleaned
+
+    @field_validator("color")
+    @classmethod
+    def _clean_color(cls, v: str | None) -> str | None:
+        return _normalize_optional_color(v)
+
+
+class NoteFolderItem(BaseModel):
+    id: int
+    name: str
+    color: str | None = None
+    sort_order: int = 0
+    note_count: int = 0
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class NoteFoldersListResponse(BaseModel):
+    channel: str
+    count: int
+    folders: List[NoteFolderItem]
+
+
+class NoteFolderMutationResponse(BaseModel):
+    status: str = "success"
+    folder: NoteFolderItem
+
+
+class NoteCreate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160, description="Note title (1-160 characters).")
+    content: str = Field("", max_length=50000, description="Markdown note body (up to 50,000 characters).")
+    folder_id: int | None = Field(None, ge=1, description="Optional folder ID (null for unfiled).")
+    tags: str | list[str] = Field("", description="Normalized lowercase tags (max 10).")
+    color: str | None = Field(None, max_length=20, description="Optional card accent color.")
+    visibility: str = Field("private", description="Visibility scope: private, mod, or public.")
+    pinned: bool = Field(False, description="Pin note to top of lists.")
+    archived: bool = Field(False, description="Soft-archive flag.")
+    show_on_overlay: bool = Field(False, description="Display note on overlay/notes.php.")
+    author_name: str = Field("", max_length=100, description="Author display name.")
+    author_source: str = Field("api", max_length=32, description="Origin surface (defaults to 'api').")
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Title cannot be empty")
+        return cleaned
+
+    @field_validator("tags")
+    @classmethod
+    def _clean_tags(cls, v) -> str:
+        return _normalize_note_tags(v)
+
+    @field_validator("color")
+    @classmethod
+    def _clean_color(cls, v: str | None) -> str | None:
+        return _normalize_optional_color(v)
+
+    @field_validator("visibility")
+    @classmethod
+    def _clean_visibility(cls, v: str) -> str:
+        return _validate_note_visibility(v)
+
+    @field_validator("author_name")
+    @classmethod
+    def _clean_author_name(cls, v: str) -> str:
+        return v.strip()
+
+    @field_validator("author_source")
+    @classmethod
+    def _clean_author_source(cls, v: str) -> str:
+        return v.strip() or "api"
+
+
+class NoteUpdate(BaseModel):
+    title: str | None = Field(None, min_length=1, max_length=160, description="Updated note title.")
+    content: str | None = Field(None, max_length=50000, description="Updated Markdown body.")
+    folder_id: int | None = Field(None, description="Folder ID, or null/0 to unfile.")
+    tags: str | list[str] | None = Field(None, description="Normalized lowercase tags (max 10).")
+    color: str | None = Field(None, max_length=20, description="Optional card accent color (null clears).")
+    visibility: str | None = Field(None, description="Visibility scope: private, mod, or public.")
+    pinned: bool | None = Field(None, description="Pin note to top of lists.")
+    archived: bool | None = Field(None, description="Soft-archive flag.")
+    show_on_overlay: bool | None = Field(None, description="Display note on overlay/notes.php.")
+    author_name: str | None = Field(None, max_length=100, description="Author display name.")
+    author_source: str | None = Field(None, max_length=32, description="Origin surface.")
+
+    @field_validator("title")
+    @classmethod
+    def _clean_title(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Title cannot be empty")
+        return cleaned
+
+    @field_validator("tags")
+    @classmethod
+    def _clean_tags(cls, v) -> str | None:
+        if v is None:
+            return None
+        return _normalize_note_tags(v)
+
+    @field_validator("color")
+    @classmethod
+    def _clean_color(cls, v: str | None) -> str | None:
+        return _normalize_optional_color(v)
+
+    @field_validator("visibility")
+    @classmethod
+    def _clean_visibility(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return _validate_note_visibility(v)
+
+    @field_validator("author_name")
+    @classmethod
+    def _clean_author_name(cls, v: str | None) -> str | None:
+        return v.strip() if v is not None else None
+
+    @field_validator("author_source")
+    @classmethod
+    def _clean_author_source(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip() or "api"
+
+
+class NoteAppendRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=10000, description="Text line to append (1-10,000 characters).")
+    prepend_timestamp: bool = Field(False, description="Prepend a UTC [HH:MM UTC] timestamp to the appended line.")
+
+    @field_validator("text")
+    @classmethod
+    def _clean_text(cls, v: str) -> str:
+        cleaned = v.strip("\r\n")
+        if not cleaned.strip():
+            raise ValueError("Appended text cannot be empty")
+        return cleaned
+
+
+class NoteItem(BaseModel):
+    id: int
+    folder_id: int | None = None
+    folder_name: str | None = None
+    title: str
+    content: str
+    tags: str
+    color: str | None = None
+    visibility: str
+    pinned: bool
+    archived: bool
+    show_on_overlay: bool
+    author_name: str
+    author_source: str
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class NotesListResponse(BaseModel):
+    channel: str
+    total: int
+    limit: int
+    offset: int
+    count: int
+    notes: List[NoteItem]
+
+
+class NoteDetailResponse(BaseModel):
+    channel: str
+    note: NoteItem
+
+
+class NoteMutationResponse(BaseModel):
+    status: str = "success"
+    note: NoteItem
+
+
+class NoteDeleteResponse(BaseModel):
+    status: str = "success"
+    deleted_id: int
+
+
+class NotesOverlaySettings(BaseModel):
+    font: str = Field("Arial", max_length=50, description="Overlay font family from allowlist.")
+    font_size: int = Field(18, ge=10, le=64, description="Font size in pixels (10-64).")
+    text_color: str = Field("#ffffff", max_length=20, description="Foreground hex color.")
+    bg_color: str = Field("#111827", max_length=20, description="Card background hex color.")
+    bg_opacity: int = Field(80, ge=0, le=100, description="Card background opacity percent (0-100).")
+    accent_color: str = Field("#6366f1", max_length=20, description="Header/border accent hex color.")
+    max_width: int = Field(480, ge=240, le=1200, description="Maximum card width in pixels (240-1200).")
+    shadow: bool = Field(True, description="Enable text/card shadow.")
+    bold: bool = Field(False, description="Render body text in bold.")
+    show_title: bool = Field(True, description="Show note title header.")
+    show_tags: bool = Field(False, description="Show tag pills on overlay.")
+    cycle_seconds: int = Field(0, ge=0, description="0 stacks active overlay notes; > 0 rotates through them.")
+
+    @field_validator("font")
+    @classmethod
+    def _validate_font(cls, v: str) -> str:
+        cleaned = v.strip()
+        canonical = ALLOWED_NOTES_OVERLAY_FONTS.get(cleaned.lower())
+        if not canonical:
+            raise ValueError(f"Unsupported font '{cleaned}'")
+        return canonical
+
+    @field_validator("text_color", "bg_color", "accent_color")
+    @classmethod
+    def _validate_hex(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not _HEX_COLOR_RE.match(cleaned):
+            raise ValueError(f"Invalid hex color '{cleaned}'")
+        return cleaned.lower()
+
+
+class NotesOverlaySettingsResponse(BaseModel):
+    channel: str
+    settings: NotesOverlaySettings
+
+
+class NotesOverlaySettingsMutationResponse(BaseModel):
+    status: str = "success"
+    settings: NotesOverlaySettings
+
+
+# Static subpaths MUST be declared before /notes/{note_id}.
+@app.get(
+    "/notes/folders",
+    summary="List note folders",
+    description="Returns all note folders for the authenticated channel ordered by sort_order ASC, id ASC with non-archived note counts.",
+    tags=["Notes"],
+    operation_id="list_note_folders",
+    response_model=NoteFoldersListResponse,
+)
+async def list_note_folders(api_key: str = Query(..., description="API key for authentication")):
+    username = await _require_notes_user(api_key)
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                try:
+                    await cur.execute(
+                        """
+                        SELECT f.id, f.name, f.color, f.sort_order, f.created_at, f.updated_at,
+                               COUNT(n.id) AS note_count
+                        FROM note_folders f
+                        LEFT JOIN notes n ON n.folder_id = f.id AND n.archived = 0
+                        GROUP BY f.id
+                        ORDER BY f.sort_order ASC, f.id ASC
+                        """
+                    )
+                    rows = await cur.fetchall()
+                except Exception as exc:
+                    if _is_missing_table_error(exc):
+                        return {"channel": username, "count": 0, "folders": []}
+                    raise
+            folders = [_format_folder_row(r) for r in rows]
+            return {"channel": username, "count": len(folders), "folders": folders}
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logging.error(f"Notes list_note_folders error for '{username}': {exc}")
+        raise HTTPException(status_code=500, detail="Error retrieving note folders")
+
+
+@app.post(
+    "/notes/folders",
+    summary="Create a note folder",
+    description="Creates a new note folder in the authenticated channel's database.",
+    tags=["Notes"],
+    operation_id="create_note_folder",
+    status_code=201,
+    response_model=NoteFolderMutationResponse,
+)
+async def create_note_folder(
+    body: NoteFolderCreate,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    "SELECT id FROM note_folders WHERE LOWER(name) = LOWER(%s) LIMIT 1",
+                    (body.name,),
+                )
+                if await cur.fetchone():
+                    raise HTTPException(status_code=409, detail="A folder with that name already exists")
+                await cur.execute(
+                    "INSERT INTO note_folders (name, color, sort_order) VALUES (%s, %s, %s)",
+                    (body.name, body.color, body.sort_order),
+                )
+                folder_id = cur.lastrowid
+                await conn.commit()
+                folder = await _fetch_folder_by_id(cur, folder_id)
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_notes_write_error(exc, username, "folder create")
+    await _notify_notes_updated(api_key, "folder_create", folder_id=folder_id, source="api")
+    return {"status": "success", "folder": folder}
+
+
+@app.patch(
+    "/notes/folders/{folder_id}",
+    summary="Update a note folder",
+    description="Partially updates a note folder's name, color, or sort_order.",
+    tags=["Notes"],
+    operation_id="update_note_folder",
+    response_model=NoteFolderMutationResponse,
+)
+async def update_note_folder(
+    folder_id: int,
+    body: NoteFolderUpdate,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    provided = body.model_fields_set
+    updates: list[str] = []
+    values: list[Any] = []
+    if "name" in provided:
+        if body.name is None:
+            raise HTTPException(status_code=400, detail="Folder name cannot be null")
+        updates.append("name = %s")
+        values.append(body.name)
+    if "color" in provided:
+        updates.append("color = %s")
+        values.append(body.color)
+    if "sort_order" in provided:
+        if body.sort_order is None:
+            raise HTTPException(status_code=400, detail="sort_order cannot be null")
+        updates.append("sort_order = %s")
+        values.append(body.sort_order)
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields provided to update")
+
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("SELECT id FROM note_folders WHERE id = %s LIMIT 1", (folder_id,))
+                if not await cur.fetchone():
+                    raise HTTPException(status_code=404, detail=f"Folder {folder_id} not found")
+                if "name" in provided:
+                    await cur.execute(
+                        "SELECT id FROM note_folders WHERE LOWER(name) = LOWER(%s) AND id <> %s LIMIT 1",
+                        (body.name, folder_id),
+                    )
+                    if await cur.fetchone():
+                        raise HTTPException(status_code=409, detail="A folder with that name already exists")
+                values.append(folder_id)
+                await cur.execute(
+                    f"UPDATE note_folders SET {', '.join(updates)} WHERE id = %s",
+                    values,
+                )
+                await conn.commit()
+                folder = await _fetch_folder_by_id(cur, folder_id)
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_notes_write_error(exc, username, "folder update")
+    await _notify_notes_updated(api_key, "folder_update", folder_id=folder_id, source="api")
+    return {"status": "success", "folder": folder}
+
+
+@app.delete(
+    "/notes/folders/{folder_id}",
+    summary="Delete a note folder",
+    description="Transactionally unfiles child notes (sets folder_id = NULL) and deletes the folder.",
+    tags=["Notes"],
+    operation_id="delete_note_folder",
+    response_model=NoteDeleteResponse,
+)
+async def delete_note_folder(
+    folder_id: int,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("SELECT id FROM note_folders WHERE id = %s LIMIT 1", (folder_id,))
+                if not await cur.fetchone():
+                    raise HTTPException(status_code=404, detail=f"Folder {folder_id} not found")
+                await cur.execute("UPDATE notes SET folder_id = NULL WHERE folder_id = %s", (folder_id,))
+                await cur.execute("DELETE FROM note_folders WHERE id = %s", (folder_id,))
+            await conn.commit()
+        except Exception:
+            try:
+                await conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_notes_write_error(exc, username, "folder delete")
+    await _notify_notes_updated(api_key, "folder_delete", folder_id=folder_id, source="api")
+    return {"status": "success", "deleted_id": folder_id}
+
+
+@app.get(
+    "/notes/overlay-settings",
+    summary="Get Notes OBS overlay settings",
+    description="Returns the channel's Notes overlay appearance settings, or default values if none have been saved yet.",
+    tags=["Notes"],
+    operation_id="get_notes_overlay_settings",
+    response_model=NotesOverlaySettingsResponse,
+)
+async def get_notes_overlay_settings(api_key: str = Query(..., description="API key for authentication")):
+    username = await _require_notes_user(api_key)
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                try:
+                    await cur.execute(
+                        """
+                        SELECT font, font_size, text_color, bg_color, bg_opacity, accent_color,
+                               max_width, shadow, bold, show_title, show_tags, cycle_seconds
+                        FROM notes_obs_settings
+                        WHERE id = 1
+                        LIMIT 1
+                        """
+                    )
+                    row = await cur.fetchone()
+                except Exception as exc:
+                    if _is_missing_table_error(exc):
+                        return {"channel": username, "settings": dict(_DEFAULT_NOTES_OVERLAY_SETTINGS)}
+                    raise
+            return {"channel": username, "settings": _format_overlay_settings_row(row)}
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logging.error(f"Notes get_notes_overlay_settings error for '{username}': {exc}")
+        raise HTTPException(status_code=500, detail="Error retrieving notes overlay settings")
+
+
+@app.put(
+    "/notes/overlay-settings",
+    summary="Save Notes OBS overlay settings",
+    description="Validates and upserts the single-row (id=1) Notes overlay settings in notes_obs_settings.",
+    tags=["Notes"],
+    operation_id="update_notes_overlay_settings",
+    response_model=NotesOverlaySettingsMutationResponse,
+)
+async def update_notes_overlay_settings(
+    body: NotesOverlaySettings,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO notes_obs_settings (
+                        id, font, font_size, text_color, bg_color, bg_opacity,
+                        accent_color, max_width, shadow, bold, show_title, show_tags, cycle_seconds
+                    )
+                    VALUES (1, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON DUPLICATE KEY UPDATE
+                        font = VALUES(font),
+                        font_size = VALUES(font_size),
+                        text_color = VALUES(text_color),
+                        bg_color = VALUES(bg_color),
+                        bg_opacity = VALUES(bg_opacity),
+                        accent_color = VALUES(accent_color),
+                        max_width = VALUES(max_width),
+                        shadow = VALUES(shadow),
+                        bold = VALUES(bold),
+                        show_title = VALUES(show_title),
+                        show_tags = VALUES(show_tags),
+                        cycle_seconds = VALUES(cycle_seconds)
+                    """,
+                    (
+                        body.font,
+                        body.font_size,
+                        body.text_color,
+                        body.bg_color,
+                        body.bg_opacity,
+                        body.accent_color,
+                        body.max_width,
+                        1 if body.shadow else 0,
+                        1 if body.bold else 0,
+                        1 if body.show_title else 0,
+                        1 if body.show_tags else 0,
+                        body.cycle_seconds,
+                    ),
+                )
+                await conn.commit()
+                await cur.execute(
+                    """
+                    SELECT font, font_size, text_color, bg_color, bg_opacity, accent_color,
+                           max_width, shadow, bold, show_title, show_tags, cycle_seconds
+                    FROM notes_obs_settings
+                    WHERE id = 1
+                    LIMIT 1
+                    """
+                )
+                row = await cur.fetchone()
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_notes_write_error(exc, username, "overlay settings update")
+    await _notify_notes_updated(api_key, "overlay_settings", source="api")
+    return {"status": "success", "settings": _format_overlay_settings_row(row)}
+
+
+@app.get(
+    "/notes",
+    summary="List notes",
+    description="Lists notes for the authenticated channel with optional filtering and pagination, sorted pinned DESC, updated_at DESC, id DESC.",
+    tags=["Notes"],
+    operation_id="list_notes",
+    response_model=NotesListResponse,
+)
+async def list_notes(
+    api_key: str = Query(..., description="API key for authentication"),
+    folder_id: str | None = Query(None, description="Filter by folder ID, or '0' / 'unfiled' for unfiled notes."),
+    tag: str | None = Query(None, description="Filter by a single tag."),
+    visibility: str | None = Query(None, description="Filter by visibility: private, mod, or public."),
+    pinned: bool | None = Query(None, description="Filter by pinned state."),
+    archived: str = Query("0", description="Filter by archived state: '0' (default), '1', or 'all'."),
+    show_on_overlay: bool | None = Query(None, description="Filter by overlay visibility flag."),
+    q: str | None = Query(None, max_length=200, description="Case-insensitive search across title, content, and tags."),
+    limit: int = Query(50, ge=1, le=100, description="Maximum notes to return (1-100)."),
+    offset: int = Query(0, ge=0, description="Pagination offset."),
+):
+    username = await _require_notes_user(api_key)
+    conditions: list[str] = []
+    params: list[Any] = []
+
+    if folder_id is not None and folder_id.strip() != "":
+        fid_raw = folder_id.strip().lower()
+        if fid_raw in ("0", "unfiled", "null", "none"):
+            conditions.append("n.folder_id IS NULL")
+        else:
+            try:
+                fid_int = int(fid_raw)
+            except ValueError:
+                raise HTTPException(status_code=400, detail="folder_id must be a positive integer, '0', or 'unfiled'")
+            if fid_int < 0:
+                raise HTTPException(status_code=400, detail="folder_id must be non-negative")
+            conditions.append("n.folder_id = %s")
+            params.append(fid_int)
+
+    if tag is not None and tag.strip():
+        conditions.append("FIND_IN_SET(%s, n.tags) > 0")
+        params.append(tag.strip().lower())
+
+    if visibility is not None and visibility.strip():
+        vis = visibility.strip().lower()
+        if vis not in VALID_NOTE_VISIBILITY:
+            raise HTTPException(status_code=400, detail=f"visibility must be one of: {', '.join(VALID_NOTE_VISIBILITY)}")
+        conditions.append("n.visibility = %s")
+        params.append(vis)
+
+    if pinned is not None:
+        conditions.append("n.pinned = %s")
+        params.append(1 if pinned else 0)
+
+    arch = (archived or "0").strip().lower()
+    if arch in ("0", "false", "no"):
+        conditions.append("n.archived = 0")
+    elif arch in ("1", "true", "yes"):
+        conditions.append("n.archived = 1")
+    elif arch not in ("all", "*"):
+        raise HTTPException(status_code=400, detail="archived must be '0', '1', or 'all'")
+
+    if show_on_overlay is not None:
+        conditions.append("n.show_on_overlay = %s")
+        params.append(1 if show_on_overlay else 0)
+
+    if q is not None and q.strip():
+        escaped = q.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        pattern = f"%{escaped}%"
+        conditions.append("(n.title LIKE %s ESCAPE '!' OR n.content LIKE %s ESCAPE '!' OR n.tags LIKE %s ESCAPE '!')")
+        params.extend([pattern, pattern, pattern])
+
+    where_sql = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                try:
+                    await cur.execute(f"SELECT COUNT(*) AS total FROM notes n{where_sql}", params)
+                    total_row = await cur.fetchone()
+                    total = int(total_row["total"]) if total_row else 0
+                    await cur.execute(
+                        f"""
+                        SELECT n.id, n.folder_id, f.name AS folder_name, n.title, n.content, n.tags,
+                               n.color, n.visibility, n.pinned, n.archived, n.show_on_overlay,
+                               n.author_name, n.author_source, n.created_at, n.updated_at
+                        FROM notes n
+                        LEFT JOIN note_folders f ON n.folder_id = f.id
+                        {where_sql}
+                        ORDER BY n.pinned DESC, n.updated_at DESC, n.id DESC
+                        LIMIT %s OFFSET %s
+                        """,
+                        [*params, limit, offset],
+                    )
+                    rows = await cur.fetchall()
+                except Exception as exc:
+                    if _is_missing_table_error(exc):
+                        return {
+                            "channel": username,
+                            "total": 0,
+                            "limit": limit,
+                            "offset": offset,
+                            "count": 0,
+                            "notes": [],
+                        }
+                    raise
+            notes = [_format_note_row(r) for r in rows]
+            return {
+                "channel": username,
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "count": len(notes),
+                "notes": notes,
+            }
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logging.error(f"Notes list_notes error for '{username}': {exc}")
+        raise HTTPException(status_code=500, detail="Error retrieving notes")
+
+
+@app.post(
+    "/notes",
+    summary="Create a note",
+    description="Creates a new note in the authenticated channel's database (defaults to visibility='private' and author_source='api').",
+    tags=["Notes"],
+    operation_id="create_note",
+    status_code=201,
+    response_model=NoteMutationResponse,
+)
+async def create_note(
+    body: NoteCreate,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                if body.folder_id is not None:
+                    await cur.execute("SELECT id FROM note_folders WHERE id = %s LIMIT 1", (body.folder_id,))
+                    if not await cur.fetchone():
+                        raise HTTPException(status_code=404, detail=f"Folder {body.folder_id} not found")
+                await cur.execute(
+                    """
+                    INSERT INTO notes (
+                        folder_id, title, content, tags, color, visibility,
+                        pinned, archived, show_on_overlay, author_name, author_source
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        body.folder_id,
+                        body.title,
+                        body.content,
+                        body.tags,
+                        body.color,
+                        body.visibility,
+                        1 if body.pinned else 0,
+                        1 if body.archived else 0,
+                        1 if body.show_on_overlay else 0,
+                        body.author_name,
+                        body.author_source,
+                    ),
+                )
+                note_id = cur.lastrowid
+                await conn.commit()
+                note = await _fetch_note_by_id(cur, note_id)
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_notes_write_error(exc, username, "note create")
+    await _notify_notes_updated(
+        api_key,
+        "create",
+        note_id=note_id,
+        folder_id=note["folder_id"] if note else body.folder_id,
+        source=body.author_source or "api",
+    )
+    return {"status": "success", "note": note}
+
+
+@app.post(
+    "/notes/{note_id}/append",
+    summary="Atomically append text to a note",
+    description="Appends a new line to an existing note inside a row-locked transaction so concurrent edits are not lost.",
+    tags=["Notes"],
+    operation_id="append_note",
+    response_model=NoteMutationResponse,
+)
+async def append_note(
+    note_id: int,
+    body: NoteAppendRequest,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    line = f"[{datetime.now(timezone.utc).strftime('%H:%M UTC')}] {body.text}" if body.prepend_timestamp else body.text
+    folder_id = None
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute(
+                    "SELECT id, content, folder_id FROM notes WHERE id = %s LIMIT 1 FOR UPDATE",
+                    (note_id,),
+                )
+                row = await cur.fetchone()
+                if not row:
+                    raise HTTPException(status_code=404, detail=f"Note {note_id} not found")
+                folder_id = int(row["folder_id"]) if row.get("folder_id") is not None else None
+                existing = row.get("content") or ""
+                if existing:
+                    new_content = f"{existing}{line}" if existing.endswith("\n") else f"{existing}\n{line}"
+                else:
+                    new_content = line
+                if len(new_content) > 50000:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Appending would exceed the 50,000 character note limit",
+                    )
+                await cur.execute(
+                    "UPDATE notes SET content = %s WHERE id = %s",
+                    (new_content, note_id),
+                )
+            await conn.commit()
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                note = await _fetch_note_by_id(cur, note_id)
+        except Exception:
+            try:
+                await conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_notes_write_error(exc, username, "note append")
+    await _notify_notes_updated(api_key, "append", note_id=note_id, folder_id=folder_id, source="api")
+    return {"status": "success", "note": note}
+
+
+@app.get(
+    "/notes/{note_id}",
+    summary="Get a single note",
+    description="Fetches a single note by ID (including its folder_name) for the authenticated channel.",
+    tags=["Notes"],
+    operation_id="get_note",
+    response_model=NoteDetailResponse,
+)
+async def get_note(
+    note_id: int,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                try:
+                    note = await _fetch_note_by_id(cur, note_id)
+                except Exception as exc:
+                    if _is_missing_table_error(exc):
+                        raise HTTPException(status_code=404, detail=f"Note {note_id} not found")
+                    raise
+            if not note:
+                raise HTTPException(status_code=404, detail=f"Note {note_id} not found")
+            return {"channel": username, "note": note}
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logging.error(f"Notes get_note error for '{username}' id={note_id}: {exc}")
+        raise HTTPException(status_code=500, detail="Error retrieving note")
+
+
+@app.patch(
+    "/notes/{note_id}",
+    summary="Update a note",
+    description="Partially updates any editable fields on an existing note.",
+    tags=["Notes"],
+    operation_id="update_note",
+    response_model=NoteMutationResponse,
+)
+async def update_note(
+    note_id: int,
+    body: NoteUpdate,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    provided = body.model_fields_set
+    updates: list[str] = []
+    values: list[Any] = []
+    target_folder_id: int | None = None
+    check_folder = False
+
+    if "folder_id" in provided:
+        if body.folder_id is None or body.folder_id == 0:
+            target_folder_id = None
+        elif body.folder_id < 0:
+            raise HTTPException(status_code=400, detail="folder_id must be a positive integer or null")
+        else:
+            target_folder_id = body.folder_id
+            check_folder = True
+        updates.append("folder_id = %s")
+        values.append(target_folder_id)
+    if "title" in provided:
+        if body.title is None:
+            raise HTTPException(status_code=400, detail="title cannot be null")
+        updates.append("title = %s")
+        values.append(body.title)
+    if "content" in provided:
+        if body.content is None:
+            raise HTTPException(status_code=400, detail="content cannot be null")
+        updates.append("content = %s")
+        values.append(body.content)
+    if "tags" in provided:
+        updates.append("tags = %s")
+        values.append(body.tags if body.tags is not None else "")
+    if "color" in provided:
+        updates.append("color = %s")
+        values.append(body.color)
+    if "visibility" in provided:
+        if body.visibility is None:
+            raise HTTPException(status_code=400, detail="visibility cannot be null")
+        updates.append("visibility = %s")
+        values.append(body.visibility)
+    if "pinned" in provided:
+        if body.pinned is None:
+            raise HTTPException(status_code=400, detail="pinned cannot be null")
+        updates.append("pinned = %s")
+        values.append(1 if body.pinned else 0)
+    if "archived" in provided:
+        if body.archived is None:
+            raise HTTPException(status_code=400, detail="archived cannot be null")
+        updates.append("archived = %s")
+        values.append(1 if body.archived else 0)
+    if "show_on_overlay" in provided:
+        if body.show_on_overlay is None:
+            raise HTTPException(status_code=400, detail="show_on_overlay cannot be null")
+        updates.append("show_on_overlay = %s")
+        values.append(1 if body.show_on_overlay else 0)
+    if "author_name" in provided:
+        updates.append("author_name = %s")
+        values.append(body.author_name if body.author_name is not None else "")
+    if "author_source" in provided:
+        updates.append("author_source = %s")
+        values.append(body.author_source or "api")
+
+    if not updates:
+        raise HTTPException(status_code=400, detail="No fields provided to update")
+
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("SELECT id, folder_id FROM notes WHERE id = %s LIMIT 1", (note_id,))
+                existing = await cur.fetchone()
+                if not existing:
+                    raise HTTPException(status_code=404, detail=f"Note {note_id} not found")
+                if check_folder:
+                    await cur.execute("SELECT id FROM note_folders WHERE id = %s LIMIT 1", (target_folder_id,))
+                    if not await cur.fetchone():
+                        raise HTTPException(status_code=404, detail=f"Folder {target_folder_id} not found")
+                values.append(note_id)
+                await cur.execute(
+                    f"UPDATE notes SET {', '.join(updates)} WHERE id = %s",
+                    values,
+                )
+                await conn.commit()
+                note = await _fetch_note_by_id(cur, note_id)
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_notes_write_error(exc, username, "note update")
+    await _notify_notes_updated(
+        api_key,
+        "update",
+        note_id=note_id,
+        folder_id=note["folder_id"] if note else None,
+        source=(body.author_source if "author_source" in provided else None) or "api",
+    )
+    return {"status": "success", "note": note}
+
+
+@app.delete(
+    "/notes/{note_id}",
+    summary="Delete a note permanently",
+    description="Permanently deletes a note by ID. Use PATCH with archived=true to soft-archive instead.",
+    tags=["Notes"],
+    operation_id="delete_note",
+    response_model=NoteDeleteResponse,
+)
+async def delete_note(
+    note_id: int,
+    api_key: str = Query(..., description="API key for authentication"),
+):
+    username = await _require_notes_user(api_key)
+    folder_id = None
+    try:
+        conn = await get_mysql_connection_user(username)
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("SELECT id, folder_id FROM notes WHERE id = %s LIMIT 1", (note_id,))
+                existing = await cur.fetchone()
+                if not existing:
+                    raise HTTPException(status_code=404, detail=f"Note {note_id} not found")
+                folder_id = int(existing["folder_id"]) if existing.get("folder_id") is not None else None
+                await cur.execute("DELETE FROM notes WHERE id = %s", (note_id,))
+                await conn.commit()
+        finally:
+            conn.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _raise_notes_write_error(exc, username, "note delete")
+    await _notify_notes_updated(api_key, "delete", note_id=note_id, folder_id=folder_id, source="api")
+    return {"status": "success", "deleted_id": note_id}
+
 
 # Any root request go to the docs page
 @app.get("/", include_in_schema=False)

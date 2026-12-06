@@ -185,6 +185,42 @@ foreach ($lurkers as &$row) {
 }
 unset($row);
 
+$notes = members_fetch_all(
+    $db,
+    'notes',
+    "SELECT id, folder_id, title, content, tags, color, pinned, created_at, updated_at FROM notes WHERE visibility = 'public' AND archived = 0 ORDER BY pinned DESC, updated_at DESC, id DESC"
+);
+
+// Only expose folders that contain at least one returned public note.
+$noteFolders = [];
+$folderIds = [];
+foreach ($notes as $note) {
+    if (isset($note['folder_id']) && $note['folder_id'] !== null && $note['folder_id'] !== '') {
+        $fid = (int) $note['folder_id'];
+        if ($fid > 0) {
+            $folderIds[$fid] = $fid;
+        }
+    }
+}
+$folderIds = array_values($folderIds);
+if ($folderIds !== [] && members_table_exists($db, 'note_folders')) {
+    $placeholders = implode(', ', array_fill(0, count($folderIds), '?'));
+    $types = str_repeat('i', count($folderIds));
+    $fstmt = $db->prepare(
+        "SELECT id, name, color, sort_order FROM note_folders WHERE id IN ($placeholders) ORDER BY sort_order ASC, id ASC"
+    );
+    if ($fstmt) {
+        $fstmt->bind_param($types, ...$folderIds);
+        if ($fstmt->execute()) {
+            $fres = $fstmt->get_result();
+            if ($fres) {
+                $noteFolders = $fres->fetch_all(MYSQLI_ASSOC);
+            }
+        }
+        $fstmt->close();
+    }
+}
+
 $payload = [
     'ok' => true,
     'channel' => $channel,
@@ -214,6 +250,8 @@ $payload = [
     'quotes' => members_fetch_all($db, 'quotes', 'SELECT id, quote FROM quotes ORDER BY id DESC'),
     'todos' => members_fetch_all($db, 'todos', 'SELECT id, objective, category, completed, created_at, updated_at FROM todos WHERE private = 0 ORDER BY id DESC'),
     'todo_categories' => members_fetch_all($db, 'categories', 'SELECT id, category FROM categories'),
+    'notes' => $notes,
+    'note_folders' => $noteFolders,
 ];
 
 $db->close();

@@ -81,6 +81,7 @@ export const NAV: NavItem[] = [
   ] },
   { divider: true },
   { label: "To Do List", icon: "fas fa-list-check", path: "/todolist" },
+  { label: "Notes", icon: "fas fa-note-sticky", path: "/notes" },
   { label: "Premium", icon: "fas fa-crown", path: "/premium" }
 ]
 

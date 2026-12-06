@@ -250,6 +250,7 @@ class BotOfTheSpecter_WebsocketServer:
             ("AVATAR_STATE",         self.handle_avatar_state),
             ("AVATAR_STATE_REQUEST", self.handle_avatar_state_request),
             ("AVATAR_SETTINGS_UPDATE", self.handle_avatar_settings_update),
+            ("NOTES_UPDATED",        self.handle_notes_updated),
             ("*", self.event)
         ]
         for event, handler in event_handlers:
@@ -410,6 +411,66 @@ class BotOfTheSpecter_WebsocketServer:
             self.logger.warning(f"AVATAR_SETTINGS_UPDATE from [{sid}]: could not resolve code, dropped")
             return
         await self.broadcast_event_with_globals("AVATAR_SETTINGS_UPDATE", payload, code=code, source_sid=sid)
+
+    @staticmethod
+    def _parse_optional_int(value):
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            trimmed = value.strip()
+            if not trimmed or trimmed.lower() in ("null", "none"):
+                return None
+            try:
+                return int(trimmed)
+            except ValueError:
+                return None
+        return None
+
+    def _sanitize_notes_updated_payload(self, data):
+        """Return a strictly metadata-only NOTES_UPDATED payload without note titles or contents."""
+        raw = data if isinstance(data, dict) else {}
+        raw_action = raw.get("action")
+        action = raw_action.strip()[:64] if isinstance(raw_action, str) and raw_action.strip() else "updated"
+
+        raw_source = raw.get("source")
+        source = raw_source.strip()[:32] if isinstance(raw_source, str) and raw_source.strip() else None
+
+        raw_ts = raw.get("timestamp")
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            timestamp = raw_ts.strip()[:64]
+        elif isinstance(raw_ts, (int, float)) and not isinstance(raw_ts, bool):
+            timestamp = raw_ts
+        else:
+            timestamp = datetime.now(timezone.utc).isoformat()
+
+        return {
+            "action": action,
+            "note_id": self._parse_optional_int(raw.get("note_id")),
+            "folder_id": self._parse_optional_int(raw.get("folder_id")),
+            "source": source,
+            "timestamp": timestamp,
+        }
+
+    async def handle_notes_updated(self, sid, data):
+        """Broadcast a metadata-only NOTES_UPDATED invalidation event for the resolved channel code."""
+        payload = data if isinstance(data, dict) else {}
+        code = self.get_code_by_sid(sid)
+        if not code and isinstance(payload, dict):
+            code = payload.get("code") or payload.get("channel_code")
+        if isinstance(code, str):
+            code = code.strip()
+        if not code:
+            self.logger.warning(f"NOTES_UPDATED from [{sid}]: could not resolve code, dropped")
+            return
+        sanitized_payload = self._sanitize_notes_updated_payload(payload)
+        self.logger.info(
+            f"NOTES_UPDATED from [{sid}]: action={sanitized_payload['action']} "
+            f"note_id={sanitized_payload['note_id']} folder_id={sanitized_payload['folder_id']} "
+            f"source={sanitized_payload['source']}"
+        )
+        await self.broadcast_event_with_globals("NOTES_UPDATED", sanitized_payload, code=code, source_sid=sid)
 
     async def handle_task_create(self, sid, data):
         payload = data if isinstance(data, dict) else {}
@@ -1564,6 +1625,10 @@ class BotOfTheSpecter_WebsocketServer:
         ]:
             # Personal timers are bot-owned (DB + schedule). /notify only fans out to overlays.
             count = await self.broadcast_to_task_clients_only(event, {**data, "channel_code": code})
+        elif event == "NOTES_UPDATED":
+            sanitized_payload = self._sanitize_notes_updated_payload(data)
+            count = await fanout(event, sanitized_payload, code)
+            self.logger.info(f"Broadcasted {event} event to {count} clients")
         elif is_service_admin and allow_global_fanout:
             # Service-scoped admin key marked global: deliver the custom event to
             # global listeners only, tagged with the service name. Strip the key.
