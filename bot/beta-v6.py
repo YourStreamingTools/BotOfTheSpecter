@@ -178,6 +178,7 @@ HOST_ID_BASE = os.getenv("V6_HOST_ID_BASE", "https://id.twitch.tv/")
 HOST_SPECTER_LOGIN = "botofthespecter"
 HOST_WS_URL = os.getenv("V6_HOST_WS_URL", "https://eventsub.wss.twitch.tv/ws")
 HOST_RATE_LIMIT_WAIT = int(os.getenv("V6_HOST_RATE_LIMIT_WAIT", "300"))
+HOST_JOIN_PACE_SECONDS = float(os.getenv("V6_HOST_JOIN_PACE_SECONDS", "2"))
 HOST_CUSTOM_MODULES_DIR = os.path.join(os.path.dirname(HOST_FILE), "custom_channel_modules")
 host_logger = getLogger("v6host")
 if not host_logger.handlers:
@@ -638,7 +639,10 @@ class V6Host:
             await self.leave(tid, reason)
         for tid, text in status.items():
             await self.write_status(tid, text)
-        for tid in to_join:
+        for position, tid in enumerate(to_join):
+            if position and HOST_JOIN_PACE_SECONDS > 0:
+                # A restart joins every channel at once; spacing them out keeps the burst of new Twitch connections small
+                await asyncio.sleep(HOST_JOIN_PACE_SECONDS)
             await self.join(by_id[tid], announce=(by_id[tid].get("v6_status") != "joined"))
         if to_join or to_leave:
             await self.sync_subscriptions()
@@ -2758,230 +2762,6 @@ async def process_twitch_eventsub_message(message):
         if connection:
             await connection.release()
 
-# Maintain a Twitch IRC presence so the bot appears in the channel user list
-class _IrcNotAuthenticated(Exception):
-    pass
-
-async def twitch_irc_presence(override_nick=None, override_token=None):
-    IRC_HOST = "irc.chat.twitch.tv"
-    IRC_PORT = 6697
-    reconnect_delay = 30
-    force_refresh = False
-    server_reconnect = False
-    channel_blocked = False
-    timeout_seconds = 0
-    def _parse_irc_tags(line):
-        if not line.startswith("@"):
-            return {}
-        tag_str = line[1:line.index(" ")] if " " in line else line[1:]
-        tags = {}
-        for part in tag_str.split(";"):
-            if "=" in part:
-                k, _, v = part.partition("=")
-                tags[k] = v
-            else:
-                tags[part] = ""
-        return tags
-    _BLOCKING_NOTICE_IDS = {
-        "msg_banned",
-        "msg_channel_blocked",
-        "msg_channel_suspended",
-        "msg_suspended",
-        "tos_ban",
-    }
-    _ACCOUNT_ACTION_NOTICE_IDS = {
-        "msg_requires_verified_phone_number",
-        "msg_verified_email",
-    }
-    _ROOM_MODE_NOTICE_IDS = {
-        "emote_only_off", "emote_only_on",
-        "followers_off", "followers_on", "followers_on_zero",
-        "slow_off", "slow_on",
-        "subs_off", "subs_on",
-    }
-    while True:
-        reader = None
-        writer = None
-        auth_failed = False
-        channel_blocked = False
-        timeout_seconds = 0
-        try:
-            # The secondary Specter presence always uses the shared Specter token, read fresh each attempt
-            use_specter = override_nick == "botofthespecter" and not override_token
-            if override_nick and override_token:
-                irc_token = override_token
-                irc_nick = override_nick
-            elif CH.SELF_MODE and not use_specter:
-                irc_token = CH.CHANNEL_AUTH
-                irc_nick = CH.BOT_USERNAME.lower()
-            elif CH.CUSTOM_MODE and not use_specter:
-                creds = await get_current_custom_credentials()
-                if not creds:
-                    CH.bot_logger.error("IRC Presence: Could not get custom bot credentials, retrying in 60s")
-                    await sleep(60)
-                    continue
-                irc_token = creds['access_token']
-                irc_nick = CH.BOT_USERNAME.lower()
-            else:
-                website_creds = await get_website_twitch_app_credentials(force_refresh=force_refresh)
-                irc_token = website_creds.get("access_token") or TWITCH_OAUTH_API_TOKEN
-                irc_nick = "botofthespecter"
-            if not irc_token:
-                CH.bot_logger.error("IRC Presence: No token available, retrying in 60s")
-                await sleep(60)
-                continue
-            ssl_ctx = ssl.create_default_context()
-            CH.bot_logger.info(f"IRC Presence: Connecting to {IRC_HOST}:{IRC_PORT} as {irc_nick} in #{CH.CHANNEL_NAME}")
-            reader, writer = await open_connection(IRC_HOST, IRC_PORT, ssl=ssl_ctx)
-            writer.write(b"CAP REQ :twitch.tv/membership twitch.tv/tags twitch.tv/commands\r\n")
-            writer.write(f"PASS oauth:{irc_token}\r\n".encode())
-            writer.write(f"NICK {irc_nick}\r\n".encode())
-            await writer.drain()
-            authenticated = False
-            auth_timeout = 15
-            auth_deadline = time.monotonic() + auth_timeout
-            while not authenticated:
-                remaining = auth_deadline - time.monotonic()
-                if remaining <= 0:
-                    CH.bot_logger.error("IRC Presence: Timed out waiting for auth response, reconnecting...")
-                    break
-                line_bytes = await asyncio_wait_for(reader.readline(), timeout=remaining)
-                if not line_bytes:
-                    break
-                line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
-                if "NOTICE * :Login authentication failed" in line or "NOTICE * :Improperly formatted auth" in line:
-                    CH.bot_logger.error(f"IRC Presence: Auth failed - {line}. Will refresh token on next attempt.")
-                    auth_failed = True
-                    break
-                if "CAP * NAK" in line:
-                    CH.bot_logger.warning(f"IRC Presence: Capability request denied by server: {line}")
-                if " 001 " in line:
-                    authenticated = True
-                elif "GLOBALUSERSTATE" in line:
-                    gs_tags = _parse_irc_tags(line)
-                    gs_user_id = gs_tags.get("user-id", "unknown")
-                    gs_display = gs_tags.get("display-name", irc_nick)
-                    CH.bot_logger.info(
-                        f"IRC Presence: Authenticated as '{gs_display}' (user-id={gs_user_id})"
-                    )
-                    authenticated = True
-            if not authenticated:
-                # Fall through to the backoff below. A bare continue here skipped it and reconnected every second.
-                raise _IrcNotAuthenticated()
-            writer.write(f"JOIN #{CH.CHANNEL_NAME}\r\n".encode())
-            await writer.drain()
-            CH.bot_logger.info(f"IRC Presence: Joined #{CH.CHANNEL_NAME}")
-            reconnect_delay = 30
-            force_refresh = False
-            server_reconnect = False
-            while True:
-                line_bytes = await asyncio_wait_for(reader.readline(), timeout=300)
-                if not line_bytes:
-                    CH.bot_logger.warning("IRC Presence: Connection closed by server")
-                    break
-                line = line_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
-                if line.startswith("PING"):
-                    pong_target = line[5:].strip() if len(line) > 5 else ":tmi.twitch.tv"
-                    writer.write(f"PONG {pong_target}\r\n".encode())
-                    await writer.drain()
-                elif ":tmi.twitch.tv RECONNECT" in line:
-                    CH.bot_logger.info("IRC Presence: Server sent RECONNECT, reconnecting immediately...")
-                    server_reconnect = True
-                    break
-                elif "USERNOTICE" in line and ("#" + CH.CHANNEL_NAME) in line and irc_nick == "botofthespecter":
-                    un_tags = _parse_irc_tags(line)
-                    un_msg_id = un_tags.get("msg-id", "")
-                    if un_msg_id == "viewermilestone":
-                        un_category = un_tags.get("msg-param-category", "")
-                        if un_category == "watch-streak":
-                            CH.event_logger.info("Ignoring IRC watch-streak notice; using channel.chat.notification EventSub event as source of truth.")
-                        else:
-                            CH.bot_logger.info(f"IRC Presence USERNOTICE viewermilestone (category={un_category}): {line}")
-                    else:
-                        CH.bot_logger.info(f"IRC Presence USERNOTICE (msg-id={un_msg_id}): {line}")
-                elif " NOTICE " in line and ("#" + CH.CHANNEL_NAME) in line:
-                    tags = _parse_irc_tags(line)
-                    msg_id = tags.get("msg-id", "")
-                    if msg_id in _BLOCKING_NOTICE_IDS:
-                        CH.bot_logger.error(
-                            f"IRC Presence: Permanently blocked from #{CH.CHANNEL_NAME} "
-                            f"(msg-id={msg_id}). Backing off 10 min. Line: {line}"
-                        )
-                        channel_blocked = True
-                        break
-                    elif msg_id in _ACCOUNT_ACTION_NOTICE_IDS:
-                        CH.bot_logger.error(
-                            f"IRC Presence: Bot account needs action before joining "
-                            f"#{CH.CHANNEL_NAME} (msg-id={msg_id}). Backing off 10 min. Line: {line}"
-                        )
-                        channel_blocked = True
-                        break
-                    elif msg_id == "msg_timedout":
-                        import re as _re
-                        m = _re.search(r'(\d+)\s+more\s+second', line)
-                        timeout_seconds = int(m.group(1)) + 5 if m else 60
-                        CH.bot_logger.warning(
-                            f"IRC Presence: Timed out in #{CH.CHANNEL_NAME} for "
-                            f"{timeout_seconds}s. Will wait and rejoin."
-                        )
-                        break
-                    elif msg_id in _ROOM_MODE_NOTICE_IDS:
-                        CH.bot_logger.info(f"IRC Presence room mode change (msg-id={msg_id}): {line}")
-                    else:
-                        CH.bot_logger.warning(f"IRC Presence NOTICE (msg-id={msg_id or 'none'}): {line}")
-                elif "USERSTATE" in line and ("#" + CH.CHANNEL_NAME) in line:
-                    us_tags = _parse_irc_tags(line)
-                    is_mod = us_tags.get("mod", "0") == "1"
-                    badges = us_tags.get("badges", "")
-                    is_vip = "vip/" in badges
-                    is_broadcaster = "broadcaster/" in badges
-                    if is_broadcaster:
-                        role = "broadcaster"
-                    elif is_mod:
-                        role = "moderator"
-                    elif is_vip:
-                        role = "VIP"
-                    else:
-                        role = "regular user"
-                    rate_bucket = "100 msgs/30s" if (is_broadcaster or is_mod or is_vip) else "20 msgs/30s"
-                    CH.bot_logger.info(
-                        f"IRC Presence: Bot joined #{CH.CHANNEL_NAME} as {role} "
-                        f"(IRC rate limit: {rate_bucket})"
-                    )
-        except _IrcNotAuthenticated:
-            pass
-        except asyncioTimeoutError:
-            CH.bot_logger.warning("IRC Presence: Read timeout (no data in 5 min), reconnecting...")
-        except asyncioCancelledError:
-            raise
-        except Exception as e:
-            CH.bot_logger.error(f"IRC Presence: Error: {e}")
-        finally:
-            if writer:
-                try:
-                    writer.close()
-                    await writer.wait_closed()
-                except Exception:
-                    pass
-        force_refresh = True
-        if auth_failed:
-            CH.bot_logger.info("IRC Presence: Auth failure - waiting 120s before retry...")
-            await sleep(120)
-            reconnect_delay = 30
-        elif channel_blocked:
-            CH.bot_logger.info("IRC Presence: Channel blocked - waiting 600s before retry...")
-            await sleep(600)
-            reconnect_delay = 30
-        elif timeout_seconds > 0:
-            CH.bot_logger.info(f"IRC Presence: Waiting {timeout_seconds}s for timeout to expire...")
-            await sleep(timeout_seconds)
-            reconnect_delay = 30
-        elif server_reconnect:
-            pass
-        else:
-            CH.bot_logger.info(f"IRC Presence: Reconnecting in {reconnect_delay}s...")
-            await sleep(reconnect_delay)
-            reconnect_delay = min(reconnect_delay * 2, 300)
 
 _WS_BACKOFF = (0, 2, 5, 10, 20, 40, 60)
 
@@ -4399,28 +4179,6 @@ class TwitchBot(commands.AutoBot):
         create_task(channel_point_rewards())
         CH.looped_tasks["twitch_token_refresh"] = create_task(twitch_token_refresh())
         CH.looped_tasks["twitch_eventsub"] = create_task(twitch_eventsub())
-        CH.looped_tasks["twitch_irc_presence"] = create_task(twitch_irc_presence())
-        if CH.CUSTOM_MODE:
-            specter_irc_token = None
-            try:
-                async with await CH.mysql_handler.get_connection(db_name="website") as _conn:
-                    async with _conn.cursor(DictCursor) as _cur:
-                        await _cur.execute(
-                            "SELECT twitch_access_token FROM twitch_bot_access WHERE twitch_user_id = %s LIMIT 1",
-                            ("971436498",)
-                        )
-                        _row = await _cur.fetchone()
-                        if _row:
-                            specter_irc_token = _row.get("twitch_access_token")
-            except Exception as _e:
-                CH.system_logger.error(f"Failed to fetch Specter IRC token from DB: {_e}")
-            if specter_irc_token:
-                # No token passed: the presence loop re-reads the Specter token on every reconnect, so a rotated token is picked up
-                CH.looped_tasks["twitch_irc_presence_specter"] = create_task(
-                    twitch_irc_presence(override_nick="botofthespecter")
-                )
-            else:
-                CH.system_logger.warning("No Specter IRC token found in DB; skipping secondary IRC presence")
         CH.looped_tasks["specter_websocket"] = create_task(specter_websocket())
         CH.looped_tasks["connect_to_integrations"] = create_task(connect_to_integrations())
         CH.looped_tasks["midnight"] = create_task(midnight())
@@ -4459,7 +4217,6 @@ class TwitchBot(commands.AutoBot):
             CH.looped_tasks["module_ready_dispatch"] = create_task(dispatch_module_event(
                 "ready",
                 broadcaster_id=CH.CHANNEL_ID,
-                irc_presence=twitch_irc_presence,
                 get_stream_started_at=lambda: CH.stream_session_started_at,
             ))
         # Optional module-level ready helpers on the opt-in loaded package only.
@@ -4482,7 +4239,6 @@ class TwitchBot(commands.AutoBot):
                             mysql_handler=CH.mysql_handler,
                             http_session=CH._shared_http_session,
                             chat_logger=CH.chat_logger,
-                            irc_presence=twitch_irc_presence,
                             get_stream_started_at=lambda: CH.stream_session_started_at,
                         ))
         except Exception as _hh_err:
