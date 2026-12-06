@@ -14,6 +14,7 @@ export const ADMIN_NAV: AdminItem[] = [
   { label: 'Log Management', icon: 'fas fa-clipboard-list', old: 'logs.php', path: '/logs' },
   { label: 'Feedback', icon: 'fas fa-comments', old: 'feedback.php', path: '/feedback' },
   { label: 'Beta Programs', icon: 'fas fa-flask', old: 'beta_programs.php', path: '/beta-programs' },
+  { label: 'Announcements', icon: 'fas fa-bullhorn', old: 'announcements.php', path: '/announcements' },
   { divider: true },
   { label: 'Twitch Tokens', icon: 'fab fa-twitch', old: 'twitch_tokens.php', path: '/twitch-tokens' },
   { label: 'Discord Bot Overview', icon: 'fab fa-discord', old: 'discordbot_overview.php', path: '/discord' },

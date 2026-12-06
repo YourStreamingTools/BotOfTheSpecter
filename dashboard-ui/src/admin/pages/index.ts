@@ -17,6 +17,7 @@ import ApiKeys from './ApiKeys'
 import Feedback from './Feedback'
 import BetaPrograms from './BetaPrograms'
 import SpamPatterns from './SpamPatterns'
+import Announcements from './Announcements'
 
 // Route -> ported page. nav.ts sets `path` on the same items.
 export const PAGES: Record<string, ComponentType> = {
@@ -38,4 +39,5 @@ export const PAGES: Record<string, ComponentType> = {
   '/feedback': Feedback,
   '/beta-programs': BetaPrograms,
   '/spam-patterns': SpamPatterns,
+  '/announcements': Announcements,
 }

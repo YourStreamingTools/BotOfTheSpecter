@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { applyTheme, onOsChange, readSaved, saveTheme, osTheme, type ThemeName } from './theme'
 import { fetchMe, loginUrl, logout, type Me } from './auth'
 import { expired as markExpired, markSignedIn, markSignedOut, onExpired, setLoginUrl, signIn, signInNow, takeReturn, wasSignedIn } from './session'
+import AnnouncementBars from './components/AnnouncementBars'
 import Home from './pages/Home'
 import Landing from './pages/Landing'
 import Bot from './pages/Bot'
@@ -248,9 +249,12 @@ function ActAsNote() {
 try { sessionStorage.removeItem('sp-v6-notice') } catch { /* ignore */ }
 function V6Notice() {
   return (
-    <div className="v6-notice" role="note">
-      <i className="fa-solid fa-flask" aria-hidden="true" />
-      <span>This is the Version 6 dashboard, built for the upcoming Version 6 bot. Most features will become available over time as the new dashboard is worked on.</span>
-    </div>
+    <>
+      <div className="v6-notice" role="note">
+        <i className="fa-solid fa-flask" aria-hidden="true" />
+        <span>This is the Version 6 dashboard, built for the upcoming Version 6 bot. Most features will become available over time as the new dashboard is worked on.</span>
+      </div>
+      <AnnouncementBars />
+    </>
   )
 }
