@@ -639,7 +639,7 @@ class V6Host:
         for tid, text in status.items():
             await self.write_status(tid, text)
         for tid in to_join:
-            await self.join(by_id[tid], announce=(by_id[tid].get("v6_status") not in ("joined", "joining")))
+            await self.join(by_id[tid], announce=(by_id[tid].get("v6_status") != "joined"))
         if to_join or to_leave:
             await self.sync_subscriptions()
 
