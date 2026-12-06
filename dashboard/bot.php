@@ -657,7 +657,8 @@ const customModuleNoteStrings = {
   enabled: <?php echo json_encode(t('bot_use_custom_module_note_enabled')); ?>,
   disabled: <?php echo json_encode(t('bot_use_custom_module_note_disabled')); ?>,
   pendingStart: <?php echo json_encode(t('bot_use_custom_module_note_pending_start')); ?>,
-  pendingRestart: <?php echo json_encode(t('bot_use_custom_module_note_pending_restart')); ?>
+  pendingRestart: <?php echo json_encode(t('bot_use_custom_module_note_pending_restart')); ?>,
+  pendingV6: <?php echo json_encode(t('bot_use_custom_module_note_pending_v6')); ?>
 };
 document.addEventListener('DOMContentLoaded', function() {
   const isTechnical = <?php echo json_encode($isTechnical); ?>;
@@ -880,6 +881,7 @@ document.addEventListener('DOMContentLoaded', function() {
   function customModuleNoteText() {
     const enabled = customModuleToggle ? customModuleToggle.checked : (window.serverUseCustomModule === 1);
     if (window.customModuleSettingPending) {
+      if (getCurrentBotType() === 'v6') return customModuleNoteStrings.pendingV6;
       return window.botProcessRunning
         ? customModuleNoteStrings.pendingRestart
         : customModuleNoteStrings.pendingStart;

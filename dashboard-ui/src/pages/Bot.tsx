@@ -186,7 +186,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
     setUseModule(on)
     const r = await saveUseCustomModule(on).catch(() => null)
     if (!r?.success) { setUseModule(!on); setToast({ kind: 'err', text: 'Could not save the custom module setting.' }) }
-    else setToast({ kind: 'info', text: `Custom module ${on ? 'on' : 'off'}. Restart the bot to apply.` })
+    else setToast({ kind: 'info', text: bot === 'v6' ? `Custom module ${on ? 'on' : 'off'}. The v6 bot applies it on its own within about 15 seconds.` : `Custom module ${on ? 'on' : 'off'}. Restart the bot to apply.` })
   }
 
   const running = status?.success ? status.running : null
