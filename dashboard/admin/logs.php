@@ -552,6 +552,11 @@ if (isset($_GET['admin_system_log_type'])) {
             $logPath = "/home/botofthespecter/logs/specterdiscord/discordbot.txt";
             $result = read_bot_log_over_ssh($logPath);
             break;
+        case 'v6host':
+            // v6 host log (the one process that serves every v6 channel)
+            $logPath = "/home/botofthespecter/logs/v6host/v6host.txt";
+            $result = read_bot_log_over_ssh($logPath);
+            break;
         case 'api':
             // API server log (use API server SSH)
             $logPath = "/home/botofthespecter/log.txt";
@@ -699,6 +704,7 @@ $systemLogTypes = [
             ['value' => 'websocket', 'label' => t('admin_logs_opt_websocket_server')],
             ['value' => 'mysql-error', 'label' => t('admin_logs_opt_mysql_error')],
             ['value' => 'discordbot', 'label' => t('admin_logs_opt_discord_bot')],
+            ['value' => 'v6host', 'label' => t('admin_logs_opt_v6_host')],
             ['value' => 'streamersconnect-cleanup', 'label' => t('admin_logs_opt_streamersconnect_cleanup')],
             ['value' => 'twitch-recorder', 'label' => t('admin_logs_opt_twitch_recorder')],
         ]

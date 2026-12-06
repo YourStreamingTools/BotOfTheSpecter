@@ -5681,6 +5681,7 @@ return [
     'admin_logs_opt_websocket_server' => 'WebSocket 服务器日志',
     'admin_logs_opt_mysql_error' => 'MySQL 错误日志',
     'admin_logs_opt_discord_bot' => 'Discord 机器人日志',
+    'admin_logs_opt_v6_host' => 'v6 主机日志',
     'admin_logs_opt_streamersconnect_cleanup' => 'StreamersConnect 清理日志',
     'admin_logs_opt_twitch_recorder' => 'Twitch 自动记录日志',
     'admin_logs_audit_none' => '（未找到审核记录）',

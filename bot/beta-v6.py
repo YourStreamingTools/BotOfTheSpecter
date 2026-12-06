@@ -183,6 +183,14 @@ if not host_logger.handlers:
     _host_console = LoggingStreamHandler(sys.stdout)
     _host_console.setFormatter(loggingFormatter('%(asctime)s - %(levelname)s - [HOST] %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
     host_logger.addHandler(_host_console)
+    if HOST_MODE:
+        # The host's own log, kept in a file as well as the journal so the admin logs page can show it. Seven days, rolled at midnight.
+        from logging.handlers import TimedRotatingFileHandler
+        _host_log_dir = os.path.join(os.getenv("BOT_LOGS_ROOT", "/home/botofthespecter/logs"), "v6host")
+        os.makedirs(_host_log_dir, mode=0o755, exist_ok=True)
+        _host_file = TimedRotatingFileHandler(os.path.join(_host_log_dir, "v6host.txt"), when="midnight", backupCount=6, encoding="utf-8")
+        _host_file.setFormatter(loggingFormatter('%(asctime)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
+        host_logger.addHandler(_host_file)
 
 
 def host_channel_config(row, announce=False, conduit_id=None):
@@ -269,6 +277,19 @@ def host_decide(rows, joined, mod_state, now, mod_check_seconds=HOST_MOD_CHECK_S
         if tid not in {str(r.get("twitch_user_id")) for r in rows}:
             to_leave.append((tid, "left"))
     return to_join, to_leave, to_check, status
+
+
+def write_crash_log(channel, where, error):
+    # The Crash Log view on the dashboard reads logs/crash/<channel>.log, so a channel's failures are recorded there with their traceback
+    try:
+        crash_dir = os.path.join(logs_root, "crash")
+        os.makedirs(crash_dir, mode=0o755, exist_ok=True)
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        details = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        with open(os.path.join(crash_dir, f"{channel}.log"), "a", encoding="utf-8") as handle:
+            handle.write(f"{stamp} - {where}: {type(error).__name__}: {error}\n{details}\n")
+    except Exception as e:
+        host_logger.error(f"Could not write the crash log for {channel}: {type(e).__name__}: {e}")
 
 
 class HostBot(commands.AutoBot):
@@ -453,6 +474,7 @@ class V6Host:
             await self.in_channel(runtime.state, runtime.bot.event_message(payload))
         except Exception as e:
             host_logger.error(f"Chat handler failed for {runtime.config['channel']}: {type(e).__name__}: {e}")
+            write_crash_log(runtime.config['channel'], "chat handler", e)
 
     async def sync_subscriptions(self):
         # Keep chat subscriptions equal to the joined channels: add what is missing, drop strays and anything left on old per-channel conduits
@@ -505,6 +527,7 @@ class V6Host:
             bot, sub_user_id = await self.in_channel(state, hosted_prepare())
         except Exception as e:
             host_logger.error(f"{config['channel']}: could not start channel code: {type(e).__name__}: {e}")
+            write_crash_log(config['channel'], "could not start channel code", e)
             await self.write_status(tid, "error")
             return
         runtime = ChannelRuntime(config, state, bot, sub_user_id, config_fingerprint=host_settings_fingerprint(config))
@@ -520,6 +543,7 @@ class V6Host:
             raise
         except Exception as e:
             host_logger.error(f"{runtime.config['channel']}: startup failed: {type(e).__name__}: {e}")
+            write_crash_log(runtime.config['channel'], "startup failed", e)
 
     async def leave(self, tid, reason):
         runtime = self.channels.pop(str(tid), None)
@@ -839,6 +863,7 @@ def maybe_rotate_daily_logs(tz):
         return
     for log_type in log_types:
         rotate_log_file(os.path.join(logs_directory, log_type, f"{CH.CHANNEL_NAME}.txt"))
+    rotate_log_file(os.path.join(logs_root, "crash", f"{CH.CHANNEL_NAME}.log"))
     CH.bot_logger.info("Rotated daily logs")
 
 # Setup loggers
