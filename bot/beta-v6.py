@@ -647,7 +647,17 @@ class V6Host:
         if to_join or to_leave:
             await self.sync_subscriptions()
 
+    async def ensure_chat_token(self):
+        # The shared chat token is normally kept fresh by cron; check it at startup so a dead one is replaced before any channel tries to speak
+        try:
+            import refresh_twitch_app_token
+            await refresh_twitch_app_token.ensure_twitch_app_token()
+            host_logger.info("Shared chat token checked")
+        except Exception as e:
+            host_logger.error(f"Shared chat token check failed: {type(e).__name__}: {e}")
+
     async def run(self):
+        await self.ensure_chat_token()
         await self.start_chat_with_retry()
         if self.stopping.is_set() and not self.chat_ready.is_set():
             return
@@ -832,6 +842,8 @@ EXCHANGE_RATE_API_KEY = os.getenv('EXCHANGE_RATE_API')
 HYPERATE_API_KEY = os.getenv('HYPERATE_API_KEY')
 OPENAI_API_KEY = os.getenv('OPENAI_KEY')
 WEBSITE_TWITCH_CREDS_CACHE_TTL = 60
+ANNOUNCE_ATTEMPTS = 3
+ANNOUNCE_RETRY_SECONDS = 30
 
 OPENAI_INSTRUCTIONS_ENDPOINT = 'https://api.botofthespecter.com/chat-instructions'
 
@@ -1294,6 +1306,15 @@ async def get_website_twitch_app_credentials(force_refresh=False):
         "access_token": access_token,
         "client_id": client_id,
     }
+
+async def announce_ready():
+    message = f"SpecterSystems connected and ready! Running V{VERSION} {CH.SYSTEM}"
+    for attempt in range(ANNOUNCE_ATTEMPTS):
+        if attempt:
+            await sleep(ANNOUNCE_RETRY_SECONDS)
+        if await send_chat_message(message):
+            return
+        CH.bot_logger.warning(f"Ready message not sent (attempt {attempt + 1} of {ANNOUNCE_ATTEMPTS})")
 
 async def dispatch_module_event(event: str, **kwargs):
     any_handled = False
@@ -4248,7 +4269,7 @@ class TwitchBot(commands.AutoBot):
             await sleep(0.25)
         # After a host restart every channel reloads, so only say hello when the streamer just joined
         if CH.HOST_CONFIG.get("announce"):
-            await send_chat_message(f"SpecterSystems connected and ready! Running V{VERSION} {CH.SYSTEM}")
+            create_task(announce_ready())
 
     # Errors
     async def event_command_error(self, payload: commands.CommandErrorPayload) -> None:
