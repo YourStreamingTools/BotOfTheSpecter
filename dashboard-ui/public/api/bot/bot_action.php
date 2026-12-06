@@ -30,9 +30,12 @@ if (!isset($_POST['action']) || !isset($_POST['bot'])) {
 
 $action = $_POST['action'];
 $bot = $_POST['bot'];
+// v6 runs in one shared host, so starting and stopping it means joining and leaving the channel
+if ($bot === 'v6' && $action === 'run') { $action = 'join'; }
+if ($bot === 'v6' && $action === 'stop') { $action = 'leave'; }
 
 // Validate action and bot type
-if (!in_array($action, ['run', 'stop', 'status'])) {
+if (!in_array($action, ['run', 'stop', 'status', 'join', 'leave'])) {
   ob_clean();
   header('Content-Type: application/json');
   echo json_encode(['success' => false, 'message' => t('bot_action_invalid_action')]);
@@ -55,7 +58,7 @@ session_write_close();
 include '/var/www/config/twitch.php';
 
 // Map action to function action (stop -> kill)
-$actionMap = [ 'run' => 'run', 'stop' => 'stop' ];
+$actionMap = [ 'run' => 'run', 'stop' => 'stop', 'join' => 'run', 'leave' => 'stop' ];
 
 // Get user information - ensure we have all required data
 $username = $_SESSION['username'] ?? '';
@@ -90,6 +93,22 @@ if (($actionMap[$action] ?? '') === 'run' && $bot === 'beta') {
     header('Content-Type: application/json');
     echo json_encode(['success' => false, 'message' => 'You need an active subscription to access this version of the bot.']);
     exit();
+  }
+}
+// While v6 is in the channel the old bots cannot run, they would answer every command twice
+if (($actionMap[$action] ?? '') === 'run' && in_array($bot, ['stable', 'beta'], true) && isset($conn) && $conn instanceof mysqli) {
+  $v6Stmt = $conn->prepare('SELECT v6_joined FROM users WHERE twitch_user_id = ? LIMIT 1');
+  if ($v6Stmt) {
+    $v6Stmt->bind_param('s', $twitchUserId);
+    $v6Stmt->execute();
+    $v6Row = $v6Stmt->get_result()->fetch_assoc() ?: [];
+    $v6Stmt->close();
+    if (!empty($v6Row['v6_joined'])) {
+      ob_clean();
+      header('Content-Type: application/json');
+      echo json_encode(['success' => false, 'message' => 'Version 6 is in your channel. Leave your channel with Version 6 before starting the stable or beta bot.']);
+      exit();
+    }
   }
 }
 // If attempting to start a Twitch bot, check if Specter is banned / not a mod
@@ -143,6 +162,33 @@ if ($banResponse !== false && $banHttpCode === 200) {
     echo json_encode(['success' => false, 'message' => t('bot_action_not_moderator')]);
     exit();
   }
+}
+// v6 join / leave: record the choice, the v6 host does the rest within a few seconds
+if ($bot === 'v6' && in_array($action, ['join', 'leave'], true)) {
+  $joinFlag = $action === 'join' ? 1 : 0;
+  $joinStatus = $action === 'join' ? 'joining' : 'leaving';
+  $joinStmt = $conn->prepare('UPDATE users SET v6_joined = ?, v6_status = ?, v6_status_at = NOW() WHERE twitch_user_id = ?');
+  $joinOk = false;
+  if ($joinStmt) {
+    $joinStmt->bind_param('iss', $joinFlag, $joinStatus, $twitchUserId);
+    $joinOk = $joinStmt->execute();
+    $joinStmt->close();
+  }
+  if ($joinOk && $action === 'join') {
+    // Stop any stable or beta process still in the channel so commands are not answered twice
+    bots_api_stop_all_for_channel($username);
+  }
+  ob_clean();
+  header('Content-Type: application/json');
+  echo json_encode([
+    'success' => $joinOk,
+    'action' => $action,
+    'bot' => 'v6',
+    'message' => $joinOk
+      ? ($action === 'join' ? 'Joining your channel. Version 6 will be in chat shortly.' : 'Leaving your channel.')
+      : 'Could not save your choice. Please try again.',
+  ]);
+  exit();
 }
 // Check if custom bot mode is enabled (only for stable/beta/v6 and only when starting the bot)
 $useCustomBot = false;

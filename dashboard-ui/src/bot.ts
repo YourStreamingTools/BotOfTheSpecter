@@ -18,6 +18,7 @@ export type BotStatus = {
   success: boolean; running: boolean; pid: number; version: string; latestVersion: string
   updateAvailable: boolean; codeUpdateAvailable: boolean; versionOutdated: boolean
   lastModified: string; lastRun: string; customModuleAvailable: boolean; message?: string
+  v6Joined?: boolean; v6Status?: string | null
 }
 export type Limit = { requests_remaining: number | null; requests_limit: number; last_updated: string | null }
 export type Limits = Record<'shazam' | 'exchangerate' | 'weather', Limit>
@@ -52,7 +53,7 @@ export const fetchBotStatus = (bot: BotType) => get<BotStatus>(`/api/bot/check_b
 export const fetchLimits = () => get<Limits>('/api/bot/api_limits.php')
 export const fetchService = (svc: string) => get<Service>(`/api/bot/api_status.php?service=${svc}`)
 
-export function botAction(action: 'run' | 'stop', bot: BotType, opts: { useCustom: boolean; useSelf: boolean; loadModule: boolean }) {
+export function botAction(action: 'run' | 'stop' | 'join' | 'leave', bot: BotType, opts: { useCustom: boolean; useSelf: boolean; loadModule: boolean }) {
   return post<{ success: boolean; message?: string }>('/api/bot/bot_action.php', {
     action, bot,
     use_custom_bot: opts.useCustom ? '1' : '0',

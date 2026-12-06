@@ -9,10 +9,15 @@ const BOTS: Array<[BotType, string]> = [['v6', 'Version 6'], ['beta', 'Beta'], [
 const DESC: Record<BotType, string> = {
   stable: 'The stable version is well-tested and reliable for everyday use. We recommend this version for every stream.',
   beta: 'The beta version contains new features that are still being tested. Recommended for testing new functionality.',
-  v6: 'Version 6 is a complete rewrite and is currently in early development.',
+  v6: 'Version 6 is a complete rewrite. It stays in your channel for as long as the bot is a moderator there, and updates reach every channel automatically.',
   kick: 'The Kick bot runs in your Kick channel. You can run it at the same time as your Twitch bot.',
 }
 const NAME: Record<BotType, string> = { stable: 'Stable bot', beta: 'Beta bot', v6: 'Version 6 bot', kick: 'Kick bot' }
+const V6_STATE: Record<string, string> = {
+  joined: 'In your channel', joining: 'Joining your channel...', checking: 'Checking moderator status...', leaving: 'Leaving your channel...',
+  not_mod: 'Waiting for the bot to be a moderator', reauth_needed: 'Log in again to let the bot join', error: 'Could not join, retrying',
+  custom_bot_unverified: 'Your custom bot is not verified', left: 'Not in your channel',
+}
 const SERVICES: Array<[string, string, string]> = [
   ['api', 'API Service', 'fa-solid fa-server'], ['database', 'Database Service', 'fa-solid fa-database'],
   ['websocket', 'Notification Service', 'fa-solid fa-bell'], ['bots', 'Bot Server', 'fa-solid fa-robot'],
@@ -46,6 +51,8 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
   const [useCustom, setUseCustom] = useState(false)
   const [useSelf, setUseSelf] = useState(false)
   const [useModule, setUseModule] = useState(false)
+  // Whether version 6 holds the channel, which keeps the stable and beta bots from starting
+  const [v6Joined, setV6Joined] = useState(false)
   const alive = useRef(true)
   useEffect(() => () => { alive.current = false }, [])
 
@@ -68,6 +75,10 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
   }, [])
 
   useEffect(() => {
+    if (!demo) fetchBotStatus('v6').then((s) => { if (alive.current) setV6Joined(!!s.v6Joined) }).catch(() => undefined)
+  }, [demo, busy])
+
+  useEffect(() => {
     loadStatus(bot)
     const id = setInterval(() => { if (!busy) loadStatus(bot) }, 30000)
     return () => clearInterval(id)
@@ -87,11 +98,36 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
     : !isKick && list && list.success && list.bot_is_banned ? 'The bot is banned from your channel.'
     : !isKick && !isMod ? 'The bot is not a moderator on your channel. Make the bot a moderator to start it.'
     : bot === 'beta' && list && !list.beta_access ? 'You need an active subscription to start the beta bot.'
+    : (bot === 'stable' || bot === 'beta') && v6Joined ? 'Version 6 is in your channel. Leave your channel with Version 6 before starting this bot.'
     : null
 
   // Restart works like the old dashboard's Stop then Run: bot_action.php "stop", wait until the
   // status shows it stopped, then "run". A plain "run" on a running bot is a no-op in the bots API
   // (state already_running), which is why the old Restart button did nothing.
+  async function joinOrLeave(joining: boolean) {
+    if (demo) return setToast({ kind: 'err', text: DEMO_NOTE })
+    if (actingAs) return setToast({ kind: 'err', text: 'Bot controls are disabled while acting as another user.' })
+    if (joining && blocker) return setToast({ kind: 'err', text: blocker })
+    setBusy(joining ? 'run' : 'stop')
+    try {
+      setToast({ kind: 'info', text: joining ? 'Asking the bot to join your channel...' : 'Asking the bot to leave your channel...' })
+      const r = await botAction(joining ? 'join' : 'leave', 'v6', { useCustom, useSelf, loadModule: useModule })
+      if (!r.success) return setToast({ kind: 'err', text: stripTags(r.message || 'The request failed.') })
+      for (let i = 0; i < 8 && alive.current; i++) {
+        await sleep(i === 0 ? 1500 : 2500)
+        const s = await loadStatus('v6')
+        if (s && (joining ? s.running : !s.v6Joined)) {
+          return setToast({ kind: 'ok', text: joining ? 'Version 6 is now in your channel.' : 'Version 6 has left your channel.' })
+        }
+      }
+      setToast({ kind: 'info', text: 'Request saved. The status will update shortly.' })
+    } catch {
+      setToast({ kind: 'err', text: 'The request timed out. Check the status again in a moment.' })
+    } finally {
+      setBusy(null)
+    }
+  }
+
   async function act(action: 'run' | 'stop' | 'restart') {
     const starts = action !== 'stop'
     if (demo) return setToast({ kind: 'err', text: DEMO_NOTE })
@@ -188,7 +224,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
 
         <p className="muted">{DESC[bot]}</p>
         {bot === 'v6' && (
-          <p className="muted"><i className="fa-solid fa-flask" /> Version 6 is a complete rewrite in early development. Features are being added over time.</p>
+          <p className="muted"><i className="fa-solid fa-circle-info" /> Changes to Use Self, Custom bot name and Custom module apply on their own while you are in the channel. The bot must be a moderator.</p>
         )}
         {isKick && ov && (ov.kick_connected
           ? <p className="muted">Kick channel: <b>{ov.kick_channel_name}</b></p>
@@ -220,10 +256,16 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
           </div>
           <div>
             <span className="muted">Status</span>
-            <b>{status === null ? 'Checking...' : !status.success ? 'Unknown' : running ? 'Running' : 'Stopped'}</b>
+            <b>{status === null ? 'Checking...' : !status.success ? 'Unknown' : bot === 'v6' ? (V6_STATE[status.v6Status ?? ''] ?? (status.v6Joined ? 'Joining your channel...' : 'Not in your channel')) : running ? 'Running' : 'Stopped'}</b>
             {tech && status?.running && status.pid > 0 && <small className="muted">PID {status.pid}</small>}
           </div>
           <div className="bot-buttons">
+            {bot === 'v6' ? (
+              <button className={`btn ${status?.v6Joined ? 'btn-danger' : ''}`} disabled={!!busy || status === null || (!status?.v6Joined && !!blocker) || actingAs || demo}
+                title={(!status?.v6Joined ? blocker : null) ?? undefined} onClick={() => joinOrLeave(!status?.v6Joined)}>
+                <i className={`fa-solid ${busy ? 'fa-spinner fa-spin' : status?.v6Joined ? 'fa-right-from-bracket' : 'fa-right-to-bracket'}`} /> {status?.v6Joined ? 'Leave my channel' : 'Join my channel'}
+              </button>
+            ) : (<>
             {running
               ? <button className="btn btn-danger" disabled={!!busy || actingAs || demo} title={demo ? DEMO_NOTE : actingAs ? 'Bot controls are disabled while acting as another user.' : undefined} onClick={() => act('stop')}>
                   <i className={`fa-solid ${busy === 'stop' ? 'fa-spinner fa-spin' : 'fa-stop'}`} /> Stop bot</button>
@@ -231,6 +273,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
             <button className="btn" disabled={!!busy || status === null || !!blocker} title={blocker ?? undefined} onClick={() => act(running ? 'restart' : 'run')}>
               <i className={`fa-solid ${busy === 'run' ? 'fa-spinner fa-spin' : running ? 'fa-rotate' : 'fa-play'}`} /> {running ? 'Restart bot' : 'Start bot'}
             </button>
+            </>)}
           </div>
         </div>
       </section>

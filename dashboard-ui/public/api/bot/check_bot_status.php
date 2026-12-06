@@ -52,6 +52,26 @@ if (empty($username)) {
 // No SSH - see bots-api.md.
 $botStatus = checkBotRunning($username, $bot);
 
+// v6 lives in one shared host, so "running" means the host has joined this channel
+$v6Joined = false;
+$v6State = null;
+if ($bot === 'v6' && isset($conn) && $conn instanceof mysqli) {
+  $v6Stmt = $conn->prepare('SELECT v6_joined, v6_status, UNIX_TIMESTAMP(v6_status_at) AS status_at FROM users WHERE username = ? LIMIT 1');
+  if ($v6Stmt) {
+    $v6Stmt->bind_param('s', $username);
+    $v6Stmt->execute();
+    $v6Row = $v6Stmt->get_result()->fetch_assoc() ?: [];
+    $v6Stmt->close();
+    $v6Joined = !empty($v6Row['v6_joined']);
+    $v6State = $v6Row['v6_status'] ?? null;
+    $botStatus['success'] = true;
+    $botStatus['running'] = $v6Joined && $v6State === 'joined';
+    $botStatus['pid'] = 0;
+    $botStatus['code_update_available'] = false;
+    $botStatus['last_run_mtime'] = isset($v6Row['status_at']) ? (int)$v6Row['status_at'] : null;
+  }
+}
+
 // Latest published version from public API (not bot-host filesystem)
 $versionApiUrl = 'https://api.botofthespecter.com/versions';
 $versionApiData = @file_get_contents($versionApiUrl);
@@ -134,6 +154,8 @@ $response = [
   'lastRunMtime' => $lastRunTimestamp,
   // Operator-deployed custom_channel_modules/{channel}.py on bot host
   'customModuleAvailable' => !empty($botStatus['custom_module_available']),
+  'v6Joined' => $v6Joined,
+  'v6Status' => $v6State,
 ];
 
 if (isset($botStatus['message']) && $botStatus['message'] !== '') {
