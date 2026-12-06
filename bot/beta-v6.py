@@ -786,7 +786,7 @@ log_types = ["bot", "chat", "twitch", "api", "chat_history", "event_log", "webso
 
 
 # Create a function to setup individual loggers for clarity
-def setup_logger(name, log_file, level=LoggingLevel):
+def setup_logger(name, log_file, level=LoggingLevel, tag=None):
     logger = getLogger(name)
     logger.setLevel(level)
     # Clear any existing handlers to prevent duplicates
@@ -798,8 +798,10 @@ def setup_logger(name, log_file, level=LoggingLevel):
     handler.setFormatter(formatter)
     logger.addHandler(handler)
     # Also stream to stdout so the tmux console viewer can see output
+    # One process serves every channel, so console lines carry the channel they came from
+    console_formatter = loggingFormatter(f'%(asctime)s - %(levelname)s - [{tag}] %(message)s', datefmt='%Y-%m-%d %H:%M:%S') if tag else formatter
     console_handler = LoggingStreamHandler(sys.stdout)
-    console_handler.setFormatter(formatter)
+    console_handler.setFormatter(console_formatter)
     logger.addHandler(console_handler)
     return logger
 
@@ -822,20 +824,6 @@ def rotate_log_file(path, keep=LOG_BACKUP_DAYS):
     _shift_log_backups(path, keep)
     os.replace(path, f"{path}.1")
 
-def rotate_open_log(path, keep=LOG_BACKUP_DAYS):
-    # tee -a keeps the crash log open. Copy, then truncate that same file.
-    if not os.path.isfile(path) or os.path.getsize(path) == 0:
-        return
-    _shift_log_backups(path, keep)
-    with open(path, "rb") as src, open(f"{path}.1", "wb") as dst:
-        while True:
-            chunk = src.read(1024 * 1024)
-            if not chunk:
-                break
-            dst.write(chunk)
-    with open(path, "r+b") as live:
-        live.truncate(0)
-
 def maybe_rotate_daily_logs(tz):
     pass
     today = time_right_now(tz).strftime("%Y-%m-%d")
@@ -851,7 +839,6 @@ def maybe_rotate_daily_logs(tz):
         return
     for log_type in log_types:
         rotate_log_file(os.path.join(logs_directory, log_type, f"{CH.CHANNEL_NAME}.txt"))
-    rotate_open_log(os.path.join(logs_root, "crash", f"{CH.CHANNEL_NAME}.log"))
     CH.bot_logger.info("Rotated daily logs")
 
 # Setup loggers
@@ -23181,7 +23168,7 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.loggers = {}
     for CH.log_type in log_types:
         CH.log_file = os.path.join(logs_directory, CH.log_type, f"{CH.CHANNEL_NAME}.txt")
-        CH.loggers[CH.log_type] = setup_logger(f"bot.{CH.CHANNEL_NAME}.{CH.log_type}", CH.log_file)
+        CH.loggers[CH.log_type] = setup_logger(f"bot.{CH.CHANNEL_NAME}.{CH.log_type}", CH.log_file, tag=f"{CH.CHANNEL_NAME}/{CH.log_type}")
     CH.bot_logger = CH.loggers['bot']
     CH.chat_logger = CH.loggers['chat']
     CH.twitch_logger = CH.loggers['twitch']
