@@ -13,6 +13,7 @@ const DESC: Record<BotType, string> = {
   kick: 'The Kick bot runs in your Kick channel. You can run it at the same time as your Twitch bot.',
 }
 const NAME: Record<BotType, string> = { stable: 'Stable bot', beta: 'Beta bot', v6: 'Version 6 bot', kick: 'Kick bot' }
+const V6_AUTO_UPDATE = 'An update is pending and will be deployed automatically. There is nothing for you to do.'
 const V6_STATE: Record<string, string> = {
   joined: 'In your channel', joining: 'Joining your channel...', checking: 'Checking moderator status...', leaving: 'Leaving your channel...',
   not_mod: 'Waiting for the bot to be a moderator', reauth_needed: 'Log in again to let the bot join', error: 'Could not join, retrying',
@@ -291,9 +292,9 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
             </dl>
           )}
           {status?.success && (status.versionOutdated
-            ? <><span className="pill pill-warn"><i className="fa-solid fa-arrow-up" /> Update available: v{status.latestVersion}</span><p className="muted small">Restart your bot to update.</p></>
+            ? <><span className="pill pill-warn"><i className="fa-solid fa-arrow-up" /> {bot === 'v6' ? 'Update pending' : `Update available: v${status.latestVersion}`}</span><p className="muted small">{bot === 'v6' ? V6_AUTO_UPDATE : 'Restart your bot to update.'}</p></>
             : status.codeUpdateAvailable
-              ? <><span className="pill pill-warn"><i className="fa-solid fa-rotate" /> New changes ready</span><p className="muted small">Restart your bot to load the latest changes.</p></>
+              ? <><span className="pill pill-warn"><i className="fa-solid fa-rotate" /> {bot === 'v6' ? 'Update pending' : 'New changes ready'}</span><p className="muted small">{bot === 'v6' ? V6_AUTO_UPDATE : 'Restart your bot to load the latest changes.'}</p></>
               : <span className="pill pill-ok"><i className="fa-solid fa-check" /> Up to date</span>)}
         </section>
 

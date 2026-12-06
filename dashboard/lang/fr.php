@@ -1288,6 +1288,8 @@ return [
     'bot_update_notes' => 'Notes de mise a jour :',
     'bot_view_changelog' => 'Voir le journal des modifications',
     'bot_update_available' => 'Mise a jour disponible',
+    'bot_v6_update_pending_badge' => 'Mise à jour en attente',
+    'bot_v6_update_pending_auto' => 'Une mise à jour est en attente et sera déployée automatiquement. Vous n\'avez rien à faire.',
     'bot_use_custom_module' => 'Module personnalise',
     'bot_use_custom_module_title' => 'Charger le module specifique a votre chaine au demarrage du bot',
     'bot_use_custom_module_note_enabled' => '<strong>Module personnalise active.</strong> Il se charge avec ce bot au demarrage.',

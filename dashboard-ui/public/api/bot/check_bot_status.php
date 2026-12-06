@@ -134,12 +134,6 @@ if (!$codeUpdateAvailable && $scriptMTime !== null && $lastRunTimestamp !== null
   $codeUpdateAvailable = $scriptMTime > $lastRunTimestamp;
 }
 
-// v6 runs in one shared host that applies code and setting changes by itself, so there is never a restart to ask for
-if ($bot === 'v6') {
-  $versionOutdated = false;
-  $codeUpdateAvailable = false;
-}
-
 $response = [
   'success' => !empty($botStatus['success']),
   'bot' => $bot,

@@ -1288,6 +1288,8 @@ return [
     'bot_update_notes' => 'Update-Hinweise:',
     'bot_view_changelog' => 'Changelog anzeigen',
     'bot_update_available' => 'Update verfugbar',
+    'bot_v6_update_pending_badge' => 'Update ausstehend',
+    'bot_v6_update_pending_auto' => 'Ein Update steht an und wird automatisch bereitgestellt. Du musst nichts tun.',
     'bot_use_custom_module' => 'Custom-Modul',
     'bot_use_custom_module_title' => 'Kanalspezifisches Modul beim Bot-Start laden',
     'bot_use_custom_module_note_enabled' => '<strong>Custom-Modul ist an.</strong> Es wird beim Start dieses Bots geladen.',

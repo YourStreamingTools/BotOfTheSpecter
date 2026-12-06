@@ -1344,6 +1344,8 @@ return [
     'bot_update_notes' => 'Update Notes:',
     'bot_view_changelog' => 'View Changelog',
     'bot_update_available' => 'Update Available',
+    'bot_v6_update_pending_badge' => 'Update pending',
+    'bot_v6_update_pending_auto' => 'An update is pending and will be deployed automatically. There is nothing for you to do.',
     'bot_custom_bot_name' => 'Custom Bot Name',
     'bot_use_self_title' => 'Send messages as your connected account when enabled',
     'bot_use_self' => 'Use Self',

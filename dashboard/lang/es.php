@@ -1344,6 +1344,8 @@ return [
     'bot_update_notes' => 'Notas de actualización:',
     'bot_view_changelog' => 'Ver registro de cambios',
     'bot_update_available' => 'Actualización disponible',
+    'bot_v6_update_pending_badge' => 'Actualización pendiente',
+    'bot_v6_update_pending_auto' => 'Hay una actualización pendiente que se desplegará automáticamente. No tienes que hacer nada.',
     'bot_use_custom_module' => 'Módulo personalizado',
     'bot_use_custom_module_title' => 'Cargar el módulo específico del canal al iniciar el bot',
     'bot_use_custom_module_note_enabled' => '<strong>Módulo personalizado activado.</strong> Se carga con este bot al iniciar.',

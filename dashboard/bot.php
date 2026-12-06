@@ -1832,9 +1832,16 @@ document.addEventListener('DOMContentLoaded', function() {
                 && data.version && latestVersion && latestVersion !== 'N/A') {
               versionOutdated = isVersionOlder(data.version, latestVersion);
             }
-            if (versionOutdated) {
+            if (versionOutdated && selectedBot === 'v6') {
+              showNotification(<?php echo json_encode(t('bot_v6_update_pending_auto')); ?>, 'info');
+              hasUpdate = true;
+            } else if (versionOutdated) {
               showNotification(<?php echo json_encode(t('bot_new_version_available', [':bot' => ':bot', ':current' => ':current', ':latest' => ':latest'])); ?>.replace(':bot', selectedBot).replace(':current', data.version || '?').replace(':latest', latestVersion), 'update');
               hasUpdate = true;
+            } else if (codeUpdate && data.running && selectedBot === 'v6') {
+              showNotification(<?php echo json_encode(t('bot_v6_update_pending_auto')); ?>, 'info');
+              hasUpdate = true;
+              isCodeUpdate = true;
             } else if (codeUpdate && data.running) {
               // Script on bot host is newer than last start — restart to pick up code
               showNotification(
@@ -1856,7 +1863,9 @@ document.addEventListener('DOMContentLoaded', function() {
               if (updateIndicator) {
                 const tag = updateIndicator.querySelector('.sp-badge, .tag');
                 if (tag) {
-                  tag.textContent = isCodeUpdate
+                  tag.textContent = selectedBot === 'v6'
+                    ? <?php echo json_encode(t('bot_v6_update_pending_badge')); ?>
+                    : isCodeUpdate
                     ? <?php echo json_encode(t('bot_code_update_available')); ?>
                     : <?php echo json_encode(t('bot_update_available')); ?>;
                 }

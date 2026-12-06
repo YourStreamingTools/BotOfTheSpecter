@@ -1308,6 +1308,8 @@ return [
     'bot_update_notes' => '更新说明：',
     'bot_view_changelog' => '查看变更日志',
     'bot_update_available' => '可用更新',
+    'bot_v6_update_pending_badge' => '更新待部署',
+    'bot_v6_update_pending_auto' => '有一个更新正在等待自动部署，您无需任何操作。',
     'bot_use_custom_module' => '自定义模块',
     'bot_use_custom_module_title' => '启动机器人时加载频道专属自定义模块',
     'bot_use_custom_module_note_enabled' => '<strong>自定义模块已开启。</strong>会在此机器人启动时加载。',
