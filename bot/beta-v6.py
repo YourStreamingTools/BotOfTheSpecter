@@ -452,6 +452,20 @@ class V6Host:
         conduits = await self.helix_list("eventsub/conduits")
         self.conduit_id = conduits[0]["id"] if conduits else True
         host_logger.info("Adopting conduit " + str(self.conduit_id) if conduits else "No conduit yet, a new one will be created")
+        if conduits:
+            try:
+                shards = await self.helix_list("eventsub/conduits/shards", {"conduit_id": self.conduit_id})
+                host_logger.info("Conduit shards: " + ", ".join(f"{shard.get('id')}={shard.get('status')}" for shard in shards))
+            except Exception as e:
+                host_logger.warning(f"Could not list the conduit's shards: {type(e).__name__}: {e}")
+        # TwitchIO says why a shard could not connect, so route its log into the host log (the websocket module at debug until chat is ready)
+        twitchio_logger = getLogger("twitchio")
+        twitchio_logger.setLevel(LoggingLevel)
+        twitchio_logger.propagate = False
+        for handler in host_logger.handlers:
+            if handler not in twitchio_logger.handlers:
+                twitchio_logger.addHandler(handler)
+        getLogger("twitchio.eventsub.websockets").setLevel(10)
         self.bot = HostBot(self, self.conduit_id)
         self.bot_task = asyncio.create_task(self.bot.start(load_tokens=False, save_tokens=False, with_adapter=False))
         done, _ = await asyncio.wait({self.bot_task, asyncio.create_task(self.chat_ready.wait())}, return_when=asyncio.FIRST_COMPLETED, timeout=120)
@@ -460,10 +474,36 @@ class V6Host:
             raise RuntimeError("Chat connection stopped during startup")
         if not self.chat_ready.is_set():
             raise RuntimeError("Chat connection did not become ready in 120s")
+        getLogger("twitchio.eventsub.websockets").setLevel(LoggingLevel)
         try:
             self.conduit_id = self.bot.conduit_info.id
         except Exception:
             pass
+
+    async def start_chat_with_retry(self):
+        # A failed first connect is common right after a restart (old sessions still closing), so try again with a growing wait before giving up
+        for attempt, wait in enumerate((15, 30, 60, 120, None), start=1):
+            self.chat_ready.clear()
+            try:
+                await self.start_chat()
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                host_logger.error(f"Chat connection attempt {attempt} failed: {type(e).__name__}: {e}")
+                if self.bot is not None:
+                    try:
+                        await self.bot.close()
+                    except Exception:
+                        pass
+                if wait is None:
+                    raise
+                host_logger.info(f"Trying the chat connection again in {wait}s")
+                try:
+                    await asyncio.wait_for(self.stopping.wait(), timeout=wait)
+                    return
+                except asyncio.TimeoutError:
+                    pass
 
     async def route_chat(self, payload):
         room = getattr(payload, "broadcaster", None)
@@ -578,7 +618,9 @@ class V6Host:
             await self.sync_subscriptions()
 
     async def run(self):
-        await self.start_chat()
+        await self.start_chat_with_retry()
+        if self.stopping.is_set() and not self.chat_ready.is_set():
+            return
         while not self.stopping.is_set():
             try:
                 await self.reconcile()
