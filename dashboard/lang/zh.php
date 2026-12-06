@@ -6524,6 +6524,7 @@ return [
     'admin_index_uptime_minutes' => '分',
     'admin_index_uptime_seconds' => '秒',
     'admin_index_svc_discord_bot' => 'Discord 机器人',
+    'admin_index_svc_v6_host' => 'Twitch 机器人 v6 主机',
     'admin_index_svc_bots_api' => '机器人API',
     'admin_index_svc_bots_caddy' => 'CADDY — BOTS SERVER',
     'admin_index_svc_bots_caddy_sub' => 'bots.botofthespecter.com · 机器人控制 TLS',

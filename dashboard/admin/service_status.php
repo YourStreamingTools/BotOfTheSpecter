@@ -197,6 +197,12 @@ $serviceMap = [
         'ssh_username' => $bots_ssh_username ?? '',
         'ssh_password' => $bots_ssh_password ?? ''
     ],
+    'v6_host' => [
+        'service_name' => 'v6-host.service',
+        'ssh_host' => $bots_ssh_host ?? '',
+        'ssh_username' => $bots_ssh_username ?? '',
+        'ssh_password' => $bots_ssh_password ?? ''
+    ],
     'bots_api' => [
         'service_name' => 'bots-api.service',
         'ssh_host' => $bots_ssh_host ?? '',
