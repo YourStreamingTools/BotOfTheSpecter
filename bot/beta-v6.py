@@ -22951,6 +22951,24 @@ async def hosted_stop():
 
 
 # Pet module (modules/pet.py) is shared by beta.py and beta-v6.py, so hand it this bot's own helpers
+class _CurrentChannelLogger:
+    # The pet module is shared by every channel, so it logs through whichever channel is running the call
+    def __getattr__(self, name):
+        return getattr(CH.bot_logger, name)
+
+# These sit at module level on purpose: init_channel_state has a parameter called CH, so lambdas written inside it would be stuck on one channel
+def current_channel_connection(*args, **kwargs):
+    return CH.mysql_handler.get_connection(*args, **kwargs)
+
+def current_channel_api_token():
+    return CH.API_TOKEN
+
+def current_channel_name():
+    return CH.CHANNEL_NAME
+
+def current_channel_stream_online():
+    return CH.stream_online
+
 async def pet_close_connection(connection):
     await connection.release()
 
@@ -23160,17 +23178,17 @@ def init_channel_state(CH, HOST_CONFIG):
         CH.bot_logger.info(f"Running in BETA mode with bot username: {CH.BOT_USERNAME}")
     CH.ssh_manager = SSHConnectionManager(CH.system_logger)
     pet_configure(
-        logger=CH.bot_logger,
-        open_connection=CH.mysql_handler.get_connection,
+        logger=_CurrentChannelLogger(),
+        open_connection=current_channel_connection,
         close_connection=pet_close_connection,
         send_chat_message=send_chat_message,
         websocket_notice=websocket_notice,
         safe_create_task=safe_create_task,
         check_cooldown=check_cooldown,
         add_usage=add_usage,
-        get_api_token=lambda: CH.API_TOKEN,
-        get_channel_name=lambda: CH.CHANNEL_NAME,
-        is_stream_online=lambda: CH.stream_online,
+        get_api_token=current_channel_api_token,
+        get_channel_name=current_channel_name,
+        is_stream_online=current_channel_stream_online,
     )
     for _event, _handler in _socket_handlers["specterSocket"]:
         CH.specterSocket.on(_event, _handler)

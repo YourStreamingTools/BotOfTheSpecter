@@ -52,11 +52,17 @@ PET_ALERT_DEFAULT_MESSAGES = {
     ],
 }
 # stat -> time of the last alert while that stat stays low (cleared once it recovers)
-_pet_alert_state = {}
 # A Specter VOD rerun replays an old stream, so the pet sits it out. Once a rerun is seen it holds until the stream goes offline.
-_pet_rerun = {"live": False, "checked_at": 0.0}
-# Set the moment a new stream is seen, cleared once the stats are reset, so low stat alerts never read last stream's values
-_pet_new_stream = {"pending": False}
+# A new stream flag is set the moment a new stream is seen and cleared once the stats are reset, so low stat alerts never read last stream's values
+# One process can serve many channels, so these three live in a per-channel record keyed by the channel's API token
+_pet_channels = {}
+
+def _channel_state():
+    key = _bot.get_api_token()
+    record = _pet_channels.get(key)
+    if record is None:
+        record = _pet_channels[key] = {"alerts": {}, "rerun": {"live": False, "checked_at": 0.0}, "new_stream": {"pending": False}}
+    return record
 PET_RERUN_CHECK_SECONDS = 60
 _PET_TOKEN_STRIP = ".,!?;:\"'`~()[]{}<>*_-\x01"
 _PET_INTERACTION_FALLBACKS = {
@@ -250,30 +256,30 @@ async def pet_get_cache():
 
 # Function to check (at most once a minute) whether this stream is a Specter VOD rerun
 async def pet_refresh_rerun(force=False):
-    if _pet_rerun["live"]:
+    if _channel_state()["rerun"]["live"]:
         return True
     now = time.time()
-    if not force and (not _bot.is_stream_online() or now - _pet_rerun["checked_at"] < PET_RERUN_CHECK_SECONDS):
+    if not force and (not _bot.is_stream_online() or now - _channel_state()["rerun"]["checked_at"] < PET_RERUN_CHECK_SECONDS):
         return False
-    _pet_rerun["checked_at"] = now
+    _channel_state()["rerun"]["checked_at"] = now
     connection = None
     try:
         connection = await _bot.open_connection(db_name="website")
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT id FROM vod_reruns WHERE username = %s AND status = 'live' LIMIT 1", (_bot.get_channel_name(),))
             if await cursor.fetchone():
-                _pet_rerun["live"] = True
+                _channel_state()["rerun"]["live"] = True
                 _bot.logger.info("[PET] A rerun is playing, so the pet's stats and XP are paused until the stream ends")
     except Exception as e:
         _bot.logger.warning(f"[PET] Could not check for a live rerun: {e}")
     finally:
         if connection:
             await _bot.close_connection(connection)
-    return _pet_rerun["live"]
+    return _channel_state()["rerun"]["live"]
 
 # Function to tell whether the pet counts the stream as live (online and not a rerun)
 def pet_stream_counts():
-    return bool(_bot.is_stream_online()) and not _pet_rerun["live"]
+    return bool(_bot.is_stream_online()) and not _channel_state()["rerun"]["live"]
 
 # Function to apply lazy decay to stored pet stats (NULL last_interaction_at means no decay). Offline streams and reruns never decay.
 def pet_decay_stats(happiness, hunger, energy, last_interaction_at, cache, allow_decay=None):
@@ -413,9 +419,9 @@ async def pet_apply_state_effects(trigger, cache):
 
 # Function to refill happiness/hunger/energy to 100 when the stream ends; they stay there until the next stream starts
 async def pet_freeze_for_stream_offline():
-    if _pet_rerun["live"]:
-        _pet_rerun["live"] = False
-        _pet_rerun["checked_at"] = 0.0
+    if _channel_state()["rerun"]["live"]:
+        _channel_state()["rerun"]["live"] = False
+        _channel_state()["rerun"]["checked_at"] = 0.0
         return
     cache = await pet_get_cache()
     if not cache.get("configured"):
@@ -450,14 +456,14 @@ async def pet_freeze_for_stream_offline():
 
 # Function to reset happiness/hunger/energy to dashboard start values at the beginning of a new stream
 def pet_mark_new_stream():
-    _pet_new_stream["pending"] = True
-    _pet_alert_state.clear()
+    _channel_state()["new_stream"]["pending"] = True
+    _channel_state()["alerts"].clear()
 
 async def pet_reset_for_new_stream():
     try:
         await _pet_reset_for_new_stream()
     finally:
-        _pet_new_stream["pending"] = False
+        _channel_state()["new_stream"]["pending"] = False
 
 # Function to reset the stats when the bot starts during a stream it never saw begin (last change is older than the stream start)
 async def pet_reset_if_stale(stream_started_ts):
@@ -477,14 +483,14 @@ async def pet_reset_if_stale(stream_started_ts):
             pet_mark_new_stream()
             await pet_reset_for_new_stream()
     except Exception as e:
-        _pet_new_stream["pending"] = False
+        _channel_state()["new_stream"]["pending"] = False
         _bot.logger.error(f"[PET] Failed to check pet stats on startup: {e}")
 
 async def _pet_reset_for_new_stream():
     cache = await pet_get_cache()
     if not cache.get("configured"):
         return
-    _pet_rerun["live"] = False
+    _channel_state()["rerun"]["live"] = False
     if await pet_refresh_rerun(force=True):
         await pet_notify_stored_state(cache)
         return
@@ -653,11 +659,11 @@ def pet_alert_message_lines(raw):
 # Function to post a chat alert for each pet stat that has dropped to the configured threshold
 async def pet_check_low_stats(stats=None):
     try:
-        if _pet_new_stream["pending"]:
+        if _channel_state()["new_stream"]["pending"]:
             return
         cache = await pet_get_cache()
         if not (cache.get("enabled") and cache.get("alert_enabled")) or not _bot.is_stream_online() or await pet_refresh_rerun():
-            _pet_alert_state.clear()
+            _channel_state()["alerts"].clear()
             return
         if stats is None:
             stats = await pet_current_stats()
@@ -669,12 +675,12 @@ async def pet_check_low_stats(stats=None):
         now = time.time()
         for stat in PET_ALERT_STATS:
             if int(stats.get(stat, 100)) > threshold:
-                _pet_alert_state.pop(stat, None)
+                _channel_state()["alerts"].pop(stat, None)
                 continue
-            last_alert = _pet_alert_state.get(stat)
+            last_alert = _channel_state()["alerts"].get(stat)
             if last_alert is not None and (cooldown <= 0 or now - last_alert < cooldown):
                 continue
-            _pet_alert_state[stat] = now
+            _channel_state()["alerts"][stat] = now
             lines = (cache.get("alert_messages") or {}).get(stat) or PET_ALERT_DEFAULT_MESSAGES[stat]
             await _bot.send_chat_message(random.choice(lines).replace("(pet)", pet_name))
     except Exception as e:
