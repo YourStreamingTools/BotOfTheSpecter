@@ -9,7 +9,7 @@ import { Confirm, getJson, LoadErr, Loading, post, ToastBar, useLoad, type Ask, 
 // Like the old page, every user's token is validated on load and an invalid one is renewed straight
 // away, because that token is what the mod status lookup uses. Mod status follows each token check.
 type U = { id: number; username: string; twitch_user_id: string; display_name: string; profile_image: string; custom_enabled: boolean }
-type Inv = { username: string; bot_type?: string; pid?: number | string; uptime_seconds?: number | string | null; uptime_human?: string; custom?: boolean; last_seen_ago_seconds?: number; last_seen_at?: string; currently_running?: boolean; was_running?: boolean }
+type Inv = { username: string; bot_type?: string; pid?: number | string; uptime_seconds?: number | string | null; uptime_human?: string; custom?: boolean; last_seen_ago_seconds?: number; last_seen_at?: string; currently_running?: boolean; was_running?: boolean; host?: boolean }
 type Running = { success: boolean; message?: string; bots: Inv[]; snapshot: { missing?: Inv[] } | null }
 type Tok = { state: 'idle' | 'busy' | 'ok' | 'bad' | 'renewing' | 'renewed' | 'failed' | 'err'; text?: string }
 type Mod = { state: 'busy' | 'mod' | 'banned' | 'not' | 'skip' | 'err'; reason?: string }
@@ -222,12 +222,12 @@ export default function StartBots() {
                     <button type="button" className="btn btn-ok" disabled={!!b} onClick={() => start(u, 'stable', i)}><i className="fas fa-play" /> <span className="lbl">{l('btn_start_stable')}</span></button>
                     <button type="button" className="btn" disabled={!!b} onClick={() => start(u, 'beta', i)}><i className="fas fa-flask" /> <span className="lbl">{l('btn_start_beta')}</span></button>
                     <button type="button" className="btn" disabled={!!b} onClick={() => start(u, 'v6', i)}><i className="fas fa-rocket" /> <span className="lbl">{startLbl('v6')}</span></button></>}
-                  {live && <>
+                  {live && !i?.host && <>
                     <button type="button" className="btn btn-warn" disabled={!!b} onClick={() => restart(u, i!)}><i className={`fas ${b === 'restart' ? 'fa-spinner fa-spin' : 'fa-sync-alt'}`} /> <span className="lbl">{l('btn_restart')}</span></button>
                     <button type="button" className="btn btn-ghost" disabled={!!b} onClick={() => switchType(u, i!, rt === 'beta' || rt === 'custom' ? 'stable' : 'beta')}><i className="fas fa-exchange-alt" /> <span className="lbl">{rt === 'beta' || rt === 'custom' ? l('switch_to_stable') : l('switch_to_beta')}</span></button>
                     {(rt === 'custom' || u.custom_enabled) && <button type="button" className="btn" disabled={!!b} onClick={() => switchType(u, i!, rt === 'custom' ? 'beta' : 'custom')}><i className="fas fa-user-astronaut" /> <span className="lbl">{rt === 'custom' ? l('switch_to_beta') : l('switch_to_custom')}</span></button>}</>}
-                  {(live || was) && <button type="button" className="btn btn-danger" disabled={!!b} onClick={() => stop(u, i!)}><i className={`fas ${b === 'stop' ? 'fa-spinner fa-spin' : 'fa-stop'}`} /> <span className="lbl">{l('btn_stop')}</span></button>}
-                  {live && <button type="button" className="btn btn-ghost" title={l('btn_attach_console_title')} onClick={() => attach(u)}><i className="fas fa-terminal" /> <span className="lbl">{l('btn_attach_console')}</span></button>}
+                  {(live || was) && !i?.host && <button type="button" className="btn btn-danger" disabled={!!b} onClick={() => stop(u, i!)}><i className={`fas ${b === 'stop' ? 'fa-spinner fa-spin' : 'fa-stop'}`} /> <span className="lbl">{l('btn_stop')}</span></button>}
+                  {live && !i?.host && <button type="button" className="btn btn-ghost" title={l('btn_attach_console_title')} onClick={() => attach(u)}><i className="fas fa-terminal" /> <span className="lbl">{l('btn_attach_console')}</span></button>}
                 </div></td>
               </tr>)
           })}</tbody>

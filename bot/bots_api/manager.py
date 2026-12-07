@@ -601,6 +601,7 @@ def _scan_running_bots() -> dict[str, Any]:
         "kick": [],
     }
     seen: set[tuple[str, str, int]] = set()
+    v6_host: dict[str, Any] | None = None
 
     now = time.time()
     for proc in psutil.process_iter(attrs=["pid", "cmdline", "create_time"]):
@@ -641,6 +642,9 @@ def _scan_running_bots() -> dict[str, Any]:
 
             ch = _channel_from_cmdline(cmdline, kick=False)
             if not ch:
+                # the v6 host serves every joined channel from one process and has no -channel flag
+                if script in ("beta-v6.py", "beta_v6.py") and v6_host is None:
+                    v6_host = {"pid": pid, "uptime_seconds": uptime_seconds}
                 continue
 
             if script == "bot.py":
@@ -677,6 +681,7 @@ def _scan_running_bots() -> dict[str, Any]:
         "bots": buckets,
         "totals": totals,
         "total": sum(totals.values()),
+        "v6_host": v6_host,
     }
 
 

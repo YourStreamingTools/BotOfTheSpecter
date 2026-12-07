@@ -527,6 +527,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_running_bots'])) {
             }
         }
 
+        // v6 serves every joined channel from one host process, so list each channel the host reports as joined
+        $v6Host = is_array($data['v6_host'] ?? null) ? $data['v6_host'] : null;
+        if ($v6Host && $conn) {
+            $already = [];
+            foreach ($running_bots as $rb) {
+                $already[$rb['username']] = true;
+            }
+            $v6Result = $conn->query("SELECT username FROM users WHERE v6_joined = 1 AND v6_status = 'joined'");
+            while ($v6Result && ($v6Row = $v6Result->fetch_assoc())) {
+                $v6Name = strtolower(trim((string) $v6Row['username']));
+                if ($v6Name === '' || isset($already[$v6Name])) {
+                    continue;
+                }
+                $running_bots[] = [
+                    'username' => $v6Name,
+                    'pid' => (int) ($v6Host['pid'] ?? 0),
+                    'bot_type' => 'v6',
+                    'custom' => false,
+                    'host' => true,
+                    'version' => '',
+                    'uptime_seconds' => isset($v6Host['uptime_seconds']) ? (int) $v6Host['uptime_seconds'] : null,
+                    'uptime_human' => null,
+                    'currently_running' => true,
+                    'last_seen_at' => $data['scanned_at'] ?? null,
+                    'last_seen_ago_seconds' => 0,
+                    'expected' => true,
+                ];
+            }
+        }
+
         // Durable snapshot: bots expected to be running but not in the live scan
         // (server crash, OOM, reboot). Admins use last_seen_ago for recovery.
         // Safe when bots API is older and has no snapshot field yet.
@@ -1747,6 +1777,12 @@ ob_start();
                         switchCustomBtn.disabled = true;
                     }
                 }
+            }
+            if (inv.host) {
+                // The shared v6 host serves this channel; its process is not this channel's to stop or restart
+                [restartBtn, stopBotBtn, switchBtn, switchCustomBtn, attachConsoleBtn].forEach(btn => {
+                    if (btn) { btn.style.display = 'none'; btn.disabled = true; }
+                });
             }
             if (validateTokens && twitchId) {
                 setTimeout(() => validateUserToken(twitchId), validateDelay);

@@ -475,7 +475,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_running_bots'])) {
     header('Cache-Control: no-store');
     try {
         ob_start();
-        // Lightweight client only - do not pull bot_control_functions (SSH config).
+        // Lightweight client only — do not pull bot_control_functions (SSH config).
         require_once '/var/www/dashboard/includes/bots_api_client.php';
         $running_bots = [];
         $resp = bots_api_running_bots();
@@ -518,6 +518,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['get_running_bots'])) {
                     'custom' => !empty($entry['custom']) || (($entry['bot_type'] ?? $botType) === 'custom'),
                     'version' => $entry['version'] ?? '',
                     'uptime_seconds' => isset($entry['uptime_seconds']) ? (int) $entry['uptime_seconds'] : null,
+                    'uptime_human' => null,
+                    'currently_running' => true,
+                    'last_seen_at' => $data['scanned_at'] ?? null,
+                    'last_seen_ago_seconds' => 0,
+                    'expected' => true,
+                ];
+            }
+        }
+
+        // v6 serves every joined channel from one host process, so list each channel the host reports as joined
+        $v6Host = is_array($data['v6_host'] ?? null) ? $data['v6_host'] : null;
+        if ($v6Host && $conn) {
+            $already = [];
+            foreach ($running_bots as $rb) {
+                $already[$rb['username']] = true;
+            }
+            $v6Result = $conn->query("SELECT username FROM users WHERE v6_joined = 1 AND v6_status = 'joined'");
+            while ($v6Result && ($v6Row = $v6Result->fetch_assoc())) {
+                $v6Name = strtolower(trim((string) $v6Row['username']));
+                if ($v6Name === '' || isset($already[$v6Name])) {
+                    continue;
+                }
+                $running_bots[] = [
+                    'username' => $v6Name,
+                    'pid' => (int) ($v6Host['pid'] ?? 0),
+                    'bot_type' => 'v6',
+                    'custom' => false,
+                    'host' => true,
+                    'version' => '',
+                    'uptime_seconds' => isset($v6Host['uptime_seconds']) ? (int) $v6Host['uptime_seconds'] : null,
                     'uptime_human' => null,
                     'currently_running' => true,
                     'last_seen_at' => $data['scanned_at'] ?? null,
@@ -616,7 +646,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['check_one_bot'])) {
             exit;
         }
         // checkBotRunning() tries the bots control API first, falling back to an SSH
-        // ps scan only if the API is unreachable - same pattern as start/stop.
+        // ps scan only if the API is unreachable — same pattern as start/stop.
         $status = checkBotRunning($uname, $botType);
         echo json_encode([
             'success' => true,
