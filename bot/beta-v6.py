@@ -196,7 +196,13 @@ if not host_logger.handlers:
         host_logger.addHandler(_host_file)
 
 
-def host_channel_config(row, announce=False, conduit_id=None):
+def host_announcement(previous_status):
+    # A clean host stop leaves "host_stopped", so that start is a restart; "joined" is a crash or a settings rejoin and stays quiet
+    if previous_status == "joined":
+        return ""
+    return "restarted" if previous_status == "host_stopped" else "joined"
+
+def host_channel_config(row, announce="", conduit_id=None):
     # Turn one users row into the settings a channel copy needs. Returns (config, problem); problem is a short reason when it cannot join.
     login = str(row.get("username") or "").strip().lower()
     if not re.fullmatch(r"[a-z0-9_]+", login):
@@ -219,7 +225,7 @@ def host_channel_config(row, announce=False, conduit_id=None):
         "botusername": str(row["custom_bot_username"]).lower() if use_custom else None,
         "self_mode": use_self,
         "load_custom_module": bool(row.get("use_custom_module")) and os.path.isfile(module_file),
-        "announce": bool(announce),
+        "announce": announce or "",
         "conduit_id": conduit_id,
     }, None
 
@@ -643,7 +649,7 @@ class V6Host:
             if position and HOST_JOIN_PACE_SECONDS > 0:
                 # A restart joins every channel at once; spacing them out keeps the burst of new Twitch connections small
                 await asyncio.sleep(HOST_JOIN_PACE_SECONDS)
-            await self.join(by_id[tid], announce=(by_id[tid].get("v6_status") != "joined"))
+            await self.join(by_id[tid], announce=host_announcement(by_id[tid].get("v6_status")))
         if to_join or to_leave:
             await self.sync_subscriptions()
 
@@ -1308,7 +1314,10 @@ async def get_website_twitch_app_credentials(force_refresh=False):
     }
 
 async def announce_ready():
-    message = f"SpecterSystems connected and ready! Running V{VERSION} {CH.SYSTEM}"
+    if CH.HOST_CONFIG.get("announce") == "joined":
+        message = f"SpecterSystems joined your channel, connected and ready! Running V{VERSION} {CH.SYSTEM}"
+    else:
+        message = f"SpecterSystems restarted, connected and ready! Running V{VERSION} {CH.SYSTEM}"
     for attempt in range(ANNOUNCE_ATTEMPTS):
         if attempt:
             await sleep(ANNOUNCE_RETRY_SECONDS)
