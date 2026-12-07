@@ -816,7 +816,7 @@ async def run_allowlisted_script(script_key: str, *, timeout: float = 120.0) -> 
         return {"success": False, "script": key, "message": str(e)}
 
 
-def status_for_channel(channel: str, bot_type: str | None = None) -> dict[str, Any]:
+def status_for_channel(channel: str, bot_type: str | None = None, v6_joined: bool = False) -> dict[str, Any]:
     # Process status + update-notice mtimes (local files only). Unfiltered scan: custom before beta.
     channel = channel.lower()
     if bot_type:
@@ -834,14 +834,25 @@ def status_for_channel(channel: str, bot_type: str | None = None) -> dict[str, A
             found_pid = pids[0]
             break
 
+    # A channel joined to the v6 host has no process of its own, so it runs for as long as the host does
+    from_host = False
+    if not found_type and v6_joined and bot_type in (None, "v6"):
+        host = _scan_running_bots().get("v6_host")
+        if host:
+            found_type, found_pid, from_host = "v6", host["pid"], True
+
     # Meta is for the running type if any, else the requested type, else stable.
     meta_type = found_type or bot_type or "stable"
     if meta_type not in VERSION_FILE_BY_TYPE and meta_type not in SCRIPT_TYPE_FOR_MTIME:
         meta_type = "stable"
 
     script_mtime = script_mtime_for_type(meta_type)
-    last_run_mtime = version_file_mtime(meta_type, channel)
-    version = read_version(meta_type, channel)
+    # A hosted channel using its own bot name writes the custom version file, so take whichever was written last
+    version_type = meta_type
+    if from_host and (version_file_mtime("custom", channel) or 0) > (version_file_mtime("v6", channel) or 0):
+        version_type = "custom"
+    last_run_mtime = version_file_mtime(version_type, channel)
+    version = read_version(version_type, channel)
     code_update = (
         script_mtime is not None
         and last_run_mtime is not None

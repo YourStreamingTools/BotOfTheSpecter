@@ -204,6 +204,23 @@ if _DOCS_UI_DIR.is_dir():
     app.mount("/docs-static", StaticFiles(directory=str(_DOCS_UI_DIR)), name="docs_static")
 
 
+# True when the v6 host reports this channel as joined
+async def _v6_channel_joined(channel: str) -> bool:
+    if _pool is None:
+        return False
+    try:
+        async with _pool.acquire() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    "SELECT 1 FROM users WHERE username = %s AND v6_joined = 1 AND v6_status = 'joined' LIMIT 1",
+                    (channel.lower(),),
+                )
+                return await cur.fetchone() is not None
+    except Exception as e:
+        log.error("v6 join lookup failed for %s: %s", channel, e)
+        return False
+
+
 async def _admin_key_allowed(api_key: str) -> bool:
     """True if key is super-admin or scoped to the bots service."""
     if not api_key or _pool is None:
@@ -373,7 +390,8 @@ async def api_bot_status(
     channel: str = Query(..., min_length=1),
     bot_type: str | None = Query(None, description="Optional: stable|beta|v6|custom|kick"),
 ) -> dict[str, Any]:
-    return await asyncio.to_thread(status_for_channel, channel, bot_type)
+    v6_joined = bot_type in (None, "v6") and await _v6_channel_joined(channel)
+    return await asyncio.to_thread(status_for_channel, channel, bot_type, v6_joined)
 
 
 @app.post("/api/bot/start", dependencies=[Depends(require_control_key)])
