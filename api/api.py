@@ -2122,6 +2122,8 @@ class BotStatusResponse(BaseModel):
     status_check_ok: bool = Field(True, description="False when the bots control API was unreachable.")
     status_message: str | None = Field(None, description="Human-readable note when status_check_ok is False.")
     custom_module_available: bool | None = Field(None, description="True when this channel has a custom module on the bot host; null when the check failed.")
+    v6_joined: bool | None = Field(None, description="True when the channel is opted into v6. Stable and beta cannot start until it leaves. Null when unknown.")
+    v6_status: str | None = Field(None, description="What the v6 host last reported: joining, checking, joined, leaving, left, not_mod, reauth_needed, error, host_stopped.")
     class Config:
         json_schema_extra = {
             "example": {
@@ -7897,6 +7899,12 @@ async def bot_status(api_key: str = Query(..., description="Your API key for aut
     username = resolve_username(key_info, channel)
     # Get bot status via private bots control API
     bot_status_info = await get_bot_status_via_bots_api(username)
+    try:
+        join_state = await _get_v6_join_state(username)
+        if join_state:
+            bot_status_info["v6_joined"], bot_status_info["v6_status"] = join_state[0], join_state[1] or None
+    except Exception as e:
+        logging.error(f"[bot_status] v6 join lookup failed for '{username}': {e}")
     return BotStatusResponse(**bot_status_info)
 
 class BotActionResponse(BaseModel):
@@ -7925,6 +7933,70 @@ def _bot_action_response(data: dict, bot_type: str, default_state: str) -> BotAc
 TWITCH_BOT_TYPES = ("stable", "beta", "v6")
 
 
+# v6 runs in one shared host, so start and stop mean join and leave: users.v6_joined, as on the dashboard
+V6_BLOCKS_OLD_BOTS = "Version 6 is in your channel. Leave your channel with Version 6 before starting the stable or beta bot."
+
+
+async def _get_v6_join_state(username: str) -> tuple[bool, str] | None:
+    conn = await get_mysql_connection()
+    try:
+        async with conn.cursor(aiomysql.DictCursor) as cur:
+            await cur.execute("SELECT v6_joined, v6_status FROM users WHERE username = %s LIMIT 1", (username,))
+            row = await cur.fetchone()
+    finally:
+        conn.close()
+    if not row:
+        return None
+    return int(row.get("v6_joined") or 0) == 1, str(row.get("v6_status") or "")
+
+
+async def _set_v6_joined(username: str, joined: bool) -> None:
+    conn = await get_mysql_connection()
+    try:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "UPDATE users SET v6_joined = %s, v6_status = %s, v6_status_at = NOW() WHERE username = %s",
+                (1 if joined else 0, "joining" if joined else "leaving", username),
+            )
+        await conn.commit()
+    finally:
+        conn.close()
+
+
+def _v6_action(state: str, running: bool, message: str) -> BotActionResponse:
+    return BotActionResponse(success=True, state=state, running=running, pid=None, bot_type="v6", version=None, message=message)
+
+
+async def _join_v6(username: str, restart: bool) -> BotActionResponse:
+    join_state = await _get_v6_join_state(username)
+    if join_state is None:
+        raise HTTPException(status_code=404, detail=f"User '{username}' not found")
+    joined, v6_status = join_state
+    if joined:
+        in_chat = v6_status == "joined"
+        if restart:
+            return _v6_action("restarted", in_chat, "Version 6 applies your saved settings on its own, so there is nothing to restart.")
+        return _v6_action("already_running" if in_chat else "start_pending", in_chat, "Version 6 is already in your channel." if in_chat else "Version 6 has not joined chat yet. Check that BotOfTheSpecter is a moderator in your channel.")
+    await _set_v6_joined(username, True)
+    # Stop any stable or beta process still in the channel so commands are not answered twice
+    for old_type in ("stable", "beta"):
+        try:
+            await _bots_api_request("POST", "/api/bot/stop", json_body={"channel": username, "bot_type": old_type})
+        except Exception as e:
+            logging.error(f"v6 join: could not stop the {old_type} bot for '{username}': {e}")
+    return _v6_action("start_pending", False, "Joining your channel. Version 6 will be in chat shortly.")
+
+
+async def _leave_v6(username: str) -> BotActionResponse:
+    join_state = await _get_v6_join_state(username)
+    if join_state is None:
+        raise HTTPException(status_code=404, detail=f"User '{username}' not found")
+    if not join_state[0]:
+        return _v6_action("already_stopped", False, "Version 6 is not in your channel.")
+    await _set_v6_joined(username, False)
+    return _v6_action("stopped", False, "Leaving your channel.")
+
+
 async def _launch_bot(
     host_path: str,
     username: str,
@@ -7951,6 +8023,12 @@ async def _launch_bot(
             status_code=400,
             detail="custom and self flags are only valid when bot_type is stable, beta or v6.",
         )
+    if bot_type == "v6":
+        return await _join_v6(username, action == "restart")
+    if bot_type in ("stable", "beta"):
+        join_state = await _get_v6_join_state(username)
+        if join_state and join_state[0]:
+            raise HTTPException(status_code=409, detail=V6_BLOCKS_OLD_BOTS)
     creds = await _get_user_bot_launch_credentials(username)
     if not creds:
         raise HTTPException(status_code=404, detail=f"User '{username}' not found")
@@ -8054,7 +8132,7 @@ async def _launch_bot(
 @app.post(
     "/bot/start",
     summary="Start the chat bot",
-    description="Start the chat bot for the authenticated user. Validates the user's Twitch access token (refreshing it via the user's refresh token if expired) before launching, and stops any other bot variant that is running for this user. Idempotent - if the requested bot variant is already running, returns success with the existing PID. custom, self and custom_module apply to stable, beta and v6.",
+    description="Start the chat bot for the authenticated user. Validates the user's Twitch access token (refreshing it via the user's refresh token if expired) before launching, and stops any other bot variant that is running for this user. Idempotent - if the requested bot variant is already running, returns success with the existing PID. bot_type=v6 joins the channel on the shared v6 host and uses the saved settings, ignoring custom, self and custom_module; stable and beta are refused (409) while v6 is joined.",
     tags=["User Account"],
     operation_id="start_bot",
     response_model=BotActionResponse,
@@ -8077,7 +8155,7 @@ async def start_bot(
 @app.post(
     "/bot/restart",
     summary="Restart the chat bot",
-    description="Stop the chat bot, then start it again with the given options, in one call on the bot host. Takes the same options as /bot/start. Use it to apply a new version or changed settings.",
+    description="Stop the chat bot, then start it again with the given options, in one call on the bot host. Takes the same options as /bot/start. Use it to apply a new version or changed settings. bot_type=v6 has nothing to restart: it joins the channel if it has not, and applies saved settings on its own.",
     tags=["User Account"],
     operation_id="restart_bot",
     response_model=BotActionResponse,
@@ -8100,7 +8178,7 @@ async def restart_bot(
 @app.post(
     "/bot/stop",
     summary="Stop the chat bot",
-    description="Stop the chat bot for the authenticated user via the private bot-host control API. bot_type=custom stops a bot started with a custom bot name (/bot/status reports those as custom).",
+    description="Stop the chat bot for the authenticated user via the private bot-host control API. bot_type=custom stops a bot started with a custom bot name (/bot/status reports those as custom). bot_type=v6 leaves the channel.",
     tags=["User Account"],
     operation_id="stop_bot",
     response_model=BotActionResponse,
@@ -8119,6 +8197,8 @@ async def stop_bot(
             status_code=400,
             detail=f"Invalid bot_type. Must be one of: {', '.join(list(BOT_SCRIPT_PATHS.keys()) + ['custom'])}",
         )
+    if bot_type == "v6":
+        return await _leave_v6(username)
     try:
         data = await _bots_api_request(
             "POST",

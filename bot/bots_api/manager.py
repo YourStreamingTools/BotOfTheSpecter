@@ -853,8 +853,10 @@ def status_for_channel(channel: str, bot_type: str | None = None, v6_joined: boo
         version_type = "custom"
     last_run_mtime = version_file_mtime(version_type, channel)
     version = read_version(version_type, channel)
+    # A hosted channel cannot reload code by itself, so never ask its user to restart for an update
     code_update = (
-        script_mtime is not None
+        not from_host
+        and script_mtime is not None
         and last_run_mtime is not None
         and script_mtime > last_run_mtime
     )
