@@ -597,7 +597,8 @@ class V6Host:
         await self.write_status(tid, "joining")
         try:
             state = self.new_channel(config)
-            bot, sub_user_id = await self.in_channel(state, hosted_prepare())
+            host_app_token = getattr(getattr(self.bot, "_http", None), "_app_token", None)
+            bot, sub_user_id = await self.in_channel(state, hosted_prepare(host_app_token))
         except Exception as e:
             host_logger.error(f"{config['channel']}: could not start channel code: {type(e).__name__}: {e}")
             write_crash_log(config['channel'], "could not start channel code", e)
@@ -22902,7 +22903,7 @@ async def _fetch_custom_bot_user_id() -> str:
         CH.system_logger.error(f"Failed to fetch custom bot user ID: {_e}")
     return CH.CHANNEL_ID
 
-async def hosted_prepare():
+async def hosted_prepare(app_token=None):
     # Build this channel's bot object without logging in: the host owns the Twitch connection and conduit.
     # Returns the chat user id the host must subscribe as for this channel.
     pass
@@ -22916,6 +22917,9 @@ async def hosted_prepare():
     CH.CONDUIT_ID = CH.HOST_CONFIG.get("conduit_id")
     bot = TwitchBot(prefix='!', client_id=CLIENT_ID, client_secret=CLIENT_SECRET, bot_id=BOT_ID, owner_id=OWNER_ID, subscriptions=[], force_subscribe=False)
     await bot.setup_hook()
+    if app_token:
+        # Never logged in, so it has no app token of its own; without one every Helix lookup (shoutouts, user info) goes out unauthenticated
+        bot._http._app_token = app_token
     CH.BOTS_TWITCH_BOT = bot
     return bot, bot_user_id
 
