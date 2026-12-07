@@ -113,15 +113,12 @@ function notes_overlay_sanitize_settings(?array $row): array
 function notes_overlay_table_exists(mysqli $db, string $table_name): bool
 {
     try {
-        $stmt = $db->prepare("SHOW TABLES LIKE ?");
-        if (!$stmt) {
-            return false;
-        }
-        $stmt->bind_param("s", $table_name);
-        $stmt->execute();
-        $res = $stmt->get_result();
+        $escaped = $db->real_escape_string(str_replace(['\\', '_', '%'], ['\\\\', '\\_', '\\%'], $table_name));
+        $res = $db->query("SHOW TABLES LIKE '" . $escaped . "'");
         $exists = $res && $res->num_rows > 0;
-        $stmt->close();
+        if ($res) {
+            $res->free();
+        }
         return $exists;
     } catch (Throwable $e) {
         return false;
