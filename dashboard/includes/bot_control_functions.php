@@ -141,6 +141,23 @@ function performBotAction($action, $botType, $params) {
         require_once __DIR__ . '/bots_api_client.php';
     }
     if ($action === 'run') {
+        // While v6 is in the channel the old bots cannot run, they would answer every command twice
+        if (in_array($botType, ['stable', 'beta'], true) && !empty($username)) {
+            $v6Conn = $GLOBALS['conn'] ?? null;
+            if ($v6Conn instanceof mysqli) {
+                $v6Stmt = $v6Conn->prepare('SELECT v6_joined FROM users WHERE username = ? LIMIT 1');
+                if ($v6Stmt) {
+                    $v6Stmt->bind_param('s', $username);
+                    $v6Stmt->execute();
+                    $v6Row = $v6Stmt->get_result()->fetch_assoc() ?: [];
+                    $v6Stmt->close();
+                    if (!empty($v6Row['v6_joined'])) {
+                        $result['message'] = 'Version 6 is in this channel. Leave the channel with Version 6 before starting the stable or beta bot.';
+                        return $result;
+                    }
+                }
+            }
+        }
         if ($botType === 'kick') {
             $kickMissing = empty($username) || empty($twitchUserId) || empty($authToken) || empty($refreshToken) || empty($apiKey)
                 || empty($params['kick_username'] ?? '') || empty($params['kick_chatroom_id'] ?? '')

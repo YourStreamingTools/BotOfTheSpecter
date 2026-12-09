@@ -61,6 +61,18 @@ include 'includes/userdata.php';
 include "includes/mod_access.php";
 include 'includes/user_db_connect.php'; // FAST SHELL: connection only, no bulk table load
 session_write_close();
+// While v6 is in the channel the stable and beta bots cannot run
+$v6Joined = false;
+if (isset($conn) && $conn instanceof mysqli && !empty($twitchUserId)) {
+  $v6JoinStmt = $conn->prepare('SELECT v6_joined FROM users WHERE twitch_user_id = ? LIMIT 1');
+  if ($v6JoinStmt) {
+    $v6JoinStmt->bind_param('s', $twitchUserId);
+    $v6JoinStmt->execute();
+    $v6JoinRow = $v6JoinStmt->get_result()->fetch_assoc() ?: [];
+    $v6JoinStmt->close();
+    $v6Joined = !empty($v6JoinRow['v6_joined']);
+  }
+}
 
 // Status/stream/Helix hydrate after paint (not a list table).
 if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
@@ -464,6 +476,11 @@ ob_start();
           <div id="beta-access-warning" class="sp-alert sp-alert-warning" style="text-align:center; display:none;">
             <?php echo t('bot_beta_subscription_warning', ['premium_url' => 'premium.php']); ?>
           </div>
+          <?php if ($v6Joined && ($selectedBot === 'stable' || $selectedBot === 'beta')): ?>
+          <div id="v6-blocks-old-bots" class="sp-alert sp-alert-warning" style="text-align:center;">
+            <i class="fas fa-triangle-exclamation"></i> <?php echo t('bot_v6_blocks_old_bots'); ?>
+          </div>
+          <?php endif; ?>
           <?php if ($selectedBot !== 'v6'): // V6 is started and stopped from the beta dashboard only ?>
           <div id="bot-controls-container" style="display:flex; justify-content:center; margin-bottom:0.5rem;" aria-busy="true">
             <button class="sp-btn sp-btn-primary" disabled>
@@ -663,6 +680,7 @@ const customModuleNoteStrings = {
 document.addEventListener('DOMContentLoaded', function() {
   const isTechnical = <?php echo json_encode($isTechnical); ?>;
   let isBotMod = false;
+  const v6BlocksRun = <?php echo json_encode($v6Joined); ?>;
   let hasBetaAccess = <?php echo json_encode((bool)($betaAccess ?? false)); ?>;
   const isActingAs = <?php echo json_encode($isActingAs); ?>;
   // Initialize the notification deletion functionality
@@ -1631,7 +1649,7 @@ document.addEventListener('DOMContentLoaded', function() {
       } else {
         // Show Run button
         buttonContainer.innerHTML = `
-          <button id="run-bot-btn" class="sp-btn sp-btn-success" ${((selectedBot === 'kick' ? !window.kickConnected : !isBotMod) || (selectedBot === 'beta' && !hasBetaAccess) || isActingAs) ? 'disabled' : ''}>
+          <button id="run-bot-btn" class="sp-btn sp-btn-success" ${((selectedBot === 'kick' ? !window.kickConnected : !isBotMod) || (selectedBot === 'beta' && !hasBetaAccess) || (v6BlocksRun && (selectedBot === 'stable' || selectedBot === 'beta')) || isActingAs) ? 'disabled' : ''}>
             <i class="fas fa-play"></i>
             <span><?php echo addslashes(t('bot_run')); ?></span>
           </button>
@@ -1884,18 +1902,28 @@ document.addEventListener('DOMContentLoaded', function() {
                 removeBetaCodeUpdateNotification();
               }
             }
-            const statusText = data.running ? <?php echo json_encode(t('bot_online')); ?> : <?php echo json_encode(t('bot_offline')); ?>;
+            // v6 shares one host, so a join or leave takes a few seconds to settle
+            const v6Transition = selectedBot === 'v6' && !data.running && (data.v6Status === 'joining' || data.v6Status === 'leaving') ? data.v6Status : '';
+            const statusText = v6Transition === 'joining' ? <?php echo json_encode(t('bot_v6_status_joining')); ?>
+              : v6Transition === 'leaving' ? <?php echo json_encode(t('bot_v6_status_leaving')); ?>
+              : data.running ? <?php echo json_encode(t('bot_online')); ?> : <?php echo json_encode(t('bot_offline')); ?>;
             const statusClass = data.running ? 'success' : 'danger';
             // Update status text
             const statusTextElement = document.getElementById('bot-status-text');
             if (statusTextElement) {
               statusTextElement.textContent = statusText;
-              statusTextElement.style.color = data.running ? 'var(--green)' : 'var(--red)';
+              statusTextElement.style.color = v6Transition ? 'var(--amber)' : (data.running ? 'var(--green)' : 'var(--red)');
+            }
+            if (v6Transition) {
+              clearTimeout(window.v6SettleTimer);
+              window.v6SettleTimer = setTimeout(() => updateBotStatus(true), 5000);
             }
             // Update heart icon
             const heartIconContainer = document.getElementById('botStatusIcon');
             if (heartIconContainer) {
-              if (data.running) {
+              if (v6Transition) {
+                heartIconContainer.innerHTML = '<i class="fas fa-spinner fa-spin fa-2x" style="color:var(--amber);"></i>';
+              } else if (data.running) {
                 heartIconContainer.innerHTML = '<i class="fas fa-heartbeat fa-2x beating" style="color:var(--green);"></i>';
               } else {
                 heartIconContainer.innerHTML = '<i class="fas fa-heart-broken fa-2x" style="color:var(--red);"></i>';
@@ -1915,7 +1943,7 @@ document.addEventListener('DOMContentLoaded', function() {
               } else {
                 // Show Run button
                 buttonContainer.innerHTML = `
-                  <button id="run-bot-btn" class="sp-btn sp-btn-success" ${((selectedBot === 'kick' ? !window.kickConnected : !isBotMod) || (selectedBot === 'beta' && !hasBetaAccess) || isActingAs) ? 'disabled' : ''}>
+                  <button id="run-bot-btn" class="sp-btn sp-btn-success" ${((selectedBot === 'kick' ? !window.kickConnected : !isBotMod) || (selectedBot === 'beta' && !hasBetaAccess) || (v6BlocksRun && (selectedBot === 'stable' || selectedBot === 'beta')) || isActingAs) ? 'disabled' : ''}>
                     <i class="fas fa-play"></i>
                     <span><?php echo addslashes(t('bot_run')); ?></span>
                   </button>
