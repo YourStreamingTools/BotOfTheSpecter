@@ -17976,8 +17976,11 @@ async def process_raid_event(from_broadcaster_id, from_broadcaster_name, viewer_
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Raid",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
-                create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
+                if await twitch_alert_card_has_sound(cursor, "raid", viewers=int(viewer_count or 0)):
+                    CH.event_logger.info("Skipped the mapped Raid sound, the alert card plays its own")
+                else:
+                    sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                    create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
             # Fire-and-forget: auto-snooze next ad if within window (does not use this raid DB connection)
             create_task(maybe_snooze_ad_for_raid(from_broadcaster_name, viewer_count))
     finally:
@@ -18085,8 +18088,11 @@ async def process_cheer_event(user_id, user_name, bits):
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Cheer",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
-                create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
+                if await twitch_alert_card_has_sound(cursor, "bits", amount=int(bits or 0)):
+                    CH.event_logger.info("Skipped the mapped Cheer sound, the alert card plays its own")
+                else:
+                    sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                    create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
     finally:
         if connection:
             await connection.release()
@@ -18203,8 +18209,11 @@ async def process_subscription_event(user_id, user_name, sub_plan, event_months,
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Subscription",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
-                create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
+                if await twitch_alert_card_has_sound(cursor, "subscription", months=int(event_months or 1)):
+                    CH.event_logger.info("Skipped the mapped Subscription sound, the alert card plays its own")
+                else:
+                    sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                    create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
     except Exception as e:
         CH.event_logger.error(f"Error processing subscription event for user {user_name} ({user_id}): {e}")
     finally:
@@ -18323,8 +18332,11 @@ async def process_subscription_message_event(user_id, user_name, sub_plan, event
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Subscription",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
-                create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
+                if await twitch_alert_card_has_sound(cursor, "subscription", months=int(event_months or 1)):
+                    CH.event_logger.info("Skipped the mapped Subscription sound, the alert card plays its own")
+                else:
+                    sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                    create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
     except Exception as e:
         CH.event_logger.error(f"Error processing subscription message event for user {user_name} ({user_id}): {e}")
     finally:
@@ -18387,8 +18399,11 @@ async def process_giftsub_event(gifter_user_name, givent_sub_plan, number_gifts,
                 await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Gift Subscription",))
                 result = await cursor.fetchone()
                 if result and result.get("sound_mapping"):
-                    sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
-                    create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
+                    if await twitch_alert_card_has_sound(cursor, "gift_subscription", amount=int(number_gifts or 1)):
+                        CH.event_logger.info("Skipped the mapped Gift Subscription sound, the alert card plays its own")
+                    else:
+                        sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                        create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
                 # Specter Alerts overlay + Discord - variant matcher tiers by gift count
                 create_task(websocket_notice(event="TWITCH_GIFT_SUB", additional_data={
                     "twitch-username":      giftsubfrom,
@@ -18483,8 +18498,11 @@ async def process_followers_event(user_id, user_name):
             await cursor.execute("SELECT * FROM twitch_sound_alerts WHERE twitch_alert_id = %s", ("Follow",))
             result = await cursor.fetchone()
             if result and result.get("sound_mapping"):
-                sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
-                create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
+                if await twitch_alert_card_has_sound(cursor, "follow"):
+                    CH.event_logger.info("Skipped the mapped Follow sound, the alert card plays its own")
+                else:
+                    sound_file = result.get("sound_mapping") if CH.MEDIA_MIGRATED else "twitch/" + result.get("sound_mapping")
+                    create_task(websocket_notice(event="SOUND_ALERT", sound=sound_file))
     finally:
         if connection:
             await connection.release()
@@ -21123,6 +21141,38 @@ async def specter_rerun_live():
         return False
 
 # Make a Stream Marker for events; with_reason=True returns (ok, reason): offline, rerun, vod_disabled, failed
+# The Alerts page card plays its own sound, so an event sound mapped on the Media page would double it
+async def twitch_alert_card_has_sound(cursor, category, months=1, amount=0, viewers=0):
+    try:
+        await cursor.execute("SELECT alert_condition, variant_index, alert_sound FROM twitch_alerts WHERE alert_category = %s AND enabled = 1", (category,))
+        rows = await cursor.fetchall()
+    except Exception as e:
+        CH.event_logger.error(f"Could not check the {category} alert card for a sound: {e}")
+        return False
+    # Same order as the overlay: conditional variants first, then highest index
+    rows = sorted(rows or [], key=lambda r: (0 if r.get("alert_condition") else 1, -(r.get("variant_index") or 0)))
+    for row in rows:
+        cond = row.get("alert_condition") or ""
+        if cond:
+            if category == "subscription":
+                minimum = re.search(r"months\s*>=\s*(\d+)", cond)
+                matched = (cond == "months = 1" and months == 1) or bool(minimum and months >= int(minimum.group(1)))
+            elif category == "bits":
+                minimum = re.search(r"bits\s*>=\s*(\d+)", cond)
+                matched = bool(minimum and amount >= int(minimum.group(1)))
+            elif category == "gift_subscription":
+                minimum = re.search(r"gift_count\s*>=\s*(\d+)", cond)
+                matched = not minimum or amount >= int(minimum.group(1))
+            elif category == "raid":
+                minimum = re.search(r"viewers\s*>=\s*(\d+)", cond)
+                matched = bool(minimum and viewers >= int(minimum.group(1)))
+            else:
+                matched = True
+            if not matched:
+                continue
+        return bool(row.get("alert_sound"))
+    return False
+
 async def make_stream_marker(description: str, with_reason: bool = False):
     global CLIENT_ID
     def result(ok, reason=""):
