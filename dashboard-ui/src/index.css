@@ -2649,3 +2649,25 @@ span.vault-art { cursor: default; }
   .notes-meta-row, .notes-ed-panes.mode-split, .notes-obs-grid { grid-template-columns: minmax(0, 1fr); }
   .notes-sm-btn { min-height: 42px; }
 }
+
+/* Home: first-run welcome guide */
+.welcome { background: linear-gradient(135deg, var(--accent-soft), transparent 55%), var(--panel); border-color: var(--accent); display: flex; flex-direction: column; gap: 16px; }
+.welcome-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+.welcome-head h2 { font-size: 20px; margin: 0 0 4px; display: flex; align-items: center; gap: 10px; }
+.welcome-head h2 i { color: var(--accent); }
+.welcome-head p { margin: 0; }
+.welcome-steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 12px; }
+.welcome-steps li { display: flex; gap: 12px; align-items: flex-start; background: var(--panel-2); border: 1px solid var(--line); border-radius: 12px; padding: 14px; min-width: 0; }
+.welcome-num { flex: 0 0 auto; width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: 14px; background: var(--accent); color: var(--accent-ink); }
+.welcome-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.welcome-body b i { color: var(--accent); margin-right: 6px; }
+.welcome-body span { color: var(--muted); font-size: 14px; }
+.welcome-body code { background: var(--bg-2); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; color: var(--text); font-size: 13px; }
+.welcome-body .btn { align-self: flex-start; }
+.btn.sm-btn { padding: 5px 12px; font-size: 13px; }
+.welcome-foot { margin: 0; font-size: 13px; }
+@media (max-width: 640px) { .welcome-head { flex-direction: column; } }
+.welcome-intro { color: var(--text) !important; }
+.welcome-how { list-style: decimal; margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 14px; }
+.welcome-steps .welcome-how li { display: list-item; background: none; border: 0; padding: 0; border-radius: 0; }
+.welcome-steps { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }

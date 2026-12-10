@@ -1,0 +1,98 @@
+import { useEffect, useState } from 'react'
+import type { Me } from '../auth'
+import { fetchOnboarding, hideWelcome, welcomeHidden } from '../onboarding'
+
+function goTo(e: React.MouseEvent, path: string) {
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
+  e.preventDefault(); window.history.pushState({}, '', path); window.dispatchEvent(new PopStateEvent('popstate')); window.scrollTo(0, 0)
+}
+
+type Step = { title: string; icon: string; intro: string; how: React.ReactNode[]; link?: [string, string] }
+
+const STEPS: Step[] = [
+  {
+    title: 'Make the bot a moderator', icon: 'fa-user-shield',
+    intro: 'The bot needs moderator status to work properly in your chat.',
+    how: [<>Open your Twitch chat.</>, <>Type <code>/mod BotOfTheSpecter</code> and press Enter.</>],
+  },
+  {
+    title: 'Start your bot', icon: 'fa-power-off',
+    intro: 'Nothing works until the bot is running.',
+    how: [<>Go to Bot Control.</>, <>Press Run on the bot card.</>, <>Type <code>!ping</code> in chat. If it replies, you are set.</>],
+    link: ['/bot', 'Open Bot Control'],
+  },
+  {
+    title: 'Make a command', icon: 'fa-terminal',
+    intro: 'Commands let viewers type something like !socials and get an instant reply.',
+    how: [<>Open Custom Commands and find <b>Add a custom command</b>.</>, <>Type the command name, for example <code>socials</code>.</>, <>Type the reply the bot should send, then press <b>Add command</b>.</>, <>Prefer chat? <code>!addcommand socials Follow me on X!</code> does the same.</>],
+    link: ['/custom-commands', 'Custom commands'],
+  },
+  {
+    title: 'Upload your media', icon: 'fa-photo-film',
+    intro: 'Sounds, videos and images live in one library you can reuse everywhere.',
+    how: [<>Open Media and choose your files. MP3 for sound, MP4 or WEBM for video, PNG, JPG or GIF for images.</>, <>Press upload and wait for it to finish.</>, <>Use the files in alerts, channel point rewards and walk-ons.</>],
+    link: ['/media', 'Open Media'],
+  },
+  {
+    title: 'Set up your alerts', icon: 'fa-bell',
+    intro: 'Alerts pop up on stream when someone follows, subscribes, cheers or raids.',
+    how: [<>Open Alerts and pick the event you want, such as Follow.</>, <>Choose an image and a sound. Upload one, or pick from your library.</>, <>Save it, then add the overlay to OBS (next step).</>],
+    link: ['/alerts', 'Open Alerts'],
+  },
+  {
+    title: 'Add the overlay to OBS', icon: 'fa-layer-group',
+    intro: 'This is what actually shows your alerts on screen.',
+    how: [<>Open Overlays and copy the Specter Alerts link.</>, <>In OBS, add a <b>Browser</b> source and paste the link.</>, <>Keep the link private. It contains your channel key.</>],
+    link: ['/overlays', 'Open Overlays'],
+  },
+]
+
+const PREVIEW_KEY = 'specter.welcome.preview.hidden'
+
+export default function WelcomeGuide({ me }: { me: Me }) {
+  const [show, setShow] = useState(false)
+  const id = me.user_id
+
+  useEffect(() => {
+    // Admin preview while this is being built: always shown, until hidden for this browser session.
+    if (me.is_admin) {
+      let hidden = false
+      try { hidden = sessionStorage.getItem(PREVIEW_KEY) === '1' } catch { /* ignore */ }
+      if (!hidden) setShow(true)
+      return
+    }
+    if (me.is_demo || welcomeHidden(id)) return
+    let live = true
+    fetchOnboarding().then((o) => { if (live && o.has_run === false && !o.is_demo) setShow(true) }).catch(() => { /* unknown: no card */ })
+    return () => { live = false }
+  }, [id, me.is_demo, me.is_admin])
+
+  if (!show) return null
+  const name = me.display_name || me.username
+  return (
+    <section className="card welcome" aria-labelledby="welcome-h">
+      <div className="welcome-head">
+        <div>
+          <h2 id="welcome-h"><i className="fa-solid fa-hand-sparkles" /> Welcome to BotOfTheSpecter{name ? `, ${name}` : ''}!</h2>
+          {me.is_admin && <span className="pill pill-warn">Admin preview: other users only see this before their bot has run</span>}
+          <p className="muted">Your bot hasn't run yet. Follow these six short steps to get it into your chat and onto your stream.</p>
+        </div>
+        <button className="ghost sm" onClick={() => { if (me.is_admin) { try { sessionStorage.setItem(PREVIEW_KEY, '1') } catch { /* ignore */ } } else hideWelcome(id); setShow(false) }}>Hide guide</button>
+      </div>
+      <ol className="welcome-steps">
+        {STEPS.map((s, i) => (
+          <li key={s.title}>
+            <span className="welcome-num">{i + 1}</span>
+            <div className="welcome-body">
+              <b><i className={`fa-solid ${s.icon}`} /> {s.title}</b>
+              <span className="welcome-intro">{s.intro}</span>
+              <ol className="welcome-how">{s.how.map((h, j) => <li key={j}>{h}</li>)}</ol>
+              {s.link && <a className="btn ghost sm-btn" href={s.link[0]} onClick={(e) => goTo(e, s.link![0])}>{s.link[1]}</a>}
+            </div>
+          </li>
+        ))}
+      </ol>
+      <p className="welcome-foot muted">This guide disappears on its own once your bot has started. Stuck? <a href="https://botofthespecter.com/sso.php?target=support" target="_blank" rel="noopener">Open support</a>.</p>
+    </section>
+  )
+}

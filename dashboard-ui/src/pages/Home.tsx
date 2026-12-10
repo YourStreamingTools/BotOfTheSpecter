@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Me } from '../auth'
 import { fetchHome, type HomeData } from '../home'
+import WelcomeGuide from '../components/WelcomeGuide'
 
 // In-app navigation, same pushState + popstate the sidebar uses.
 function goTo(e: React.MouseEvent, path: string) {
@@ -134,6 +135,8 @@ export default function Home({ me }: { me: Me }) {
         </div>
         {data?.dashboard_version && <span className="pill">v{data.dashboard_version}</span>}
       </section>
+
+      <WelcomeGuide me={me} />
 
       {error && (
         <div className="card notice notice-error">
