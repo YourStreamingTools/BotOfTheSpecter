@@ -16,9 +16,9 @@ const STEPS: Step[] = [
     how: [<>Open your Twitch chat.</>, <>Type <code>/mod BotOfTheSpecter</code> and press Enter.</>],
   },
   {
-    title: 'Start your bot', icon: 'fa-power-off',
-    intro: 'Nothing works until the bot is running.',
-    how: [<>Go to Bot Control.</>, <>Press Run on the bot card.</>, <>Type <code>!ping</code> in chat. If it replies, you are set.</>],
+    title: 'Join the bot to your channel', icon: 'fa-right-to-bracket',
+    intro: 'Nothing works until the bot has joined your channel.',
+    how: [<>Go to Bot Control.</>, <>Press <b>Join my channel</b> on the v6 bot card.</>, <>Type <code>!ping</code> in chat. If it replies, you are set.</>],
     link: ['/bot', 'Open Bot Control'],
   },
   {
