@@ -1,19 +1,20 @@
 import { useEffect, useState } from 'react'
 import type { Me } from '../auth'
-import { fetchOnboarding, hideWelcome, welcomeHidden } from '../onboarding'
+import { fetchBotMod, fetchOnboarding, hideWelcome, makeBotMod, welcomeHidden } from '../onboarding'
 
 function goTo(e: React.MouseEvent, path: string) {
   if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
   e.preventDefault(); window.history.pushState({}, '', path); window.dispatchEvent(new PopStateEvent('popstate')); window.scrollTo(0, 0)
 }
 
-type Step = { title: string; icon: string; intro: string; how: React.ReactNode[]; link?: [string, string] }
+type Step = { title: string; icon: string; intro: string; how: React.ReactNode[]; link?: [string, string]; action?: 'mod' }
 
 const STEPS: Step[] = [
   {
     title: 'Make the bot a moderator', icon: 'fa-user-shield',
     intro: 'The bot needs moderator status to work properly in your chat.',
-    how: [<>Open your Twitch chat.</>, <>Type <code>/mod BotOfTheSpecter</code> and press Enter.</>],
+    how: [<>Press the button below and the dashboard adds the bot for you.</>, <>Or type <code>/mod BotOfTheSpecter</code> in your Twitch chat and press Enter.</>],
+    action: 'mod',
   },
   {
     title: 'Join the bot to your channel', icon: 'fa-right-to-bracket',
@@ -48,6 +49,34 @@ const STEPS: Step[] = [
 ]
 
 const PREVIEW_KEY = 'specter.welcome.preview.hidden'
+
+function MakeModButton({ disabled }: { disabled: boolean }) {
+  const [mod, setMod] = useState<boolean | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  useEffect(() => {
+    if (disabled) return
+    let live = true
+    fetchBotMod().then((r) => { if (live && r.success) setMod(r.is_mod ?? null) }).catch(() => { /* unknown: button stays available */ })
+    return () => { live = false }
+  }, [disabled])
+  async function add() {
+    setBusy(true); setErr('')
+    try {
+      const r = await makeBotMod()
+      if (r.success) setMod(true); else setErr(r.message || 'Could not add the bot. Use /mod BotOfTheSpecter in chat instead.')
+    } catch { setErr('Could not reach the dashboard. Try again.') } finally { setBusy(false) }
+  }
+  if (mod) return <span className="pill pill-ok"><i className="fa-solid fa-check" /> BotOfTheSpecter is a moderator</span>
+  return (
+    <>
+      <button className="btn sm-btn" disabled={busy || disabled} onClick={add}>
+        <i className={busy ? 'fa-solid fa-spinner fa-spin' : 'fa-solid fa-user-shield'} /> Make BotOfTheSpecter a Moderator
+      </button>
+      {err && <span className="welcome-err" role="alert">{err}</span>}
+    </>
+  )
+}
 
 export default function WelcomeGuide({ me }: { me: Me }) {
   const [show, setShow] = useState(false)
@@ -87,6 +116,7 @@ export default function WelcomeGuide({ me }: { me: Me }) {
               <b><i className={`fa-solid ${s.icon}`} /> {s.title}</b>
               <span className="welcome-intro">{s.intro}</span>
               <ol className="welcome-how">{s.how.map((h, j) => <li key={j}>{h}</li>)}</ol>
+              {s.action === 'mod' && <MakeModButton disabled={!!me.is_demo || !!me.acting_as} />}
               {s.link && <a className="btn ghost sm-btn" href={s.link[0]} onClick={(e) => goTo(e, s.link![0])}>{s.link[1]}</a>}
             </div>
           </li>

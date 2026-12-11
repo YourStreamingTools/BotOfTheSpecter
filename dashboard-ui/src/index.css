@@ -2671,3 +2671,5 @@ span.vault-art { cursor: default; }
 .welcome-how { list-style: decimal; margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 14px; }
 .welcome-steps .welcome-how li { display: list-item; background: none; border: 0; padding: 0; border-radius: 0; }
 .welcome-steps { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
+.welcome-body .pill-ok { align-self: flex-start; }
+.welcome-err { color: var(--red) !important; font-size: 13px; }
