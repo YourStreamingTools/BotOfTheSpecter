@@ -31,3 +31,6 @@ README  text eol=lf
 CODE_OF_CONDUCT text eol=lf
 SECURITY text eol=lf
 agpl-3.0 text eol=lf
+
+# Shell scripts run on Linux servers: LF only
+*.sh text eol=lf
