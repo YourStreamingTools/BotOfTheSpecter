@@ -142,6 +142,15 @@ $serviceMap = [
         'ssh_password' => $bots_ssh_password,
         'disabled' => false
     ],
+    'v6host' => [
+        'name' => 'Bot Service',
+        'type' => 'ssh_service',
+        'service_name' => 'v6-host',
+        'ssh_host' => $bots_ssh_host,
+        'ssh_username' => $bots_ssh_username,
+        'ssh_password' => $bots_ssh_password,
+        'disabled' => false
+    ],
     'streamingService' => [
         'name' => 'SYD1 Streaming Service',
         'host' => 'syd1.stream.botofthespecter.com',
@@ -184,7 +193,7 @@ if (isset($serviceMap[$service])) {
             $result = checkSSHService($svc['ssh_host'], $svc['ssh_username'], $svc['ssh_password'], $svc['service_name']);
             // Special handling for Discord bot service - use Bots service latency when running
             $latency_to_show = $result['latency_ms'];
-            if ($service === 'discordbot' && $result['status'] === 'OK') {
+            if (in_array($service, ['discordbot', 'v6host'], true) && $result['status'] === 'OK') {
                 // Get the Bots service latency to show instead of SSH latency
                 $botsResult = checkPort($serviceMap['bots']['host'], $serviceMap['bots']['port']);
                 if ($botsResult['status'] === 'OK') {
@@ -194,7 +203,7 @@ if (isset($serviceMap[$service])) {
             // Extract PID for Discord bot service only
             $pid = null;
             $pidIsRunning = false;
-            if ($service === 'discordbot' && isset($result['output'])) {
+            if (in_array($service, ['discordbot', 'v6host'], true) && isset($result['output'])) {
                 if (preg_match('/Main PID:\s*(\d+)/', $result['output'], $matches)) {
                     $pid = $matches[1];
                     // Verify the PID is actually running
@@ -210,7 +219,7 @@ if (isset($serviceMap[$service])) {
                 'timestamp' => date('c'),
                 'checked_at' => time(),
                 'message' => $result['status'] === 'OK' ? '' : $result['message'],
-                'version' => $discordVersion
+                'version' => $service === 'discordbot' ? $discordVersion : ''
             ];
             if ($pid !== null) {
                 $serviceData['pid'] = $pid;

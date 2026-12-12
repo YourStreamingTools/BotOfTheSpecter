@@ -22,7 +22,7 @@ const V6_STATE: Record<string, string> = {
 const SERVICES: Array<[string, string, string]> = [
   ['api', 'API Service', 'fa-solid fa-server'], ['database', 'Database Service', 'fa-solid fa-database'],
   ['websocket', 'Notification Service', 'fa-solid fa-bell'], ['bots', 'Bot Server', 'fa-solid fa-robot'],
-  ['discordbot', 'Discord Bot', 'fa-brands fa-discord'],
+  ['v6host', 'Bot Service', 'fa-solid fa-gears'], ['discordbot', 'Discord Bot Service', 'fa-brands fa-discord'],
 ]
 const LIMITS: Array<[keyof Limits, string]> = [['shazam', 'Song ID requests'], ['exchangerate', 'Exchange rate requests'], ['weather', 'Weather requests']]
 const KEY = 'sp-beta-bot'
