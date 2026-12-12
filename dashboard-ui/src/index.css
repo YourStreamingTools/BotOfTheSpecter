@@ -2673,3 +2673,6 @@ span.vault-art { cursor: default; }
 .welcome-steps { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
 .welcome-body .pill-ok { align-self: flex-start; }
 .welcome-err { color: var(--red) !important; font-size: 13px; }
+.welcome-link { color: var(--accent); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
+.welcome-dismiss { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.welcome-dismiss .ghost.sm { margin-left: 0; }

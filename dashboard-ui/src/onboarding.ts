@@ -6,13 +6,22 @@ export async function fetchOnboarding(): Promise<Onboarding> {
   return (await r.json()) as Onboarding
 }
 
-const key = (userId: string | number | null | undefined) => `specter.welcome.hidden.${userId ?? 'me'}`
-export const welcomeHidden = (userId: string | number | null | undefined) => {
-  try { return localStorage.getItem(key(userId)) === '1' } catch { return false }
+const k = (name: string, userId: string | number | null | undefined) => `specter.welcome.${name}.${userId ?? 'me'}`
+const SESSION_KEY = 'specter.welcome.hidden.session'
+
+function read(store: Storage, key: string): boolean {
+  try { return store.getItem(key) === '1' } catch { return false }
 }
-export const hideWelcome = (userId: string | number | null | undefined) => {
-  try { localStorage.setItem(key(userId), '1') } catch { /* storage blocked: card returns next visit */ }
+function write(store: Storage, key: string) {
+  try { store.setItem(key, '1') } catch { /* storage blocked: the guide returns next visit */ }
 }
+
+export const guideDismissedNow = () => read(sessionStorage, SESSION_KEY)
+export const dismissGuideNow = () => write(sessionStorage, SESSION_KEY)
+export const guideDismissedForever = (id: string | number | null | undefined) => read(localStorage, k('never', id))
+export const dismissGuideForever = (id: string | number | null | undefined) => write(localStorage, k('never', id))
+export const guideStarted = (id: string | number | null | undefined) => read(localStorage, k('started', id))
+export const markGuideStarted = (id: string | number | null | undefined) => write(localStorage, k('started', id))
 
 export type ModState = { success: boolean; is_mod?: boolean | null; message?: string }
 
