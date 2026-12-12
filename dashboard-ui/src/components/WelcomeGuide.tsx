@@ -19,7 +19,7 @@ const STEPS: Step[] = [
   {
     title: 'Join the bot to your channel', icon: 'fa-right-to-bracket',
     intro: 'Nothing works until the bot has joined your channel.',
-    how: [<>Go to Bot Control.</>, <>Press <b>Join my channel</b> on the v6 bot card.</>, <>Type <code>!ping</code> in chat. If it replies, you are set.</>],
+    how: [<>Go to Bot Control.</>, <>Press <b>Join my channel</b> on the bot card.</>, <>Type <code>!ping</code> in chat. If it replies, you are set.</>],
     link: ['/bot', 'Open Bot Control'],
   },
   {
