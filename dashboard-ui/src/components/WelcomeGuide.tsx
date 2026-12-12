@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Me } from '../auth'
-import { dismissGuideForever, dismissGuideNow, fetchBotMod, fetchOnboarding, guideDismissedForever, guideDismissedNow, guideStarted, makeBotMod, markGuideStarted } from '../onboarding'
+import { dismissGuideForever, dismissGuideNow, fetchBotMod, fetchOnboarding, guideDismissedNow, makeBotMod } from '../onboarding'
 
 function goTo(e: React.MouseEvent, path: string) {
   if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return
@@ -77,22 +77,17 @@ function MakeModButton({ disabled }: { disabled: boolean }) {
 
 export default function WelcomeGuide({ me }: { me: Me }) {
   const [show, setShow] = useState(false)
-  const id = me.user_id
   const admin = !!me.is_admin
 
   useEffect(() => {
-    if (me.is_demo || guideDismissedNow()) return
-    // Admins preview the guide on every sign-in while it is being built; the permanent choice is ignored for them.
+    if (me.is_demo || me.acting_as || guideDismissedNow()) return
+    // Admins preview the guide on every sign-in while it is being built; the saved choice is ignored for them.
     if (admin) { setShow(true); return }
-    if (guideDismissedForever(id)) return
-    // Once someone has been shown the guide it stays, even after the bot joins, until they dismiss it.
-    if (guideStarted(id)) { setShow(true); return }
+    // The server decides: a new channel whose bot has never run gets it, and it stays until dismissed for good.
     let live = true
-    fetchOnboarding().then((o) => {
-      if (live && o.has_run === false && !o.is_demo) { markGuideStarted(id); setShow(true) }
-    }).catch(() => { /* unknown: no card */ })
+    fetchOnboarding().then((o) => { if (live && o.show) setShow(true) }).catch(() => { /* unknown: no card */ })
     return () => { live = false }
-  }, [id, me.is_demo, admin])
+  }, [me.is_demo, me.acting_as, admin])
 
   if (!show) return null
   const name = me.display_name || me.username
@@ -106,7 +101,7 @@ export default function WelcomeGuide({ me }: { me: Me }) {
         </div>
         <div className="welcome-dismiss">
           <button className="ghost sm" onClick={() => { dismissGuideNow(); setShow(false) }}>Hide for now</button>
-          {!admin && <button className="ghost sm" onClick={() => { dismissGuideForever(id); setShow(false) }}>Don't show again</button>}
+          {!admin && <button className="ghost sm" onClick={() => { dismissGuideForever().catch(() => { /* hidden now; it may return next visit */ }); setShow(false) }}>Don't show again</button>}
         </div>
       </div>
       <ol className="welcome-steps">
@@ -122,7 +117,7 @@ export default function WelcomeGuide({ me }: { me: Me }) {
           </li>
         ))}
       </ol>
-      <p className="welcome-foot muted">"Hide for now" brings this back next time you sign in. "Don't show again" removes it for good on this browser. Stuck? <a href="https://botofthespecter.com/sso.php?target=support" target="_blank" rel="noopener">Open support</a>.</p>
+      <p className="welcome-foot muted">"Hide for now" brings this back next time you sign in. "Don't show again" removes it for good. Stuck? <a href="https://botofthespecter.com/sso.php?target=support" target="_blank" rel="noopener">Open support</a>.</p>
     </section>
   )
 }
