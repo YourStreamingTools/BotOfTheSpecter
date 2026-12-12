@@ -12,6 +12,17 @@ OWNER="${SPECTER_OWNER:-www-data:www-data}"
 # Sites checked after a deploy
 SITES="${SPECTER_SITES:-https://dashboard.botofthespecter.com/ https://beta.dashboard.botofthespecter.com/ https://beta.admin.botofthespecter.com/}"
 
+# This runs as root inside trees the web user can write to, so never go through a symlink there
+no_symlinks() {
+    local path="$WEB" part
+    local -a parts
+    IFS=/ read -r -a parts <<< "$1"
+    for part in "${parts[@]}"; do
+        path="$path/$part"
+        if [ -L "$path" ]; then echo "  REFUSED $path is a symlink" >&2; return 1; fi
+    done
+}
+
 # Everything runs inside main so this script can safely overwrite itself
 main() {
     local dry=0 all=0 arg
@@ -53,6 +64,7 @@ main() {
             skipped+=("$file")
             continue
         fi
+        [ "$dry" = 1 ] || no_symlinks "$file"
         if [ "$status" = D ]; then
             echo "  remove  $WEB/$file"
             [ "$dry" = 1 ] || rm -f -- "$WEB/$file"
@@ -61,9 +73,9 @@ main() {
             echo "  copy    $WEB/$file"
             if [ "$dry" = 0 ]; then
                 mkdir -p -- "$(dirname -- "$WEB/$file")"
-                cp -- "$file" "$WEB/$file"
-                # scripts and dashboard-ui are run as root, so the web user must not own them
-                if [ "$top" != scripts ] && [ "$top" != dashboard-ui ]; then owned+=("$WEB/$file" "$(dirname -- "$WEB/$file")"); fi
+                cp --remove-destination -- "$file" "$WEB/$file"
+                # Only the dashboard goes to the web user: the other folders hold code that root runs
+                if [ "$top" = dashboard ]; then owned+=("$WEB/$file" "$(dirname -- "$WEB/$file")"); fi
             fi
             copied=$((copied + 1))
         fi
@@ -86,6 +98,9 @@ main() {
     fi
 
     if [ "$ui" = 1 ]; then
+        no_symlinks dashboard-ui
+        no_symlinks beta-dashboard
+        no_symlinks beta-admin
         cd "$WEB/dashboard-ui"
         if [ "$deps" = 1 ] || [ ! -d node_modules ]; then
             echo "==> Installing packages"
@@ -103,11 +118,11 @@ main() {
     echo "==> Fixing ownership"
     local dir own_ok=1 site_ok=1 site code
     for dir in "$WEB/beta-dashboard" "$WEB/beta-admin"; do
-        if [ -d "$dir" ]; then chown -R "$OWNER" "$dir" || own_ok=0; fi
+        if [ -d "$dir" ] && [ ! -L "$dir" ]; then chown -R -P -h "$OWNER" "$dir" || own_ok=0; fi
     done
     local path
     for path in "${owned[@]}"; do
-        if [ -e "$path" ]; then chown "$OWNER" "$path" || own_ok=0; fi
+        if [ -e "$path" ]; then chown -h "$OWNER" "$path" || own_ok=0; fi
     done
 
     echo "==> Checking the sites answer"
