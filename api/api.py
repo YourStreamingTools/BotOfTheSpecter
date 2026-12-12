@@ -7217,7 +7217,7 @@ async def get_dashboard_leaderboards(api_key: str = Query(...), channel: str = Q
                 watch_time = [{"username": r["username"], "live": int(r["total_watch_time_live"] or 0), "offline": int(r["total_watch_time_offline"] or 0)} for r in await cur.fetchall()]
                 await cur.execute(
                     f"SELECT user_name, streak_value, highest_streak, total_streams_watched FROM analytic_stream_watch_streak "
-                    f"WHERE LOWER(user_name) NOT IN ({bot_ph}) ORDER BY highest_streak DESC LIMIT %s",
+                    f"WHERE LOWER(user_name) NOT IN ({bot_ph}) ORDER BY streak_value DESC, highest_streak DESC LIMIT %s",
                     excluded_params + (limit,)
                 )
                 streaks = [{"username": r["user_name"], "current": int(r["streak_value"] or 0), "highest": int(r["highest_streak"] or 0), "total": int(r["total_streams_watched"] or 0)} for r in await cur.fetchall()]
