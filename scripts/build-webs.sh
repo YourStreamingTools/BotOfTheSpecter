@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pull the staging clone, copy changed dashboard files into /var/www, rebuild the React webs.
+# Pull the staging clone, copy changed dashboard files into /var/www, apply migrations, rebuild the React webs.
 # Usage: bash /var/www/scripts/build-webs.sh [--dry-run] [--all]
 set -euo pipefail
 
@@ -55,7 +55,7 @@ main() {
         git diff --name-status --no-renames -z "$from" "$to" > "$list"
     fi
 
-    local status file top copied=0 removed=0 ui=0 deps=0 migrations=0
+    local status file top copied=0 removed=0 ui=0 deps=0
     local -a skipped=() owned=()
     echo "==> Changes ${from:0:9} -> ${to:0:9}"
     while IFS= read -r -d '' status && IFS= read -r -d '' file; do
@@ -82,7 +82,6 @@ main() {
         case "$file" in
             dashboard-ui/package.json) ui=1; deps=1 ;;
             dashboard-ui/*) ui=1 ;;
-            migrations/*) migrations=1 ;;
         esac
     done < "$list"
     echo "==> $copied copied, $removed removed"
@@ -96,6 +95,14 @@ main() {
         echo "==> Dry run: nothing copied or built"
         return
     fi
+
+    echo "==> Applying pending migrations"
+    local mig_out mig_rc=0
+    local -a as_web=()
+    # The runner lives in the web-writable dashboard folder, so never execute it as root
+    if [ "$(id -u)" = 0 ]; then as_web=(runuser -u "${OWNER%%:*}" --); fi
+    mig_out="$("${as_web[@]}" php "$WEB/scripts/apply_migrations.php" "$WEB" 2>&1)" || mig_rc=$?
+    echo "$mig_out"
 
     if [ "$ui" = 1 ]; then
         no_symlinks dashboard-ui
@@ -143,8 +150,8 @@ main() {
     if [ "$own_ok" = 1 ]; then echo "  [OK]     Ownership set to $OWNER"; else echo "  [FAILED] Ownership could not be set to $OWNER (run as root)"; fi
     printf '%s\n' "${results[@]}"
     echo "  [OK]     Deployed commit recorded: ${to:0:9} $(git log -1 --format=%s "$to")"
-    [ "$migrations" = 0 ] || echo "  [TODO]   Migrations changed: apply them from the admin Migrations page"
-    if [ "$own_ok" = 0 ] || [ "$site_ok" = 0 ]; then
+    if [ -n "$mig_out" ]; then echo "$mig_out"; else echo "  [FAILED] Migrations could not be run"; fi
+    if [ "$own_ok" = 0 ] || [ "$site_ok" = 0 ] || { [ "$mig_rc" != 0 ] && [ "$mig_rc" != 2 ]; }; then
         echo "==> Finished with problems, see FAILED above"
         trap - ERR
         exit 3
