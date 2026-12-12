@@ -158,5 +158,5 @@ main() {
     fi
     echo "==> Done"
 }
-main "$@"
-exit
+# Braces make bash read both lines before main runs, so a self-update cannot shift what comes next
+{ main "$@"; exit; }
