@@ -75,9 +75,35 @@ include '/var/www/dashboard/includes/user_db_connect.php'; // FAST SHELL: connec
 require_once '/var/www/dashboard/includes/music_meta.php';
 session_write_close();
 
-// Fetch the files from the local music directory with metadata
+// Fetch the files from the local music directory with metadata.
+// The library lives on the object-storage mount, where listing 900+ tracks
+// takes many seconds, and the list is the same for everyone. Serve it from a
+// cache file and rebuild in the background once it goes stale, so no page
+// load ever waits on the scan after the first build.
 function getLocalMusicFiles() {
     $musicDir = '/var/www/cdn/music';
+    $cacheFile = '/var/www/cache/music_system_list.json';
+    if (is_file($cacheFile)) {
+        $cached = json_decode((string) @file_get_contents($cacheFile), true);
+        if (is_array($cached) && isset($cached['files']) && is_array($cached['files'])) {
+            if (time() - (int) ($cached['built'] ?? 0) > 600) {
+                register_shutdown_function(function () use ($musicDir, $cacheFile) {
+                    // Send the page first, then pay for the slow scan.
+                    if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
+                    music_rebuild_system_list_cache($musicDir, $cacheFile);
+                });
+            }
+            return $cached['files'];
+        }
+    }
+    return music_rebuild_system_list_cache($musicDir, $cacheFile);
+}
+
+function music_rebuild_system_list_cache($musicDir, $cacheFile) {
+    // One rebuild at a time; if another request is already on it, just scan
+    // for this caller without writing.
+    $lock = @fopen($cacheFile . '.lock', 'c');
+    $locked = $lock && flock($lock, LOCK_EX | LOCK_NB);
     $files = [];
     if (is_dir($musicDir)) {
         $musicFiles = array_values(array_filter(scandir($musicDir), fn($f) => str_ends_with($f, '.mp3')));
@@ -95,6 +121,14 @@ function getLocalMusicFiles() {
     usort($files, function($a, $b) {
         return strcasecmp($a['title'], $b['title']);
     });
+    if ($locked) {
+        $tmp = $cacheFile . '.' . getmypid() . '.tmp';
+        if (@file_put_contents($tmp, json_encode(['built' => time(), 'files' => $files])) !== false) {
+            if (!@rename($tmp, $cacheFile)) @unlink($tmp);
+        }
+        flock($lock, LOCK_UN);
+    }
+    if ($lock) fclose($lock);
     return $files;
 }
 
