@@ -114,7 +114,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
         exit;
     }
     if ($action === 'get_settings') {
-        $stmt = $user_db->prepare("SELECT focus_minutes, micro_break_minutes, recharge_break_minutes, cycle_count, show_cycle_badge, theme, list_view_mode FROM working_study_overlay_settings LIMIT 1");
+        $stmt = $user_db->prepare("SELECT focus_minutes, micro_break_minutes, recharge_break_minutes, cycle_count, show_cycle_badge, auto_cycle_enabled, theme, list_view_mode FROM working_study_overlay_settings LIMIT 1");
         if (!$stmt) {
             echo json_encode(['success' => false, 'error' => 'Prepare failed: ' . $user_db->error]);
             exit;
@@ -141,6 +141,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
                     'recharge_break_minutes' => (int) $settings['recharge_break_minutes'],
                     'cycle_count' => (int) $settings['cycle_count'],
                     'show_cycle_badge' => (int) $settings['show_cycle_badge'],
+                    'auto_cycle_enabled' => (int) $settings['auto_cycle_enabled'],
                     'theme' => $theme,
                     'list_view_mode' => $listViewMode
                 ]
@@ -154,6 +155,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && isset($_GET['action'])) {
                     'recharge_break_minutes' => 30,
                     'cycle_count' => 4,
                     'show_cycle_badge' => 0,
+                    'auto_cycle_enabled' => 0,
                     'theme' => 'dark',
                     'list_view_mode' => 'split'
                 ]
