@@ -198,6 +198,7 @@ if _server_warning:
 # RTMP(S) Server Settings
 RTMPS_PORT = 1935
 RTMPS_HOST = "0.0.0.0"
+CERT_CHECK_SECONDS = 300
 SQL_HOST = os.getenv('SQL_HOST')
 SQL_USER = os.getenv('SQL_USER')
 SQL_PASSWORD = os.getenv('SQL_PASSWORD')
@@ -1477,6 +1478,31 @@ def create_ssl_context(server_location):
     context.load_cert_chain(certfile=cert_path, keyfile=key_path)
     logger.info(f"SSL context created for domain: {domain}")
     return context
+
+def _cert_stamp(cert_path, key_path):
+    try:
+        return os.stat(cert_path).st_mtime_ns, os.stat(key_path).st_mtime_ns
+    except OSError:
+        return None
+
+# certbot renews the files on disk; reloading into the live contexts avoids a restart that would cut recordings
+async def _reload_certificate_loop(cert_path, key_path, contexts, interval=CERT_CHECK_SECONDS):
+    loaded = _cert_stamp(cert_path, key_path)
+    while True:
+        await asyncio.sleep(interval)
+        current = _cert_stamp(cert_path, key_path)
+        if current is None or current == loaded:
+            continue
+        try:
+            # Load into a throwaway context first so a half-written renewal never touches the live ones
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(certfile=cert_path, keyfile=key_path)
+            for context in contexts:
+                context.load_cert_chain(certfile=cert_path, keyfile=key_path)
+        except (OSError, ssl.SSLError) as e:
+            logger.error(f"Certificate reload failed, will retry: {e}")
+            continue
+        loaded = current
+        logger.info(f"Reloaded renewed certificate from {cert_path}")
 
 _BASE_CSS = """
   body { font-family: ui-sans-serif, system-ui, sans-serif; background: #0d0d0f; color: #e8e8f0; margin: 0; padding: 24px; }
@@ -3334,11 +3360,20 @@ async def _serve_web(
     keyfile: str,
     https_port: int = DEFAULT_HTTPS_PORT,
     shutdown_trigger=None,
+    ssl_contexts: list | None = None,
 ) -> None:
     from hypercorn.asyncio import serve
     from hypercorn.config import Config
 
-    cfg = Config()
+    # Keep hold of the context hypercorn builds so the certificate reload can update it
+    class ReloadableConfig(Config):
+        def create_ssl_context(self):
+            context = super().create_ssl_context()
+            if context is not None and ssl_contexts is not None:
+                ssl_contexts.append(context)
+            return context
+
+    cfg = ReloadableConfig()
     cfg.certfile = certfile
     cfg.keyfile = keyfile
 
@@ -3394,6 +3429,8 @@ async def start_rtmp_server(
     )
     ssl_context = create_ssl_context(twitch_server)
     domain, cert_path, key_path = resolve_cert_paths(twitch_server)
+    # RTMPS context now, the web one joins when hypercorn builds it
+    ssl_contexts = [ssl_context]
     session_registry = SessionRegistry()
     server = SimpleServer(
         output_directory=output_directory,
@@ -3426,11 +3463,12 @@ async def start_rtmp_server(
             stop.set()
 
     web_task = asyncio.create_task(
-        _serve_web(web_app, web_host, web_port, cert_path, key_path, https_port, shutdown_trigger=stop.wait)
+        _serve_web(web_app, web_host, web_port, cert_path, key_path, https_port, shutdown_trigger=stop.wait, ssl_contexts=ssl_contexts)
     )
     tasks = [
         asyncio.create_task(_serve_rtmp(server)),
         web_task,
+        asyncio.create_task(_reload_certificate_loop(cert_path, key_path, ssl_contexts)),
         asyncio.create_task(_expired_vod_loop(recorder_storage_path)),
         asyncio.create_task(_resume_twitch_pulls(recorder_storage_path)),
     ]
