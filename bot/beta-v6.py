@@ -4403,7 +4403,7 @@ class TwitchBot(commands.AutoBot):
                 record_ad_break_chat(_early_author, str(message.text) if message.text else "")
                 if await self.should_block_first_message_command(_early_author, _early_author_id, _early_content, message.chatter):
                     return
-                await self.send_first_command_welcome_if_needed(_early_author, _early_author_id, _early_content)
+                await self.send_first_command_welcome_if_needed(_early_author, _early_author_id, _early_content, message.chatter)
                 messageContent = str(message.text).strip().lower() if message.text else ""
                 messageAuthor = message.chatter.name if message.chatter else ""
                 messageAuthorID = message.chatter.id if message.chatter else ""
@@ -4638,12 +4638,12 @@ class TwitchBot(commands.AutoBot):
                         except Exception:
                             _pet_user = messageAuthor
                         await self.message_counting_and_welcome_messages(
-                            messageAuthor, messageAuthorID, bannedUser, messageContent, user_display_name=_pet_user
+                            messageAuthor, messageAuthorID, bannedUser, messageContent, user_display_name=_pet_user, chatter=getattr(message, "chatter", None)
                         )
                 except Exception as _mc_err:
                     CH.bot_logger.error(f"message_counting_and_welcome_messages failed: {_mc_err}")
 
-    async def message_counting_and_welcome_messages(self, messageAuthor, messageAuthorID, bannedUser, messageContent="", user_display_name=None):
+    async def message_counting_and_welcome_messages(self, messageAuthor, messageAuthorID, bannedUser, messageContent="", user_display_name=None, chatter=None):
         pass
         if messageAuthor in [bannedUser, None, ""]:
             CH.chat_logger.info(f"Blocked message from {messageAuthor} - banned or invalid.")
@@ -4658,8 +4658,7 @@ class TwitchBot(commands.AutoBot):
             connection = await CH.mysql_handler.get_connection()
             async with connection.cursor(DictCursor) as cursor:
                 # Check user level
-                is_vip = await is_user_vip(messageAuthorID)
-                is_mod = await is_user_mod(messageAuthorID)
+                is_mod, is_vip = await chat_roles(messageAuthorID, chatter)
                 is_broadcaster = messageAuthor.lower() == CH.CHANNEL_NAME.lower()
                 user_level = 'broadcaster' if is_broadcaster else 'mod' if is_mod else 'vip' if is_vip else 'normal'
                 # Update message count
@@ -4807,7 +4806,7 @@ class TwitchBot(commands.AutoBot):
                 except Exception:
                     pass
             await self.user_points(messageAuthor, messageAuthorID)
-            await self.user_grouping(messageAuthor, messageAuthorID)
+            await self.user_grouping(messageAuthor, messageAuthorID, chatter)
             await handle_chat_message(messageAuthor, messageContent)
 
     async def safe_walkon(self, user, user_id=None):
@@ -4901,7 +4900,7 @@ class TwitchBot(commands.AutoBot):
             CH.bot_logger.error(f"Error checking pre-command first-message protection: {e}")
         return False
 
-    async def send_first_command_welcome_if_needed(self, messageAuthor, messageAuthorID, messageContent=""):
+    async def send_first_command_welcome_if_needed(self, messageAuthor, messageAuthorID, messageContent="", chatter=None):
         pass
         if not messageContent or not messageContent.startswith('!'):
             return
@@ -4928,8 +4927,7 @@ class TwitchBot(commands.AutoBot):
                     seen_today_result = await cursor.fetchone()
                     if seen_today_result is not None:
                         return
-                    is_vip = await is_user_vip(messageAuthorID)
-                    is_mod = await is_user_mod(messageAuthorID)
+                    is_mod, is_vip = await chat_roles(messageAuthorID, chatter)
                     await cursor.execute('SELECT * FROM seen_users WHERE username = %s', (messageAuthor,))
                     user_data = await cursor.fetchone()
                     if not user_data and is_bot_creator(messageAuthor):
@@ -5028,7 +5026,7 @@ class TwitchBot(commands.AutoBot):
         except Exception as e:
             CH.chat_logger.error(f"Error in user_points: {e}")
 
-    async def user_grouping(self, messageAuthor, messageAuthorID):
+    async def user_grouping(self, messageAuthor, messageAuthorID, chatter=None):
         connection = None
         try:
             connection = await CH.mysql_handler.get_connection()
@@ -5040,16 +5038,17 @@ class TwitchBot(commands.AutoBot):
             if messageAuthor == "None":
                 return
             async with connection.cursor(DictCursor) as cursor:
+                is_mod, is_vip = await chat_roles(messageAuthorID, chatter)
                 # Check if the user is a moderator
-                if await is_user_mod(messageAuthorID):
+                if is_mod:
                     group_names = ["MOD"]  # Override any other groups
                 else:
                     # Check if the user is a VIP
-                    if await is_user_vip(messageAuthorID):
+                    if is_vip:
                         group_names = ["VIP"]  # Override subscriber groups
                     # Check if the user is a subscriber, only if they are not a VIP or MOD
                     if not group_names:
-                        subscription_tier = await is_user_subscribed(messageAuthorID)
+                        subscription_tier = await chat_subscription_tier(messageAuthorID, chatter)
                         if subscription_tier:
                             # Map subscription tier to group name
                             if subscription_tier == "Tier 1":
@@ -14903,6 +14902,24 @@ async def command_permissions(setting, user):
     CH.twitch_logger.info(f"User {user.name} does not have required permissions for the command that requires {setting} permission.")
     return False
 
+# Mod and VIP status from the chat message's badges; Twitch is only asked when there is no message
+async def chat_roles(user_id, chatter=None):
+    if chatter is not None:
+        return bool(chatter.moderator), bool(chatter.vip)
+    return await is_user_mod(user_id), await is_user_vip(user_id)
+
+# A chatter without a subscriber or founder badge is not asked about; a found tier is kept for 10 minutes
+async def chat_subscription_tier(user_id, chatter=None):
+    if chatter is not None and not (chatter.subscriber or any(badge.set_id == "founder" for badge in chatter.badges)):
+        return None
+    cached = CH.sub_tier_cache.get(user_id)
+    if cached and time.monotonic() - cached[1] < 600:
+        return cached[0]
+    tier = await is_user_subscribed(user_id)
+    if tier:
+        CH.sub_tier_cache[user_id] = (tier, time.monotonic())
+    return tier
+
 # Function to check if a user is a mod of the channel using the Twitch API
 async def is_user_mod(user_id):
     global CLIENT_ID
@@ -23250,6 +23267,7 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.shoutout_user = {}
     CH.command_usage = {}
     CH.spam_strikes = {}
+    CH.sub_tier_cache = {}
     CH.spam_action_times = []
     CH.last_poll_progress_update = 0
     CH.poll_half_message_routine = None
