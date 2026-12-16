@@ -146,4 +146,12 @@ if (mysqli_stmt_num_rows($stmt) > 0) {
 // SSO Active Sessions row for this login (the old id's row goes).
 if ($oldSid !== '' && $oldSid !== session_id()) beta_ws_delete($oldSid);
 beta_ws_register();
-beta_json(200, ['ok' => true]);
+session_write_close();
+
+// Answer first, then make sure this channel's own database exists, as key_login.php does.
+http_response_code(200);
+header('Content-Type: application/json');
+header('Cache-Control: no-store');
+echo json_encode(['ok' => true]);
+if (function_exists('fastcgi_finish_request')) @fastcgi_finish_request();
+include '/var/www/dashboard/includes/usr_database.php';
