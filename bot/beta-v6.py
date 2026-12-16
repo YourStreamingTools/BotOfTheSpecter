@@ -2663,13 +2663,11 @@ async def process_twitch_eventsub_message(message):
                     messageAuthor = event_data["user_name"]
                     messageAuthorID = event_data["user_id"]
                     messageHoldID = event_data["message_id"]
-                    spam_pattern = await get_spam_patterns()
-                    for pattern in spam_pattern:
-                        if pattern.search(messageContent):
-                            CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
-                            create_task(deny_automod_message(messageHoldID))
-                            create_task(ban_user(messageAuthor, messageAuthorID))
-                            break
+                    matched = await find_spam_ban_match(messageAuthorID, messageContent)
+                    if matched:
+                        CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match: {matched}")
+                        safe_create_task(deny_automod_message(messageHoldID))
+                        safe_create_task(ban_user(messageAuthor, messageAuthorID))
                 # User Message Hold Event
                 elif event_type == "channel.chat.user_message_hold":
                     CH.event_logger.info(f"Got a User Message Hold in Chat: {event_data}")
@@ -2677,16 +2675,13 @@ async def process_twitch_eventsub_message(message):
                     messageAuthor = event_data["user_name"]
                     messageAuthorID = event_data["user_id"]
                     messageHoldID = event_data["message_id"]
-                    spam_pattern = await get_spam_patterns()
-                    for pattern in spam_pattern:
-                        if pattern.search(messageContent):
-                            CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
-                            create_task(deny_automod_message(messageHoldID))
-                            create_task(ban_user(messageAuthor, messageAuthorID))
-                            break
+                    matched = await find_spam_ban_match(messageAuthorID, messageContent)
+                    if matched:
+                        CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match: {matched}")
+                        safe_create_task(deny_automod_message(messageHoldID))
+                        safe_create_task(ban_user(messageAuthor, messageAuthorID))
                 # Suspicious User Message Event
                 elif event_type == "channel.suspicious_user.message":
-                    spam_pattern = await get_spam_patterns()
                     CH.event_logger.info(f"Got a Suspicious User Message: {event_data}")
                     messageContent = event_data["message"]["text"]
                     messageAuthor = event_data["user_name"]
@@ -2708,11 +2703,10 @@ async def process_twitch_eventsub_message(message):
                             create_task(ban_user(messageAuthor, messageAuthorID))
                         else:
                             CH.twitch_logger.info(f"Suspicious user {messageAuthor} is being monitored; not banned because auto-ban for monitored users is off.")
-                    for pattern in spam_pattern:
-                        if pattern.search(messageContent):
-                            CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
-                            create_task(ban_user(messageAuthor, messageAuthorID))
-                            break
+                    matched = await find_spam_ban_match(messageAuthorID, messageContent)
+                    if matched:
+                        CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match: {matched}")
+                        safe_create_task(ban_user(messageAuthor, messageAuthorID))
                 elif event_type == "channel.shoutout.create" or event_type == "channel.shoutout.receive":
                     if event_type == "channel.shoutout.create":
                         pass
@@ -4376,6 +4370,12 @@ class TwitchBot(commands.AutoBot):
                 _early_content = str(message.text).strip() if message.text else ""
                 _cv_cmd_author_id.set(_early_author_id)
                 _cv_cmd_user_msg.set(_early_content)
+                matched = await find_spam_ban_match(_early_author_id, _early_content, message.chatter)
+                if matched:
+                    CH.bot_logger.info(f"Banning user {_early_author} with ID {_early_author_id} for spam pattern match: {matched}")
+                    safe_create_task(ban_user(_early_author, _early_author_id))
+                    messageAuthor = bannedUser = _early_author
+                    return
                 # Capture chat for AI Ad Breaks
                 record_ad_break_chat(_early_author, str(message.text) if message.text else "")
                 if await self.should_block_first_message_command(_early_author, _early_author_id, _early_content, message.chatter):
@@ -4402,15 +4402,6 @@ class TwitchBot(commands.AutoBot):
                 await self.process_commands(message)
                 _pet_display = (getattr(message.chatter, "display_name", None) or messageAuthor) if message.chatter else messageAuthor
                 safe_create_task(pet_try_chat_keywords(messageContent, _pet_display))
-                # Check if the message matches the spam pattern
-                spam_pattern = await get_spam_patterns()
-                if spam_pattern:  # Check if spam_pattern is not empty
-                    for pattern in spam_pattern:
-                        if pattern.search(messageContent):
-                            CH.bot_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match.")
-                            create_task(ban_user(messageAuthor, messageAuthorID))
-                            bannedUser = messageAuthor
-                            return
                 safe_create_task(send_rerun_notice(messageAuthorID, messageAuthor, _pet_display))
                 if messageContent.startswith('!'):
                     command_parts = messageContent.split()
@@ -18506,6 +18497,29 @@ async def process_followers_event(user_id, user_name):
     finally:
         if connection:
             await connection.release()
+
+# The broadcaster, mods, VIPs and the bot's own accounts are never auto-banned
+async def is_spam_ban_exempt(user_id, chatter=None):
+    user_id = str(user_id or "")
+    if user_id in (str(CH.CHANNEL_ID), HOST_SPECTER_USER_ID, str(BOT_ID)):
+        return True
+    if CH.CUSTOM_MODE and not CH.SELF_MODE:
+        creds = await get_current_custom_credentials()
+        if creds and str(creds.get('bot_channel_id') or '') == user_id:
+            return True
+    if chatter is not None:
+        return bool(chatter.moderator or chatter.vip or chatter.broadcaster)
+    return await is_user_mod(user_id) or await is_user_vip(user_id)
+
+# Returns the spam pattern that should get this user banned, or None
+async def find_spam_ban_match(user_id, text, chatter=None):
+    try:
+        for pattern in await get_spam_patterns():
+            if pattern.search(text or ""):
+                return None if await is_spam_ban_exempt(user_id, chatter) else pattern.pattern
+    except Exception as e:
+        CH.bot_logger.error(f"Spam pattern check failed: {e}")
+    return None
 
 # Function to ban a user
 async def ban_user(username, user_id, use_streamer=False):
