@@ -18541,14 +18541,48 @@ async def find_spam_ban_match(user_id, text, chatter=None):
 
 # A first spam match gets a timeout, a second one from the same user gets the ban
 SPAM_TIMEOUT_SECONDS = 600
+# Most automatic timeouts and bans one channel can have in a minute, so a bad pattern cannot empty a chat
+SPAM_ACTIONS_PER_MINUTE = 5
+
+# The streamer's own limit, 1 to 60; the default applies if it cannot be read
+async def spam_action_limit():
+    connection = None
+    try:
+        connection = await CH.mysql_handler.get_connection()
+        async with connection.cursor(DictCursor) as cursor:
+            await cursor.execute("SELECT spam_auto_ban_limit FROM protection LIMIT 1")
+            row = await cursor.fetchone()
+            value = row.get("spam_auto_ban_limit") if row else None
+            return SPAM_ACTIONS_PER_MINUTE if value is None else max(1, min(60, int(value)))
+    except Exception as e:
+        CH.twitch_logger.error(f"Could not read the spam auto-ban limit: {e}")
+        return SPAM_ACTIONS_PER_MINUTE
+    finally:
+        if connection:
+            await connection.release()
+
+def spam_action_allowed(username, limit):
+    now = time.monotonic()
+    CH.spam_action_times = [t for t in CH.spam_action_times if now - t < 60]
+    if len(CH.spam_action_times) >= limit:
+        CH.twitch_logger.warning(f"Spam limit of {limit} a minute reached; no action taken on {username}.")
+        return False
+    CH.spam_action_times.append(now)
+    return True
 
 async def punish_spam(username, user_id, message_id):
     # One message can arrive through chat, a hold and the suspicious user feed, so a repeat means a different message id
+    # Read the limit first: nothing may await between checking the strike and recording it
+    limit = await spam_action_limit()
     first_message_id = CH.spam_strikes.get(user_id)
+    if first_message_id == message_id and message_id is not None:
+        return
+    if not spam_action_allowed(username, limit):
+        return
     if first_message_id is None:
         CH.spam_strikes[user_id] = message_id
         await ban_user(username, user_id, duration=SPAM_TIMEOUT_SECONDS)
-    elif first_message_id != message_id:
+    else:
         await ban_user(username, user_id)
 
 # Function to ban a user, or time them out when a duration is given
@@ -23193,6 +23227,7 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.shoutout_user = {}
     CH.command_usage = {}
     CH.spam_strikes = {}
+    CH.spam_action_times = []
     CH.last_poll_progress_update = 0
     CH.poll_half_message_routine = None
     CH.last_message_time = 0
