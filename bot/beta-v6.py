@@ -200,7 +200,7 @@ def host_announcement(previous_status):
     # A clean host stop leaves "host_stopped", so that start is a restart; "joined" is a crash or a settings rejoin and stays quiet
     if previous_status == "joined":
         return ""
-    return "restarted" if previous_status == "host_stopped" else "joined"
+    return "restarted" if previous_status in ("host_stopped", "restarting") else "joined"
 
 def host_channel_config(row, announce="", conduit_id=None):
     # Turn one users row into the settings a channel copy needs. Returns (config, problem); problem is a short reason when it cannot join.
@@ -594,7 +594,7 @@ class V6Host:
         if problem:
             await self.write_status(tid, problem)
             return
-        await self.write_status(tid, "joining")
+        await self.write_status(tid, "restarting" if announce == "restarted" else "joining")
         try:
             state = self.new_channel(config)
             host_app_token = getattr(getattr(self.bot, "_http", None), "_app_token", None)

@@ -18,6 +18,7 @@ const V6_STATE: Record<string, string> = {
   joined: 'In your channel', joining: 'Joining your channel...', checking: 'Checking moderator status...', leaving: 'Leaving your channel...',
   not_mod: 'Waiting for the bot to be a moderator', reauth_needed: 'Log in again to let the bot join', error: 'Could not join, retrying',
   custom_bot_unverified: 'Your custom bot is not verified', left: 'Not in your channel',
+  host_stopped: 'Restarting...', restarting: 'Restarting...',
 }
 const SERVICES: Array<[string, string, string]> = [
   ['api', 'API Service', 'fa-solid fa-server'], ['database', 'Database Service', 'fa-solid fa-database'],
@@ -253,7 +254,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
 
         <div className="bot-status">
           <div className={`status-orb ${running === null ? 'unknown' : running ? 'on' : 'off'}`}>
-            <i className={`fa-solid ${status === null ? 'fa-spinner fa-spin' : running ? 'fa-heart-pulse' : 'fa-power-off'}`} />
+            <i className={`fa-solid ${status === null || (bot === 'v6' && status.v6Joined && (status.v6Status === 'host_stopped' || status.v6Status === 'restarting')) ? 'fa-spinner fa-spin' : running ? 'fa-heart-pulse' : 'fa-power-off'}`} />
           </div>
           <div>
             <span className="muted">Status</span>
