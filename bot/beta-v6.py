@@ -18511,12 +18511,30 @@ async def is_spam_ban_exempt(user_id, chatter=None):
         return bool(chatter.moderator or chatter.vip or chatter.broadcaster)
     return await is_user_mod(user_id) or await is_user_vip(user_id)
 
+# On unless the streamer turned it off; a missing column or failed read counts as on
+async def spam_auto_ban_enabled():
+    connection = None
+    try:
+        connection = await CH.mysql_handler.get_connection()
+        async with connection.cursor(DictCursor) as cursor:
+            await cursor.execute("SELECT spam_auto_ban FROM protection LIMIT 1")
+            row = await cursor.fetchone()
+            return not row or row.get("spam_auto_ban") != 'False'
+    except Exception as e:
+        CH.twitch_logger.error(f"Could not read the spam auto-ban setting: {e}")
+        return True
+    finally:
+        if connection:
+            await connection.release()
+
 # Returns the spam pattern that should get this user banned, or None
 async def find_spam_ban_match(user_id, text, chatter=None):
     try:
         for pattern in await get_spam_patterns():
             if pattern.search(text or ""):
-                return None if await is_spam_ban_exempt(user_id, chatter) else pattern.pattern
+                if not await spam_auto_ban_enabled() or await is_spam_ban_exempt(user_id, chatter):
+                    return None
+                return pattern.pattern
     except Exception as e:
         CH.bot_logger.error(f"Spam pattern check failed: {e}")
     return None

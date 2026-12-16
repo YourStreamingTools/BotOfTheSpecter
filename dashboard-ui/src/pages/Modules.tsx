@@ -19,7 +19,7 @@ type P = {
   welcome: Record<string, string | number>
   ad: Record<string, string | number>
   chat_alerts: Record<string, string>; default_chat_alerts: Record<string, string>
-  protection: { url_blocking: YN; term_blocking: YN; ban_monitored_users: YN; block_first_message_commands: YN; block_first_message_command_mode: string; block_first_message_selected_commands: string[]; available_commands: string[] }
+  protection: { url_blocking: YN; term_blocking: YN; ban_monitored_users: YN; spam_auto_ban: YN; block_first_message_commands: YN; block_first_message_command_mode: string; block_first_message_selected_commands: string[]; available_commands: string[] }
   whitelist_links: string[]; blacklist_links: string[]; blocked_terms: string[]
   word_replace: { enabled: YN; word: string; frequency: number; rate: number; cooldown: number; ignored_words: string[]; ignored_users: { username: string; opted_out_at: string; source: string }[] }
   ignored_games: string[]
@@ -176,6 +176,7 @@ function WelcomeSec({ w, p, act, busy, ro }: { w: typeof WELCOME[number]; p: P; 
 function Protection({ c }: { c: Ctx }) {
   const { p, act, busy, ro, ask } = c, pr = p.protection
   const [url, setUrl] = useState(pr.url_blocking), [term, setTerm] = useState(pr.term_blocking), [ban, setBan] = useState(pr.ban_monitored_users)
+  const [spam, setSpam] = useState<YN>(pr.spam_auto_ban ?? 'True')
   const [fm, setFm] = useState(pr.block_first_message_commands), [mode, setMode] = useState(pr.block_first_message_command_mode === 'selected' ? 'selected' : 'all')
   const [cmds, setCmds] = useState(() => new Set(pr.block_first_message_selected_commands || []))
   const [cq, setCq] = useState('')
@@ -213,6 +214,11 @@ function Protection({ c }: { c: Ctx }) {
     <Card icon="fas fa-circle-xmark" title={t('protection_blacklist_links')} right={<Pill k="pill-muted">{p.blacklist_links.length}</Pill>}>
       {!ro && <AddRow id="blacklist_link" label={t('protection_enter_link_blacklist')} placeholder={t('protection_enter_url_placeholder')} max={255} busy={busy} k="add-blacklist" btn={t('protection_add_to_blacklist')} onAdd={add('blacklist')} pattern={/^\S+$/} />}
       <ListRows items={[...p.blacklist_links].reverse()} empty={t('modules_no_blacklisted_links')} onRemove={rm('blacklist')} busy={busy} ro={ro} mono />
+    </Card>
+    <Card icon="fas fa-user-slash" title="Spam Auto-Ban">
+      <p className="muted">The bot permanently bans chatters whose message matches Specter's shared spam list. The broadcaster, mods and VIPs are never banned. Turn this off to leave spam to your own moderation.</p>
+      <div className="md-inline"><Fld id="spam_auto_ban" label="Auto-ban spam messages:"><YesNo id="spam_auto_ban" value={spam} set={setSpam} disabled={ro} /></Fld>
+        {!ro && <SaveBtn busy={busy} k="spam_auto_ban" label={t('protection_update_btn')} onClick={() => act({ action: 'spam_auto_ban', on: spam })} />}</div>
     </Card>
     <Card icon="fas fa-user-shield" title={t('protection_monitored_users_title')}>
       <p className="muted"><Rich k="protection_monitored_users_desc" /></p>

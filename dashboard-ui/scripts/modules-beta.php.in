@@ -71,6 +71,12 @@ function beta_md_term_problem(mysqli $db, string $term): ?string {
     }
     return null;
 }
+// Kept here, not in the live payload, because only the new dashboard has this setting; a missing column reads as on.
+function beta_md_spam_auto_ban(mysqli $db): string {
+    try { $r = $db->query("SELECT spam_auto_ban FROM protection LIMIT 1"); $row = $r ? $r->fetch_assoc() : null; }
+    catch (Throwable $e) { return 'True'; }
+    return ($row['spam_auto_ban'] ?? 'True') === 'False' ? 'False' : 'True';
+}
 function beta_md_sound_dir(string $username): string { return "/var/www/soundalerts/$username/twitch"; }
 function beta_md_sound_file(string $username, $name): string {
     if (!is_string($name) || $name === '' || $name !== basename($name) || $name[0] === '.' || !preg_match('/\.mp3$/i', $name)) beta_md_fail('Unknown sound file.');
@@ -84,9 +90,18 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 if ($method === 'GET') {
     $q = array_keys($_GET);
     if ($q === []) {
+        // The column is added by the central schema manager, which this page does not otherwise run.
+        try { $col = $db->query("SHOW COLUMNS FROM protection LIKE 'spam_auto_ban'"); $ready = $col && $col->num_rows > 0; }
+        catch (Throwable $e) { $ready = false; }
+        if (!$ready) {
+            $GLOBALS['usr_schema_force'] = true;
+            @include '/var/www/dashboard/includes/usr_database.php';
+            unset($GLOBALS['usr_schema_force']);
+        }
         try { $p = modules_build_list_payload($db, $conn, $user_id, $username); }
         catch (Throwable $e) { error_log('beta modules list: ' . $e->getMessage()); beta_md_fail('Specter Modules could not load right now.', 500); }
         $p['act_as'] = $isActAsUser;
+        $p['protection']['spam_auto_ban'] = beta_md_spam_auto_ban($db);
         $p['default_chat_alerts'] = modules_default_chat_alerts();
         $p['max_upload_mb'] = 10;
         beta_md_out($p);
@@ -110,7 +125,7 @@ $action = $_POST['action'] ?? '';
 $allowed = [
     'joke_status' => ['status'], 'joke_blacklist' => ['list'],
     'welcome_toggle' => ['on'], 'welcome_save' => ['section', 'new_msg', 'returning_msg'],
-    'url_blocking' => ['on'], 'term_blocking' => ['on'], 'ban_monitored' => ['on'],
+    'url_blocking' => ['on'], 'term_blocking' => ['on'], 'ban_monitored' => ['on'], 'spam_auto_ban' => ['on'],
     'first_message' => ['on', 'mode', 'list'],
     'link_add' => ['list_name', 'link'], 'link_remove' => ['list_name', 'link'],
     'term_add' => ['term'], 'term_remove' => ['term'],
@@ -153,8 +168,8 @@ case 'welcome_save':
     $n = beta_md_str('new_msg', 500); $r = beta_md_str('returning_msg', 500);
     beta_md_exec($db, "UPDATE streamer_preferences SET `$c1` = ?, `$c2` = ? WHERE id = 1", 'ss', [$n, $r]);
     beta_md_ok('Welcome messages saved.');
-case 'url_blocking': case 'term_blocking': case 'ban_monitored':
-    $col = ['url_blocking' => 'url_blocking', 'term_blocking' => 'term_blocking', 'ban_monitored' => 'ban_monitored_users'][$action];
+case 'url_blocking': case 'term_blocking': case 'ban_monitored': case 'spam_auto_ban':
+    $col = ['url_blocking' => 'url_blocking', 'term_blocking' => 'term_blocking', 'ban_monitored' => 'ban_monitored_users', 'spam_auto_ban' => 'spam_auto_ban'][$action];
     $v = beta_md_enum('on', ['True', 'False']);
     beta_md_exec($db, "UPDATE protection SET `$col` = ?", 's', [$v]);
     beta_md_ok('Protection settings updated.');
