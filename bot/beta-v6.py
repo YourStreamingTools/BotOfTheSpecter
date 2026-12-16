@@ -2665,9 +2665,9 @@ async def process_twitch_eventsub_message(message):
                     messageHoldID = event_data["message_id"]
                     matched = await find_spam_ban_match(messageAuthorID, messageContent)
                     if matched:
-                        CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match: {matched}")
+                        CH.twitch_logger.info(f"Spam pattern match from {messageAuthor} with ID {messageAuthorID}: {matched}")
                         safe_create_task(deny_automod_message(messageHoldID))
-                        safe_create_task(ban_user(messageAuthor, messageAuthorID))
+                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, messageHoldID))
                 # User Message Hold Event
                 elif event_type == "channel.chat.user_message_hold":
                     CH.event_logger.info(f"Got a User Message Hold in Chat: {event_data}")
@@ -2677,9 +2677,9 @@ async def process_twitch_eventsub_message(message):
                     messageHoldID = event_data["message_id"]
                     matched = await find_spam_ban_match(messageAuthorID, messageContent)
                     if matched:
-                        CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match: {matched}")
+                        CH.twitch_logger.info(f"Spam pattern match from {messageAuthor} with ID {messageAuthorID}: {matched}")
                         safe_create_task(deny_automod_message(messageHoldID))
-                        safe_create_task(ban_user(messageAuthor, messageAuthorID))
+                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, messageHoldID))
                 # Suspicious User Message Event
                 elif event_type == "channel.suspicious_user.message":
                     CH.event_logger.info(f"Got a Suspicious User Message: {event_data}")
@@ -2705,8 +2705,8 @@ async def process_twitch_eventsub_message(message):
                             CH.twitch_logger.info(f"Suspicious user {messageAuthor} is being monitored; not banned because auto-ban for monitored users is off.")
                     matched = await find_spam_ban_match(messageAuthorID, messageContent)
                     if matched:
-                        CH.twitch_logger.info(f"Banning user {messageAuthor} with ID {messageAuthorID} for spam pattern match: {matched}")
-                        safe_create_task(ban_user(messageAuthor, messageAuthorID))
+                        CH.twitch_logger.info(f"Spam pattern match from {messageAuthor} with ID {messageAuthorID}: {matched}")
+                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, event_data["message"].get("message_id")))
                 elif event_type == "channel.shoutout.create" or event_type == "channel.shoutout.receive":
                     if event_type == "channel.shoutout.create":
                         pass
@@ -4372,8 +4372,8 @@ class TwitchBot(commands.AutoBot):
                 _cv_cmd_user_msg.set(_early_content)
                 matched = await find_spam_ban_match(_early_author_id, _early_content, message.chatter)
                 if matched:
-                    CH.bot_logger.info(f"Banning user {_early_author} with ID {_early_author_id} for spam pattern match: {matched}")
-                    safe_create_task(ban_user(_early_author, _early_author_id))
+                    CH.bot_logger.info(f"Spam pattern match from {_early_author} with ID {_early_author_id}: {matched}")
+                    safe_create_task(punish_spam(_early_author, _early_author_id, message.id))
                     messageAuthor = bannedUser = _early_author
                     return
                 # Capture chat for AI Ad Breaks
@@ -18539,8 +18539,20 @@ async def find_spam_ban_match(user_id, text, chatter=None):
         CH.bot_logger.error(f"Spam pattern check failed: {e}")
     return None
 
-# Function to ban a user
-async def ban_user(username, user_id, use_streamer=False):
+# A first spam match gets a timeout, a second one from the same user gets the ban
+SPAM_TIMEOUT_SECONDS = 600
+
+async def punish_spam(username, user_id, message_id):
+    # One message can arrive through chat, a hold and the suspicious user feed, so a repeat means a different message id
+    first_message_id = CH.spam_strikes.get(user_id)
+    if first_message_id is None:
+        CH.spam_strikes[user_id] = message_id
+        await ban_user(username, user_id, duration=SPAM_TIMEOUT_SECONDS)
+    elif first_message_id != message_id:
+        await ban_user(username, user_id)
+
+# Function to ban a user, or time them out when a duration is given
+async def ban_user(username, user_id, use_streamer=False, duration=None):
     # Connect to the database
     connection = None
     try:
@@ -18566,14 +18578,17 @@ async def ban_user(username, user_id, use_streamer=False):
                     "reason": "Spam/Bot Account",
                 }
             }
+            if duration:
+                data["data"]["duration"] = duration
+            action = f"timed out for {duration} seconds" if duration else "banned"
             # Perform the ban request
             async with httpClientSession() as session:
                 async with session.post(ban_url, headers=headers, json=data) as response:
                     if response.status == 200:
-                        CH.twitch_logger.info(f"{username} has been banned for sending a spam message in chat.")
+                        CH.twitch_logger.info(f"{username} has been {action} for sending a spam message in chat.")
                     else:
                         error_text = await response.text()
-                        CH.twitch_logger.error(f"Failed to ban user: {username}. Status Code: {response.status}, Response: {error_text}")
+                        CH.twitch_logger.error(f"Failed to ban or time out user: {username}. Status Code: {response.status}, Response: {error_text}")
     finally:
         if connection:
             await connection.release()
@@ -23177,6 +23192,7 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.shoutout_tracker = {}
     CH.shoutout_user = {}
     CH.command_usage = {}
+    CH.spam_strikes = {}
     CH.last_poll_progress_update = 0
     CH.poll_half_message_routine = None
     CH.last_message_time = 0
