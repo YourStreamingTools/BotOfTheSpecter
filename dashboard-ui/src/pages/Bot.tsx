@@ -16,7 +16,7 @@ const NAME: Record<BotType, string> = { stable: 'Stable bot', beta: 'Beta bot', 
 const V6_AUTO_UPDATE = 'An update is pending and will be deployed automatically. There is nothing for you to do.'
 const V6_STATE: Record<string, string> = {
   joined: 'In your channel', joining: 'Joining your channel...', checking: 'Checking moderator status...', leaving: 'Leaving your channel...',
-  not_mod: 'Waiting for the bot to be a moderator', reauth_needed: 'Log in again to let the bot join', error: 'Could not join, retrying',
+  not_mod: 'Left: make BotOfTheSpecter a moderator, then join again', reauth_needed: 'Log in again to let the bot join', error: 'Could not join, retrying',
   custom_bot_unverified: 'Your custom bot is not verified', left: 'Not in your channel',
   host_stopped: 'Restarting...', restarting: 'Restarting...',
 }

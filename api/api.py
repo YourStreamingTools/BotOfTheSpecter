@@ -7967,6 +7967,35 @@ def _v6_action(state: str, running: bool, message: str) -> BotActionResponse:
     return BotActionResponse(success=True, state=state, running=running, pid=None, bot_type="v6", version=None, message=message)
 
 
+V6_NEEDS_MOD = "BotOfTheSpecter is not a moderator in your channel, or is banned. Unban it if needed, make it a moderator, then join again."
+
+
+# False only when Twitch confirms Specter is not a moderator; None when that could not be checked
+async def _specter_is_moderator(username: str) -> bool | None:
+    conn = await get_mysql_connection()
+    try:
+        async with conn.cursor(aiomysql.DictCursor) as cur:
+            await cur.execute("SELECT twitch_user_id, access_token FROM users WHERE username = %s LIMIT 1", (username,))
+            row = await cur.fetchone()
+    finally:
+        conn.close()
+    if not row or not row.get("twitch_user_id") or not row.get("access_token"):
+        return None
+    if str(row["twitch_user_id"]) == "971436498":
+        return True
+    headers = {"Client-ID": CLIENT_ID, "Authorization": f"Bearer {row['access_token']}"}
+    params = {"broadcaster_id": row["twitch_user_id"], "user_id": "971436498"}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.get("https://api.twitch.tv/helix/moderation/moderators", headers=headers, params=params) as response:
+                if response.status != 200:
+                    return None
+                return bool((await response.json()).get("data"))
+    except Exception as e:
+        logging.error(f"v6 join: could not check moderator status for '{username}': {e}")
+        return None
+
+
 async def _join_v6(username: str, restart: bool) -> BotActionResponse:
     join_state = await _get_v6_join_state(username)
     if join_state is None:
@@ -7977,6 +8006,8 @@ async def _join_v6(username: str, restart: bool) -> BotActionResponse:
         if restart:
             return _v6_action("restarted", in_chat, "Version 6 applies your saved settings on its own, so there is nothing to restart.")
         return _v6_action("already_running" if in_chat else "start_pending", in_chat, "Version 6 is already in your channel." if in_chat else "Version 6 has not joined chat yet. Check that BotOfTheSpecter is a moderator in your channel.")
+    if await _specter_is_moderator(username) is False:
+        raise HTTPException(status_code=409, detail=V6_NEEDS_MOD)
     await _set_v6_joined(username, True)
     # Stop any stable or beta process still in the channel so commands are not answered twice
     for old_type in ("stable", "beta"):

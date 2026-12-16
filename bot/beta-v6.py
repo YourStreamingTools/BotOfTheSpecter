@@ -236,8 +236,8 @@ def host_settings_fingerprint(config):
 
 
 def host_needs_mod_check(row, config):
-    # Self mode runs as the streamer and Specter's own channel needs no mod, so neither depends on moderator status
-    return not (config["self_mode"] or str(row.get("twitch_user_id")) == HOST_SPECTER_USER_ID)
+    # Moderation actions use Specter in every mode, so only Specter's own channel is exempt
+    return str(row.get("twitch_user_id")) != HOST_SPECTER_USER_ID
 
 
 def host_decide(rows, joined, mod_state, now, mod_check_seconds=HOST_MOD_CHECK_SECONDS):
@@ -255,7 +255,8 @@ def host_decide(rows, joined, mod_state, now, mod_check_seconds=HOST_MOD_CHECK_S
             if tid in joined:
                 to_leave.append((tid, "left"))
             else:
-                status[tid] = "left"
+                # A channel switched off for losing mod keeps saying why
+                status[tid] = "not_mod" if row.get("v6_status") == "not_mod" else "left"
             continue
         if problem:
             if tid in joined:
@@ -379,6 +380,23 @@ class V6Host:
                 conn.close()
         except Exception as e:
             host_logger.error(f"Could not record status {status} for {twitch_user_id}: {e}")
+
+    async def opt_out(self, tid):
+        # Losing mod, which includes a ban, switches v6 off as if the streamer pressed Leave
+        try:
+            conn = await self.db()
+            try:
+                async with conn.cursor() as cur:
+                    await cur.execute("UPDATE users SET v6_joined = 0, v6_status = 'not_mod', v6_status_at = NOW() WHERE twitch_user_id = %s", (tid,))
+            finally:
+                conn.close()
+        except Exception as e:
+            host_logger.error(f"Could not switch v6 off for {tid}: {e}")
+            return
+        # Forget what was seen, so pressing Join again checks afresh and records its own status
+        self.mod_state.pop(tid, None)
+        self.reported.pop(tid, None)
+        host_logger.info(f"Switched v6 off for {tid}: the bot is not a moderator")
 
     # ---- twitch helpers ----
     async def app_token(self, force=False):
@@ -653,6 +671,11 @@ class V6Host:
             await self.join(by_id[tid], announce=host_announcement(by_id[tid].get("v6_status")))
         if to_join or to_leave:
             await self.sync_subscriptions()
+        unmodded = {tid for tid, reason in to_leave if reason == "not_mod"}
+        unmodded |= {tid for tid, text in status.items() if text == "not_mod"}
+        for tid in unmodded:
+            if by_id.get(tid, {}).get("v6_joined"):
+                await self.opt_out(tid)
 
     async def ensure_chat_token(self):
         # The shared chat token is normally kept fresh by cron; check it at startup so a dead one is replaced before any channel tries to speak
