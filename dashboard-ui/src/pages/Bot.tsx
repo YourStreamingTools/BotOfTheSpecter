@@ -19,6 +19,7 @@ const V6_STATE: Record<string, string> = {
   not_mod: 'Left: make BotOfTheSpecter a moderator, then join again', reauth_needed: 'Log in again to let the bot join', error: 'Could not join, retrying',
   custom_bot_unverified: 'Your custom bot is not verified', left: 'Not in your channel',
   host_stopped: 'Restarting...', restarting: 'Restarting...',
+  chat_lost: 'Cannot read your chat. Log in again, or leave and join again',
 }
 const SERVICES: Array<[string, string, string]> = [
   ['api', 'API Service', 'fa-solid fa-server'], ['database', 'Database Service', 'fa-solid fa-database'],

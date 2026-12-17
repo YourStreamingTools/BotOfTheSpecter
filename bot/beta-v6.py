@@ -170,6 +170,7 @@ OWNER_ID = os.getenv('OWNER_ID')
 HOST_MODE = __name__ == "__main__"
 HOST_FILE = os.path.abspath(__file__)
 HOST_POLL_SECONDS = int(os.getenv("V6_HOST_POLL_SECONDS", "15"))
+HOST_SUB_CHECK_SECONDS = 300
 HOST_MOD_CHECK_SECONDS = int(os.getenv("V6_HOST_MOD_CHECK_SECONDS", "300"))
 HOST_SPECTER_USER_ID = "971436498"
 # Twitch endpoints, overridable so the host can be exercised against a local stand-in
@@ -322,6 +323,9 @@ class HostBot(commands.AutoBot):
     async def event_message(self, payload):
         await self.host.route_chat(payload)
 
+    async def event_subscription_revoked(self, payload):
+        self.host.subscription_revoked(payload)
+
     async def event_command_error(self, payload):
         # Each channel copy reports its own command errors
         return None
@@ -336,6 +340,8 @@ class V6Host:
         self.bot_task = None
         self.conduit_id = None
         self.chat_ready = asyncio.Event()
+        self.resync_needed = False
+        self.next_sub_check = 0.0
         self.stopping = asyncio.Event()
         self._app_token = None
         self._app_token_expires = 0.0
@@ -567,6 +573,14 @@ class V6Host:
             host_logger.error(f"Chat handler failed for {runtime.config['channel']}: {type(e).__name__}: {e}")
             write_crash_log(runtime.config['channel'], "chat handler", e)
 
+    def subscription_revoked(self, payload):
+        # Twitch dropped a subscription; a chat one is rebuilt on the next reconcile pass
+        if payload.type != "channel.chat.message":
+            return
+        condition = (payload.raw or {}).get("condition") or {}
+        host_logger.warning(f"Chat subscription revoked for {condition.get('broadcaster_user_id')}: {payload.status}")
+        self.resync_needed = True
+
     async def sync_subscriptions(self):
         # Keep chat subscriptions equal to the joined channels: add what is missing, drop strays and anything left on old per-channel conduits
         subs = await self.helix_list("eventsub/subscriptions", {"type": "channel.chat.message"})
@@ -583,10 +597,18 @@ class V6Host:
             if runtime is not None or ours:
                 await self.helix("DELETE", "eventsub/subscriptions", {"id": sub["id"]})
         missing = [r for tid, r in self.channels.items() if tid not in have]
+        failed = set()
         if missing and self.bot is not None:
             result = await self.bot.multi_subscribe([eventsub.ChatMessageSubscription(broadcaster_user_id=r.config["channel_id"], user_id=r.sub_user_id) for r in missing])
             for err in getattr(result, "errors", []) or []:
                 host_logger.warning(f"Chat subscription failed: {err}")
+                failed.add(str(getattr(getattr(err, "subscription", None), "broadcaster_user_id", "")))
+        # A channel that cannot be subscribed says so, and goes back to joined once it can
+        for tid in list(self.channels):
+            if tid in failed:
+                await self.write_status(tid, "chat_lost")
+            elif self.reported.get(tid) == "chat_lost":
+                await self.write_status(tid, "joined")
 
     # ---- channel lifecycle ----
     def new_channel(self, config):
@@ -669,8 +691,11 @@ class V6Host:
                 # A restart joins every channel at once; spacing them out keeps the burst of new Twitch connections small
                 await asyncio.sleep(HOST_JOIN_PACE_SECONDS)
             await self.join(by_id[tid], announce=host_announcement(by_id[tid].get("v6_status")))
-        if to_join or to_leave:
+        # The timer is the backstop for a subscription lost without a revocation message
+        if to_join or to_leave or self.resync_needed or time.monotonic() >= self.next_sub_check:
+            self.resync_needed = False
             await self.sync_subscriptions()
+            self.next_sub_check = time.monotonic() + HOST_SUB_CHECK_SECONDS
         unmodded = {tid for tid, reason in to_leave if reason == "not_mod"}
         unmodded |= {tid for tid, text in status.items() if text == "not_mod"}
         for tid in unmodded:
@@ -1559,8 +1584,6 @@ _EVENTSUB_DEDUP_TTL = 60  # seconds to remember a seen message_id
 # Each channel process owns its OWN conduit: a conduit shared between processes lets the
 # last process to start take over the shards, so the other channels silently lose chat.
 CHAT_CONDUIT_MAX = 5                    # Twitch allows 5 conduits per client id
-CHAT_WATCHDOG_INTERVAL = 60             # seconds between conduit health checks
-CHAT_SILENCE_REPAIR_AFTER = 900         # seconds of live-stream silence before a forced re-association
 CHAT_FORCED_REPAIR_COOLDOWN = 900       # minimum seconds between forced re-associations
 CHAT_BACKOFF_START = 5
 CHAT_BACKOFF_MAX = 300
