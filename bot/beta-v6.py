@@ -342,6 +342,7 @@ class V6Host:
         self.chat_ready = asyncio.Event()
         self.resync_needed = False
         self.next_sub_check = 0.0
+        self.dead_tokens = {}       # twitch_user_id -> refresh token Twitch rejected, so it is not tried again
         self.stopping = asyncio.Event()
         self._app_token = None
         self._app_token_expires = 0.0
@@ -462,11 +463,12 @@ class V6Host:
 
     async def refresh_streamer_token(self, row):
         # Fresh tokens on join so a copy never starts with an expired access token. Twitch rotates the refresh token, so it is saved straight away.
+        # False means Twitch rejected the refresh token, None means it could not be told (outage, rate limit)
         body = {"grant_type": "refresh_token", "refresh_token": row["refresh_token"], "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET}
         async with httpClientSession(timeout=ClientTimeout(total=20)) as session:
             async with session.post(f"{HOST_ID_BASE}oauth2/token", data=body) as response:
                 if response.status != 200:
-                    return None
+                    return False if await refresh_token_rejected(response) else None
                 data = await response.json()
         access, refresh = data.get("access_token"), data.get("refresh_token") or row["refresh_token"]
         if not access:
@@ -625,9 +627,14 @@ class V6Host:
     async def join(self, row, announce):
         tid = str(row["twitch_user_id"])
         fresh = await self.refresh_streamer_token(row)
-        if fresh is None:
+        if fresh is False:
+            self.dead_tokens[tid] = row["refresh_token"]
             await self.write_status(tid, "reauth_needed")
-            host_logger.warning(f"{row['username']}: token refresh failed, the streamer needs to log in again")
+            host_logger.warning(f"{row['username']}: Twitch rejected the refresh token, the streamer needs to log in again")
+            return
+        if fresh is None:
+            await self.write_status(tid, "error")
+            host_logger.warning(f"{row['username']}: could not refresh the token, trying again")
             return
         row = dict(row, access_token=fresh[0], refresh_token=fresh[1])
         config, problem = host_channel_config(row, announce=announce, conduit_id=self.conduit_id)
@@ -673,7 +680,17 @@ class V6Host:
         if reason != "rejoin":
             await self.write_status(str(tid), reason)
 
+    async def leave_dead_logins(self):
+        # A channel copy flags a login Twitch no longer accepts; the channel leaves until the streamer logs in again
+        for tid, runtime in list(self.channels.items()):
+            token = getattr(runtime.state, "dead_refresh_token", None)
+            if token:
+                self.dead_tokens[tid] = token
+                await self.leave(tid, "reauth_needed")
+                self.resync_needed = True
+
     async def reconcile(self):
+        await self.leave_dead_logins()
         rows = await self.fetch_rows()
         by_id = {str(r["twitch_user_id"]): r for r in rows}
         joined = {tid: rt.config_fingerprint for tid, rt in self.channels.items()}
@@ -686,6 +703,12 @@ class V6Host:
             await self.leave(tid, reason)
         for tid, text in status.items():
             await self.write_status(tid, text)
+        # A rejected login is not retried until a new one is saved; pressing Join again still says why
+        for tid in [t for t in to_join if self.dead_tokens.get(t) == by_id[t].get("refresh_token")]:
+            to_join.remove(tid)
+            if by_id[tid].get("v6_status") != "reauth_needed":
+                self.reported.pop(tid, None)
+            await self.write_status(tid, "reauth_needed")
         for position, tid in enumerate(to_join):
             if position and HOST_JOIN_PACE_SECONDS > 0:
                 # A restart joins every channel at once; spacing them out keeps the burst of new Twitch connections small
@@ -1488,7 +1511,8 @@ async def twitch_token_refresh():
     # Wait for 5 minutes before the first token refresh
     await sleep(300)
     next_refresh_time = await refresh_twitch_token(CH.REFRESH_TOKEN)
-    while True:
+    # None means Twitch rejected the login, so there is nothing left to retry
+    while next_refresh_time is not None:
         current_time = time.time()
         time_until_expiration = next_refresh_time - current_time
         if current_time >= next_refresh_time:
@@ -1503,8 +1527,33 @@ async def twitch_token_refresh():
                 sleep_time = 60  # Sleep for 1 minute
             await sleep(sleep_time)
 
+# True when Twitch says the refresh token itself is no good, not for outages or a bad client secret
+async def refresh_token_rejected(response):
+    if response.status not in (400, 401):
+        return False
+    try:
+        return "refresh token" in str((await response.json(content_type=None)).get("message", "")).lower()
+    except Exception:
+        return False
+
+# The refresh token saved for this channel, which a newer login may have replaced; None when it cannot be read
+async def saved_refresh_token():
+    connection = None
+    try:
+        connection = await CH.mysql_handler.get_connection(db_name="website")
+        async with connection.cursor(DictCursor) as cursor:
+            await cursor.execute("SELECT refresh_token FROM users WHERE twitch_user_id = %s LIMIT 1", (CH.CHANNEL_ID,))
+            row = await cursor.fetchone()
+            return row.get("refresh_token") if row else None
+    except Exception as e:
+        CH.twitch_logger.error(f"Could not read the saved refresh token: {e}")
+        return None
+    finally:
+        if connection:
+            await connection.release()
+
 # Function to refresh Twitch token
-async def refresh_twitch_token(current_refresh_token):
+async def refresh_twitch_token(current_refresh_token, retried=False):
     global OAUTH_TOKEN, CLIENT_ID, CLIENT_SECRET
     url = 'https://id.twitch.tv/oauth2/token'
     body = {
@@ -1547,6 +1596,15 @@ async def refresh_twitch_token(current_refresh_token):
                         return next_refresh_time
                     else:
                         CH.twitch_logger.error("Token refresh failed: 'access_token' not found in response.")
+                elif await refresh_token_rejected(response):
+                    saved = await saved_refresh_token()
+                    if saved and saved != current_refresh_token and not retried:
+                        CH.REFRESH_TOKEN = saved
+                        return await refresh_twitch_token(saved, retried=True)
+                    if saved:
+                        CH.twitch_logger.error("Twitch rejected the refresh token; the streamer needs to log in again.")
+                        CH.dead_refresh_token = saved
+                        return None
                 else:
                     error_response = await response.json()
                     CH.twitch_logger.error(f"Twitch token refresh failed: HTTP {response.status} - {error_response}")
@@ -23291,6 +23349,7 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.command_usage = {}
     CH.spam_strikes = {}
     CH.sub_tier_cache = {}
+    CH.dead_refresh_token = None
     CH.spam_action_times = []
     CH.last_poll_progress_update = 0
     CH.poll_half_message_routine = None
