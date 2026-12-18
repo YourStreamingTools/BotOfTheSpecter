@@ -268,7 +268,7 @@ $badgeCacheJson = json_encode(
         let messageBuffer = Array.isArray(OVERLAY_HISTORY) ? OVERLAY_HISTORY.slice() : [];
         let saveTimer = null;
         async function saveHistory() {
-            if (!code || messageBuffer.length === 0) return;
+            if (!code) return;
             try {
                 await fetch('?action=save_history&code=' + encodeURIComponent(code), {
                     method: 'POST',
@@ -417,6 +417,7 @@ $badgeCacheJson = json_encode(
             const el = document.createElement('div');
             el.className = 'chat-overlay-page-message' + (isHistory ? ' no-anim' : '');
             el.dataset.msgId = data.message_id || '';
+            el.dataset.userId = data.user_id || '';
             el.innerHTML = `
                 <div class="chat-overlay-page-inner">
                     <span class="chat-overlay-page-badges">${badgeHtml}</span><span class="chat-overlay-page-author" style="color:${escapeHtml(color)}">${escapeHtml(displayName)}:</span>
@@ -436,15 +437,28 @@ $badgeCacheJson = json_encode(
                 container.children[0].remove();
             }
         }
-        function removeMessage(msgId) {
-            if (!msgId) return;
+        function removeMatching(matches) {
             container.querySelectorAll('.chat-overlay-page-message').forEach(el => {
-                if (el.dataset.msgId === msgId) {
+                if (matches(el.dataset)) {
                     el.classList.add('removing');
                     el.addEventListener('animationend', () => el.remove(), { once: true });
                     setTimeout(() => { if (el.parentNode) el.remove(); }, 400);
                 }
             });
+        }
+        // Also drop it from the saved history so a deleted message does not come back on an OBS refresh
+        function removeMessage(msgId) {
+            if (!msgId) return;
+            removeMatching(ds => ds.msgId === msgId);
+            messageBuffer = messageBuffer.filter(m => m.message_id !== msgId);
+            scheduleSave();
+        }
+        // Timeout or ban: remove everything that user has said
+        function removeUserMessages(userId) {
+            if (!userId) return;
+            removeMatching(ds => ds.userId === userId);
+            messageBuffer = messageBuffer.filter(m => String(m.user_id) !== userId);
+            scheduleSave();
         }
         function clearChat() {
             container.innerHTML = '';
@@ -499,7 +513,9 @@ $badgeCacheJson = json_encode(
                 socket.on('CHAT_MESSAGE', data => addMessage(data, false));
                 socket.on('CHAT_CLEAR', () => clearChatAndHistory());
                 socket.on('CHAT_MESSAGE_DELETE', data => {
-                    if (data && data.message_id) removeMessage(data.message_id);
+                    if (!data) return;
+                    if (data.message_id) removeMessage(data.message_id);
+                    else if (data.user_id) removeUserMessages(String(data.user_id));
                 });
                 // Stream went offline - clear the overlay so it doesn't carry old
                 // messages into the next stream.

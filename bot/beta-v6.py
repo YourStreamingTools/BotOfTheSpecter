@@ -2592,6 +2592,8 @@ async def process_twitch_eventsub_message(message):
                         expires_at = parse_twitch_schedule_time(expires_at_str)
                         expires_at_formatted = expires_at.strftime("%Y-%m-%d %H:%M:%S UTC") if expires_at else "No expiration time provided"
                         CH.event_logger.info(f"User {user_name} timed out by {moderator_user_name} for: {reason}. Expires at: {expires_at_formatted}")
+                        if timeout_info.get("user_id"):
+                            await relay_chat_overlay_event("CHAT_MESSAGE_DELETE", {"user_id": str(timeout_info["user_id"])})
                     elif action == "untimeout":
                         untimeout_info = event_data.get("untimeout", {})
                         user_name = untimeout_info.get("user_name", "Unknown User")
@@ -2601,6 +2603,8 @@ async def process_twitch_eventsub_message(message):
                         user_name = ban_info.get("user_name", "Unknown User")
                         reason = ban_info.get("reason", "No reason provided")
                         CH.event_logger.info(f"User {user_name} banned by {moderator_user_name} for: {reason}")
+                        if ban_info.get("user_id"):
+                            await relay_chat_overlay_event("CHAT_MESSAGE_DELETE", {"user_id": str(ban_info["user_id"])})
                     elif action == "unban":
                         unban_info = event_data.get("unban", {})
                         user_name = unban_info.get("user_name", "Unknown User")
@@ -2635,6 +2639,11 @@ async def process_twitch_eventsub_message(message):
                         user_name = delete_info.get("user_name", "Unknown User")
                         message_id = delete_info.get("message_id", "Unknown")
                         CH.event_logger.info(f"Message deleted from user {user_name} by {moderator_user_name} (Message ID: {message_id})")
+                        if delete_info.get("message_id"):
+                            await relay_chat_overlay_event("CHAT_MESSAGE_DELETE", {"message_id": str(delete_info["message_id"])})
+                    elif action == "clear":
+                        CH.event_logger.info(f"Chat cleared by {moderator_user_name}")
+                        await relay_chat_overlay_event("CHAT_CLEAR", {})
                     elif action == "automod_terms":
                         automod_info = event_data.get("automod_terms", {})
                         terms = automod_info.get("terms", [])
@@ -2957,6 +2966,14 @@ async def relay_chat_overlay(payload):
     CH._pending_chat_overlay.append(payload)
     if len(CH._pending_chat_overlay) > 100:
         del CH._pending_chat_overlay[:-100]
+
+async def relay_chat_overlay_event(event, payload):
+    # Removals are not queued: a message that never reached the overlay has nothing to remove
+    if CH.websocket_connected and CH.specterSocket and getattr(CH.specterSocket, "connected", False):
+        try:
+            await CH.specterSocket.emit(event, payload)
+        except Exception as err:
+            CH.websocket_logger.error(f"[CHAT OVERLAY] {event} failed: {err}")
 
 async def flush_pending_chat_overlay():
     if not (CH.websocket_connected and CH.specterSocket and getattr(CH.specterSocket, "connected", False)):
