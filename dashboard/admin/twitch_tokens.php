@@ -316,7 +316,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['validate_token'])) {
         } else {
             // Chat token is invalid: mint a fresh app access token via client_credentials and
             // persist it to bot_chat_token so the bot (and every reader) picks up the new token.
-            if ($renewIfInvalid) {
+            // Only when Twitch says the token is rejected (401/403), like the refresh cron; a rate
+            // limit or a Twitch outage must never replace a working shared token.
+            if ($renewIfInvalid && in_array($httpCode, [401, 403], true)) {
                 $settings = fetchWebsiteTwitchSettings($conn);
                 if (!empty($settings['client_id']) && !empty($settings['client_secret'])) {
                     $renewResult = requestTwitchAppAccessToken($settings['client_id'], $settings['client_secret']);
