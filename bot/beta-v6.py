@@ -173,8 +173,8 @@ HOST_POLL_SECONDS = int(os.getenv("V6_HOST_POLL_SECONDS", "15"))
 HOST_SUB_CHECK_SECONDS = 300
 HOST_MOD_CHECK_SECONDS = int(os.getenv("V6_HOST_MOD_CHECK_SECONDS", "300"))
 HOST_SPECTER_USER_ID = "971436498"
-# Channels whose broadcaster events come over the shared conduit instead of their own EventSub websocket: logins separated by commas, or "all". Empty keeps every channel on its own websocket.
-HOST_CONDUIT_EVENT_CHANNELS = os.getenv("V6_CONDUIT_EVENT_CHANNELS", "").strip().lower()
+# Channels whose broadcaster events come over the shared conduit instead of their own EventSub websocket. These are the test channels; the optional V6_CONDUIT_EVENT_CHANNELS replaces them (logins separated by commas, or "all"), and "off" turns the feature off.
+HOST_CONDUIT_EVENT_CHANNELS = os.getenv("V6_CONDUIT_EVENT_CHANNELS", "botofthespecter,gfaundead").strip().lower()
 # The topics moved so far, with the TwitchIO subscription class that creates each one
 CONDUIT_EVENT_TOPICS = {
     "stream.online": eventsub.StreamOnlineSubscription,
@@ -242,6 +242,8 @@ def conduit_event_types(login, setting=None):
     # Topics this channel receives over the shared conduit; the rest stay on its own websocket
     setting = HOST_CONDUIT_EVENT_CHANNELS if setting is None else setting
     names = {part.strip() for part in str(setting).lower().split(",") if part.strip()}
+    if "off" in names:
+        return []
     if "all" in names or str(login or "").lower() in names:
         return list(CONDUIT_EVENT_TOPICS)
     return []
