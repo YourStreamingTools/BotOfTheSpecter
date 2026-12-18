@@ -173,6 +173,13 @@ HOST_POLL_SECONDS = int(os.getenv("V6_HOST_POLL_SECONDS", "15"))
 HOST_SUB_CHECK_SECONDS = 300
 HOST_MOD_CHECK_SECONDS = int(os.getenv("V6_HOST_MOD_CHECK_SECONDS", "300"))
 HOST_SPECTER_USER_ID = "971436498"
+# Channels whose broadcaster events come over the shared conduit instead of their own EventSub websocket: logins separated by commas, or "all". Empty keeps every channel on its own websocket.
+HOST_CONDUIT_EVENT_CHANNELS = os.getenv("V6_CONDUIT_EVENT_CHANNELS", "").strip().lower()
+# The topics moved so far, with the TwitchIO subscription class that creates each one
+CONDUIT_EVENT_TOPICS = {
+    "stream.online": eventsub.StreamOnlineSubscription,
+    "stream.offline": eventsub.StreamOfflineSubscription,
+}
 # Twitch endpoints, overridable so the host can be exercised against a local stand-in
 HOST_HELIX_BASE = os.getenv("V6_HOST_HELIX_BASE", "https://api.twitch.tv/helix/")
 HOST_ID_BASE = os.getenv("V6_HOST_ID_BASE", "https://id.twitch.tv/")
@@ -229,6 +236,25 @@ def host_channel_config(row, announce="", conduit_id=None):
         "announce": announce or "",
         "conduit_id": conduit_id,
     }, None
+
+
+def conduit_event_types(login, setting=None):
+    # Topics this channel receives over the shared conduit; the rest stay on its own websocket
+    setting = HOST_CONDUIT_EVENT_CHANNELS if setting is None else setting
+    names = {part.strip() for part in str(setting).lower().split(",") if part.strip()}
+    if "all" in names or str(login or "").lower() in names:
+        return list(CONDUIT_EVENT_TOPICS)
+    return []
+
+
+def conduit_event_message(sub_type, payload):
+    # Rebuild the Twitch notification the channel's event code already understands
+    room = payload.broadcaster
+    event = {"broadcaster_user_id": str(room.id), "broadcaster_user_login": room.name, "broadcaster_user_name": room.display_name}
+    if sub_type == "stream.online":
+        started = getattr(payload, "started_at", None)
+        event.update({"id": getattr(payload, "id", None), "type": getattr(payload, "type", None), "started_at": started.isoformat() if started else None})
+    return {"metadata": {"message_type": "notification"}, "payload": {"subscription": {"type": sub_type}, "event": event}}
 
 
 def host_settings_fingerprint(config):
@@ -325,6 +351,12 @@ class HostBot(commands.AutoBot):
 
     async def event_subscription_revoked(self, payload):
         self.host.subscription_revoked(payload)
+
+    async def event_stream_online(self, payload):
+        await self.host.route_event("stream.online", payload)
+
+    async def event_stream_offline(self, payload):
+        await self.host.route_event("stream.offline", payload)
 
     async def event_command_error(self, payload):
         # Each channel copy reports its own command errors
@@ -575,12 +607,23 @@ class V6Host:
             host_logger.error(f"Chat handler failed for {runtime.config['channel']}: {type(e).__name__}: {e}")
             write_crash_log(runtime.config['channel'], "chat handler", e)
 
+    async def route_event(self, sub_type, payload):
+        room = getattr(payload, "broadcaster", None)
+        runtime = self.channels.get(str(room.id)) if room is not None else None
+        if runtime is None or sub_type not in conduit_event_types(runtime.config["channel"]):
+            return
+        try:
+            await self.in_channel(runtime.state, process_twitch_eventsub_message(conduit_event_message(sub_type, payload)))
+        except Exception as e:
+            host_logger.error(f"{sub_type} handler failed for {runtime.config['channel']}: {type(e).__name__}: {e}")
+            write_crash_log(runtime.config['channel'], f"{sub_type} handler", e)
+
     def subscription_revoked(self, payload):
-        # Twitch dropped a subscription; a chat one is rebuilt on the next reconcile pass
-        if payload.type != "channel.chat.message":
+        # Twitch dropped a subscription; a chat or conduit event one is rebuilt on the next reconcile pass
+        if payload.type != "channel.chat.message" and payload.type not in CONDUIT_EVENT_TOPICS:
             return
         condition = (payload.raw or {}).get("condition") or {}
-        host_logger.warning(f"Chat subscription revoked for {condition.get('broadcaster_user_id')}: {payload.status}")
+        host_logger.warning(f"{payload.type} subscription revoked for {condition.get('broadcaster_user_id')}: {payload.status}")
         self.resync_needed = True
 
     async def sync_subscriptions(self):
@@ -611,6 +654,31 @@ class V6Host:
                 await self.write_status(tid, "chat_lost")
             elif self.reported.get(tid) == "chat_lost":
                 await self.write_status(tid, "joined")
+        try:
+            await self.sync_conduit_events()
+        except Exception as e:
+            host_logger.error(f"Could not check the event subscriptions: {type(e).__name__}: {e}")
+
+    async def sync_conduit_events(self):
+        # Same job as chat, for the topics moved onto the conduit: add what is missing, drop strays and anything for a channel that no longer wants it
+        wanted = {tid: conduit_event_types(r.config["channel"]) for tid, r in self.channels.items()}
+        for sub_type, subscription_class in CONDUIT_EVENT_TOPICS.items():
+            subs = await self.helix_list("eventsub/subscriptions", {"type": sub_type})
+            subs = [s for s in subs if (s.get("transport") or {}).get("method") == "conduit"]
+            have = set()
+            for sub in subs:
+                broadcaster = str(sub["condition"].get("broadcaster_user_id"))
+                ours = sub["transport"].get("conduit_id") == self.conduit_id
+                if ours and sub_type in wanted.get(broadcaster, []) and sub.get("status") == "enabled" and broadcaster not in have:
+                    have.add(broadcaster)
+                    continue
+                if ours or broadcaster in self.channels:
+                    await self.helix("DELETE", "eventsub/subscriptions", {"id": sub["id"]})
+            missing = [tid for tid, types in wanted.items() if sub_type in types and tid not in have]
+            if missing and self.bot is not None:
+                result = await self.bot.multi_subscribe([subscription_class(broadcaster_user_id=tid) for tid in missing])
+                for err in getattr(result, "errors", []) or []:
+                    host_logger.warning(f"{sub_type} subscription failed: {err}")
 
     # ---- channel lifecycle ----
     def new_channel(self, config):
@@ -1749,6 +1817,9 @@ async def subscribe_to_events(session_id):
                 headers
             ))
         return result
+    # Topics the host brings over the shared conduit for this channel are not asked for here
+    moved = conduit_event_types(CH.CHANNEL_NAME) if HOST_MODE else []
+    broadcaster_topics = [t for t in broadcaster_topics if t["type"] not in moved]
     all_payloads = build_payloads(broadcaster_topics, user_headers) + build_payloads(chat_topics, user_headers)
     async with httpClientSession() as session:
         CH.twitch_logger.info("===== Subscribing to Twitch EventSub Events =====")
