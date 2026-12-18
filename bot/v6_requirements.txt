@@ -7,8 +7,8 @@
 # Async Twitch API client (v6 rewrite) — TwitchIO 3.3.x stable
 # Docs: https://twitchio.dev/en/stable/
 # EventSub models live in `twitchio.eventsub` (not twitchio.ext.eventsub).
-twitchio==3.3.2
-twitchio[starlette]==3.3.2
+twitchio==3.3.3
+twitchio[starlette]==3.3.3
 
 # Async HTTP client for Python
 aiohttp
