@@ -7382,7 +7382,10 @@ class TwitchBot(commands.AutoBot):
             async with httpClientSession() as queue_session:
                 async with queue_session.post(request_url, headers=headers) as response:
                     if response.status == 200:
-                        await send_chat_message(f"The song {song_name} by {artist_name} has been added to the queue.")
+                        if await spotify_is_paused(headers):
+                            await send_chat_message(f"The song {song_name} by {artist_name} has been added to the queue, but playback is paused right now. It will play when playback is resumed.")
+                        else:
+                            await send_chat_message(f"The song {song_name} by {artist_name} has been added to the queue.")
                         # The request landed, so a permit (if one let it through) is used now
                         if permit_bypass and consume_song_permit(CH.song_request_permits, ctx.author.name):
                             CH.chat_logger.info(f"[SONG REQUEST] {ctx.author.name} used a song permit")
@@ -17698,6 +17701,19 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
     except Exception as e:
         CH.chat_logger.error(f"[MEDIA REQUEST] error: {e}")
         await send_chat_message("An unexpected error occurred. Please try again later.")
+
+# Function to check if Spotify has a track loaded but playback is paused
+async def spotify_is_paused(headers):
+    try:
+        async with httpClientSession() as session:
+            async with session.get("https://api.spotify.com/v1/me/player/currently-playing", headers=headers) as response:
+                if response.status != 200:
+                    return False
+                data = await response.json()
+                return bool(data) and data.get("is_playing") is False
+    except Exception as e:
+        CH.api_logger.error(f"[SONG REQUEST] Failed to check Spotify playback state: {e}")
+        return False
 
 # Function to get Spotify access token from database
 async def get_spotify_access_token():
