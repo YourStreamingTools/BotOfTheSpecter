@@ -148,7 +148,7 @@ const code = params.get('code');
         root.classList.toggle('spotify-overlay-page-show', on);
     }
     function render(d) {
-        if (!d || !d.active || !d.title) { show(false); return; }
+        if (!d || !d.active || !d.title || !d.is_playing) { isPlaying = false; show(false); return; }
         const key = (d.title || '') + '|' + (d.artist || '');
         const changed = key !== lastKey;
         lastKey = key;
