@@ -18792,6 +18792,10 @@ def spam_action_allowed(username, limit):
 
 # True when the bot has never recorded this user in the channel; a failed read counts as known so the action stays a timeout
 async def spam_sender_is_new(login):
+    name = (login or "").lower()
+    # Known bots, the bot's own accounts and the creator are never recorded in seen_users, so they must not look new
+    if name in CH.IGNORED_WELCOME_USERNAMES or is_bot_creator(name) or name in await get_known_bots():
+        return False
     connection = None
     try:
         connection = await CH.mysql_handler.get_connection()
