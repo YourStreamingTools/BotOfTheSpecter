@@ -2853,7 +2853,7 @@ async def process_twitch_eventsub_message(message):
                     if matched:
                         CH.twitch_logger.info(f"Spam pattern match from {messageAuthor} with ID {messageAuthorID}: {matched}")
                         safe_create_task(deny_automod_message(messageHoldID))
-                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, messageHoldID))
+                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, messageHoldID, event_data.get("user_login")))
                 # User Message Hold Event
                 elif event_type == "channel.chat.user_message_hold":
                     CH.event_logger.info(f"Got a User Message Hold in Chat: {event_data}")
@@ -2865,7 +2865,7 @@ async def process_twitch_eventsub_message(message):
                     if matched:
                         CH.twitch_logger.info(f"Spam pattern match from {messageAuthor} with ID {messageAuthorID}: {matched}")
                         safe_create_task(deny_automod_message(messageHoldID))
-                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, messageHoldID))
+                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, messageHoldID, event_data.get("user_login")))
                 # Suspicious User Message Event
                 elif event_type == "channel.suspicious_user.message":
                     CH.event_logger.info(f"Got a Suspicious User Message: {event_data}")
@@ -2875,24 +2875,17 @@ async def process_twitch_eventsub_message(message):
                     lowTrustStatus = event_data["low_trust_status"]
                     banEvasionTypes = event_data["types"]
                     banEvasionEvaluation = event_data["ban_evasion_evaluation"]
+                    # Twitch's evasion rating and the monitoring flag are only a guess or a moderator's choice, so they are logged and never bans; only a spam pattern match acts
                     if banEvasionEvaluation:
-                        CH.twitch_logger.info(f"Suspicious user {messageAuthor} has ban evasion evaluation: {banEvasionEvaluation}")
-                        if banEvasionEvaluation == "likely":
-                            CH.bot_logger.info(f"Banning suspicious user {messageAuthor} with ID {messageAuthorID} due to likely ban evasion.")
-                            create_task(ban_user(messageAuthor, messageAuthorID))
+                        CH.twitch_logger.info(f"Suspicious user {messageAuthor} has ban evasion evaluation: {banEvasionEvaluation}; no action taken.")
                     if banEvasionTypes:
                         CH.twitch_logger.info(f"Suspicious user {messageAuthor} has the following types: {banEvasionTypes}")
                     if lowTrustStatus == "active_monitoring":
-                        # "Monitor" is usually a mod's choice not to ban, so the auto-ban is an opt-in protection setting (off by default)
-                        if await protection_setting_enabled("ban_monitored_users"):
-                            CH.bot_logger.info(f"Banning suspicious user {messageAuthor} with ID {messageAuthorID} due to active monitoring status.")
-                            create_task(ban_user(messageAuthor, messageAuthorID))
-                        else:
-                            CH.twitch_logger.info(f"Suspicious user {messageAuthor} is being monitored; not banned because auto-ban for monitored users is off.")
+                        CH.twitch_logger.info(f"Suspicious user {messageAuthor} is being monitored; no action taken.")
                     matched = await find_spam_ban_match(messageAuthorID, messageContent)
                     if matched:
                         CH.twitch_logger.info(f"Spam pattern match from {messageAuthor} with ID {messageAuthorID}: {matched}")
-                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, event_data["message"].get("message_id")))
+                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, event_data["message"].get("message_id"), event_data.get("user_login")))
                 elif event_type == "channel.shoutout.create" or event_type == "channel.shoutout.receive":
                     if event_type == "channel.shoutout.create":
                         pass
@@ -18797,10 +18790,26 @@ def spam_action_allowed(username, limit):
     CH.spam_action_times.append(now)
     return True
 
-async def punish_spam(username, user_id, message_id):
+# True when the bot has never recorded this user in the channel; a failed read counts as known so the action stays a timeout
+async def spam_sender_is_new(login):
+    connection = None
+    try:
+        connection = await CH.mysql_handler.get_connection()
+        async with connection.cursor(DictCursor) as cursor:
+            await cursor.execute("SELECT id FROM seen_users WHERE username = %s LIMIT 1", (login,))
+            return await cursor.fetchone() is None
+    except Exception as e:
+        CH.twitch_logger.error(f"Could not check if {login} is a new chatter: {e}")
+        return False
+    finally:
+        if connection:
+            await connection.release()
+
+async def punish_spam(username, user_id, message_id, login=None):
     # One message can arrive through chat, a hold and the suspicious user feed, so a repeat means a different message id
-    # Read the limit first: nothing may await between checking the strike and recording it
+    # Read the limit and the chatter first: nothing may await between checking the strike and recording it
     limit = await spam_action_limit()
+    is_new = await spam_sender_is_new(login or username)
     first_message_id = CH.spam_strikes.get(user_id)
     if first_message_id == message_id and message_id is not None:
         return
@@ -18808,7 +18817,11 @@ async def punish_spam(username, user_id, message_id):
         return
     if first_message_id is None:
         CH.spam_strikes[user_id] = message_id
-        await ban_user(username, user_id, duration=SPAM_TIMEOUT_SECONDS)
+        # A spam match from someone the bot has never seen in this channel is a bot account, so it is banned straight away
+        if is_new:
+            await ban_user(username, user_id)
+        else:
+            await ban_user(username, user_id, duration=SPAM_TIMEOUT_SECONDS)
     else:
         await ban_user(username, user_id)
 
@@ -18888,24 +18901,6 @@ async def delete_chat_message(message_id):
                 if response.status not in (401, 403):
                     return False
     return False
-
-# Function to read a True/False protection setting; a missing column (dashboard not visited since the update) counts as off
-async def protection_setting_enabled(column):
-    if column not in ('ban_monitored_users',):
-        return False
-    connection = None
-    try:
-        connection = await CH.mysql_handler.get_connection()
-        async with connection.cursor(DictCursor) as cursor:
-            await cursor.execute(f"SELECT {column} FROM protection LIMIT 1")
-            row = await cursor.fetchone()
-            return bool(row) and row.get(column) == 'True'
-    except Exception as e:
-        CH.twitch_logger.error(f"Could not read protection setting {column}: {e}")
-        return False
-    finally:
-        if connection:
-            await connection.release()
 
 # Function to deny an AutoMod-held message using the same token source as ban_user
 async def deny_automod_message(msg_id, use_streamer=False):

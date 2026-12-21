@@ -175,7 +175,7 @@ function WelcomeSec({ w, p, act, busy, ro }: { w: typeof WELCOME[number]; p: P; 
 // 3. Chat Protection
 function Protection({ c }: { c: Ctx }) {
   const { p, act, busy, ro, ask } = c, pr = p.protection
-  const [url, setUrl] = useState(pr.url_blocking), [term, setTerm] = useState(pr.term_blocking), [ban, setBan] = useState(pr.ban_monitored_users)
+  const [url, setUrl] = useState(pr.url_blocking), [term, setTerm] = useState(pr.term_blocking)
   const [spam, setSpam] = useState<YN>(pr.spam_auto_ban ?? 'True')
   const [spamMax, setSpamMax] = useState(String(pr.spam_auto_ban_limit ?? 5))
   const spamMaxOk = /^\d+$/.test(spamMax) && +spamMax >= 1 && +spamMax <= 60
@@ -218,16 +218,11 @@ function Protection({ c }: { c: Ctx }) {
       <ListRows items={[...p.blacklist_links].reverse()} empty={t('modules_no_blacklisted_links')} onRemove={rm('blacklist')} busy={busy} ro={ro} mono />
     </Card>
     <Card icon="fas fa-user-slash" title="Spam Auto-Ban">
-      <p className="muted">When a message matches Specter's shared spam list, the bot times the chatter out for 10 minutes, and bans them if they do it again. The broadcaster, mods and VIPs are never affected. Turn this off to leave spam to your own moderation.</p>
+      <p className="muted">When a message matches Specter's shared spam list, the bot times the chatter out for 10 minutes, and bans them if they do it again. A chatter the bot has never seen in your channel before is banned straight away. The broadcaster, mods and VIPs are never affected. Turn this off to leave spam to your own moderation.</p>
       <div className="md-inline"><Fld id="spam_auto_ban" label="Auto-ban spam messages:"><YesNo id="spam_auto_ban" value={spam} set={setSpam} disabled={ro} /></Fld>
         {!ro && <SaveBtn busy={busy} k="spam_auto_ban" label={t('protection_update_btn')} onClick={() => act({ action: 'spam_auto_ban', on: spam })} />}</div>
       <div className="md-inline"><Fld id="spam_max" label="Maximum per minute:" help="1 to 60. Matches over this are left for your mods."><input id="spam_max" type="number" className={`input md-num${spamMaxOk ? '' : ' input-err'}`} min={1} max={60} value={spamMax} disabled={ro} onChange={(e) => setSpamMax(e.target.value)} /></Fld>
         {!ro && <SaveBtn busy={busy} k="spam_auto_ban_limit" label={t('protection_update_btn')} disabled={!spamMaxOk} onClick={() => act({ action: 'spam_auto_ban_limit', limit: spamMax })} />}</div>
-    </Card>
-    <Card icon="fas fa-user-shield" title={t('protection_monitored_users_title')}>
-      <p className="muted"><Rich k="protection_monitored_users_desc" /></p>
-      <div className="md-inline"><Fld id="ban_monitored" label={t('protection_ban_monitored_users')}><YesNo id="ban_monitored" value={ban} set={setBan} disabled={ro} /></Fld>
-        {!ro && <SaveBtn busy={busy} k="ban_monitored" label={t('protection_update_btn')} onClick={() => act({ action: 'ban_monitored', on: ban })} />}</div>
     </Card>
     <Card icon="fas fa-filter" title={t('modules_term_blocking_title')}>
       <p><b>{t('modules_term_blocking_how_works')}</b></p>
