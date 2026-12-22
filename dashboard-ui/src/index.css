@@ -132,6 +132,7 @@ button { font: inherit; }
 .skel-list { display: flex; flex-direction: column; gap: 10px; padding: 6px 0; }
 @keyframes shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 @media (prefers-reduced-motion: reduce) { .skel, .pill-live .dot { animation: none; } * { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { i.fa-spin { animation: pulse 1.6s infinite; } }
 
 @media (max-width: 1000px) { .two-col { grid-template-columns: 1fr; } }
 @media (max-width: 760px) {
