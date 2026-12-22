@@ -3823,7 +3823,13 @@ for f in ('check_spam_pattern', 'check_blocked_term', 'check_url_conflict'):
 cut = "// List endpoint first so the browser can paint skeletons, then fetch rows."
 b = base('modules', cut)
 b = once('modules', b, "session_write_close();\n\nfunction modules_default_chat_alerts", "require_once dirname(__DIR__) . '/_tier.php';\nbeta_ensure_tier($conn);\nsession_write_close();\n\nfunction modules_default_chat_alerts")
-b = once('modules', b, "include __DIR__ . '/includes/storage_used.php';", "include '/var/www/dashboard/includes/storage_used.php';")
+b = once('modules', b, "include __DIR__ . '/includes/storage_used.php';", "// storage_used.php is not loaded for the list: it walks every media folder on the object mounts (seconds each) and this page never shows the result")
+b = once('modules', b, """        'storage' => [
+            'used_mb' => round(($current_storage_used ?? 0) / 1024 / 1024, 2),
+            'max_mb' => round(($max_storage_size ?? 1) / 1024 / 1024, 2),
+            'percentage' => round($storage_percentage ?? 0, 2),
+        ],
+""", "")
 a = src.index("// Helper: resolve a Twitch username to its user ID via Helix API")
 resolver = src[a:src.index("// AJAX: resolve module bot Twitch username to ID")]
 need('modules', resolver, "function resolveModuleBotTwitchUserId($username) {", "global $clientID, $authToken;")

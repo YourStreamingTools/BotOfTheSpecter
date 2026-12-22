@@ -23,7 +23,6 @@ type P = {
   whitelist_links: string[]; blacklist_links: string[]; blocked_terms: string[]
   word_replace: { enabled: YN; word: string; frequency: number; rate: number; cooldown: number; ignored_words: string[]; ignored_users: { username: string; opted_out_at: string; source: string }[] }
   ignored_games: string[]
-  storage: { used_mb: number; max_mb: number; percentage: number }
   sound_files: string[]; sound_mappings: Record<string, string>; sound_events: string[]; sound_event_labels: Record<string, string>
   shoutouts: { cooldown_minutes: number; tracking: Track[] }
   tts: { voice: string; language: string; style: string; expressive_voice: string }

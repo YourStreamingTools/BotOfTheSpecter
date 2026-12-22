@@ -274,7 +274,7 @@ function modules_build_list_payload(mysqli $db, mysqli $conn, $user_id, $usernam
         $stmt->close();
     }
 
-    include '/var/www/dashboard/includes/storage_used.php';
+    // storage_used.php is not loaded for the list: it walks every media folder on the object mounts (seconds each) and this page never shows the result
     $soundPath = "/var/www/soundalerts/$username/twitch";
     $soundFiles = [];
     if (is_dir($soundPath)) {
@@ -504,11 +504,6 @@ function modules_build_list_payload(mysqli $db, mysqli $conn, $user_id, $usernam
             'ignored_users' => modules_query_all($db, "SELECT username, opted_out_at, source FROM word_replace_ignored_users ORDER BY opted_out_at DESC"),
         ],
         'ignored_games' => $ignored_games,
-        'storage' => [
-            'used_mb' => round(($current_storage_used ?? 0) / 1024 / 1024, 2),
-            'max_mb' => round(($max_storage_size ?? 1) / 1024 / 1024, 2),
-            'percentage' => round($storage_percentage ?? 0, 2),
-        ],
         'sound_files' => $soundFiles,
         'sound_mappings' => $twitchSoundAlertMappings,
         'sound_events' => $allEvents,
