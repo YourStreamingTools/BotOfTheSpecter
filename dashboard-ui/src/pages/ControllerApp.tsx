@@ -1,9 +1,11 @@
 // Port of dashboard/controllerapp.php: Controller App (OBS Connector) and the
 // Stream Deck plugin. Static content, no API.
-const OBS_V = '1.1', DESK_V = '2.0.0', SD_V = '1.0.0.2'
+const OBS_V = '1.1', DESK_V = '2.0.0', SD_V = '1.0.0.2', CAM_V = '0.3.6'
 const OBS_DL = `https://cdn.botofthespecter.com/app-builds/OBSConnector/BotOfTheSpecter-OBS-Connector-v${OBS_V}.exe`
 const DOCS = 'https://app.botofthespecter.com'
 const SD_DL = `https://cdn.botofthespecter.com/app-builds/StreamDeck/BotOfTheSpecter-${SD_V}.streamDeckPlugin`
+const CAM_APK = `https://cdn.botofthespecter.com/app-builds/Camera/SpecterCamera-V${CAM_V}.apk`
+const CAM_TF = 'https://testflight.apple.com/join/XdQAdyGb'
 type F = [icon: string, title: string, desc: string, soon: boolean]
 const OBS: F[] = [
   ['fas fa-object-group', 'OBS Scene Control', 'Switch program and preview scenes live, see your full scene tree update as OBS changes, and forward scene events to the bot relay.', true],
@@ -60,6 +62,13 @@ export default function ControllerApp() {
       <Sub icon="fas fa-download">Download Stream Deck Plugin</Sub>
       <p className="muted">Download the .streamDeckPlugin package, then open it (or double-click) to install into the Elgato Stream Deck software. Requires Stream Deck software 6.9 or newer on Windows 10+ or macOS 12+.</p>
       <div className="row-btns"><a className="btn" href={SD_DL}><i className="fas fa-download" /> Download Plugin v{SD_V}</a><a className="btn btn-ghost" href="/profile"><i className="fas fa-user-cog" /> Open Profile for API key</a></div>
+    </section>
+    <section className="card">
+      <div className="card-title-row"><h3 className="card-h"><i className="fas fa-camera" /> Specter Camera</h3><div className="tk-pills"><span className="pill pill-ok"><i className="fas fa-cube" /> v{CAM_V}</span></div></div>
+      <div className="ca-banner"><b>Use Your Phone as a Stream Camera</b><p>The Specter Camera app sends your phone camera to the BotOfTheSpecter server so you can pull it into OBS or watch it in a browser. Link the phone with a pairing code from Cloud Studio.</p></div>
+      <Sub icon="fas fa-download">Download Specter Camera</Sub>
+      <p className="muted">Android users download the APK and install it directly. Your phone will ask you to allow installs from your browser or file manager the first time. iPhone and iPad users join the test through Apple TestFlight.</p>
+      <div className="row-btns"><a className="btn" href={CAM_APK}><i className="fab fa-android" /> Download Android APK v{CAM_V}</a><a className="btn" href={CAM_TF} target="_blank" rel="noopener noreferrer"><i className="fab fa-apple" /> Join iOS TestFlight</a><a className="btn btn-ghost" href="/streaming"><i className="fas fa-video" /> Open Cloud Studio</a></div>
     </section>
   </div>
 }
