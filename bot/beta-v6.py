@@ -16439,9 +16439,14 @@ def remember_sent_message_id(message_id):
     CH.sent_message_ids = {mid: t for mid, t in CH.sent_message_ids.items() if now - t < SENT_MESSAGE_ID_TTL}
     CH.sent_message_ids[str(message_id)] = now
 
-# Control, zero width and tag characters are dropped and spacing is collapsed, so a line Twitch trims or cleans still matches
+# Tabs and line breaks become spaces, because chat lines are a single line; nothing else in the text is changed
+def clean_outgoing_chat_text(text):
+    return re.sub(r"[\t\n\r\v\f\x1c-\x1f\x85\u2028\u2029]", " ", str(text or ""))
+
+# Whitespace-like controls become spaces first, then control, zero width and tag characters are dropped and spacing is collapsed, so a line Twitch trims or cleans still matches
 def normalize_chat_text(text):
-    cleaned = re.sub(r"[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]", "", str(text or ""))
+    spaced = " ".join(str(text or "").split())
+    cleaned = re.sub(r"[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]", "", spaced)
     return " ".join(cleaned.split())
 
 # The outgoing text is noted before the send (one entry per send), so self mode can recognise the echo even when it arrives before the message id is known
@@ -23048,7 +23053,8 @@ async def fetch_joke(blacklist):
 # Function to send chat message via Twitch API
 async def send_chat_message(message, for_source_only=True, reply_parent_message_id=None):
     global CLIENT_ID, TWITCH_OAUTH_API_TOKEN, TWITCH_OAUTH_API_CLIENT_ID
-    if not message:
+    message = clean_outgoing_chat_text(message)
+    if not message.strip():
         return False
     # Messages over the limit are sent in parts instead of being dropped; only the first part is a threaded reply
     if len(message) > MAX_CHAT_MESSAGE_LENGTH:
