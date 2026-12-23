@@ -9203,7 +9203,10 @@ class TwitchBot(commands.AutoBot):
                             }))
                         await send_chat_message(f"@{ctx.author.name} overlay lengths set to {focus}m work, {break_time}m break, {cycles} cycles.")
                     elif action.isdigit():
-                        mins = int(action)
+                        mins = int(action) if len(action) <= 9 else 0
+                        if not (1 <= mins <= TIMER_MAX_MINUTES):
+                            await send_chat_message(f"@{ctx.author.name} timers can be 1 minute to {TIMER_MAX_MINUTES // 60} hours ({TIMER_MAX_MINUTES} minutes).")
+                            return
                         phase = rest if rest in ['focus', 'micro', 'recharge', 'break'] else 'focus'
                         if phase == 'break':
                             phase = 'micro'
@@ -10468,8 +10471,8 @@ class TwitchBot(commands.AutoBot):
                     break_minutes = parsed['break']
                     total_cycles = parsed['cycles']
                     label = parsed['label']
-                    if not (1 <= work_minutes <= 600):
-                        await send_chat_message(f"@{user_name}, minutes must be 1-600.")
+                    if not (1 <= work_minutes <= TIMER_MAX_MINUTES):
+                        await send_chat_message(f"@{user_name}, timers can be 1 minute to {TIMER_MAX_MINUTES // 60} hours ({TIMER_MAX_MINUTES} minutes).")
                         return
                     if mode == 'pomo':
                         if not (0 <= break_minutes <= 120):
@@ -14222,6 +14225,19 @@ def emit_completion_messages_and_events(user_id, user_name, task_id, task_title,
     else:
         return f"task \"{task_title}\" done! Nice work."
 
+TIMER_MAX_MINUTES = 720
+TRACKED_GAME_MAX_SECONDS = 1000 * 3600
+
+# Function to turn 90, 90m, 2h or 1h30m into minutes, or None if it can't be read
+def parse_timer_minutes(token):
+    raw = (token or '').strip().lower()
+    if raw.isdigit() and len(raw) <= 9:
+        return int(raw)
+    m = re.fullmatch(r"(?:(\d{1,9})h)?(?:(\d{1,9})m)?", raw)
+    if m and (m.group(1) or m.group(2)):
+        return int(m.group(1) or 0) * 60 + int(m.group(2) or 0)
+    return None
+
 # Function to parse the timing token of a !personaltimer command
 def parse_pomo_spec(spec):
     spec = (spec or '').strip()
@@ -14238,11 +14254,8 @@ def parse_pomo_spec(spec):
         except ValueError:
             return None
         return (work, brk, cycles)
-    if not spec.isdigit():
-        return None
-    try:
-        work = int(spec)
-    except ValueError:
+    work = parse_timer_minutes(spec)
+    if work is None:
         return None
     return (work, 0, 1)
 
@@ -14252,26 +14265,32 @@ def parse_timer_start_args(arg):
     if not arg:
         return None
     focus_patterns = (
-        r'^(\d+)\s+"([^"]*)"\s+focus\s*$',
-        r"^(\d+)\s+'([^']*)'\s+focus\s*$",
-        r'^(\d+)\s+focus\s+"([^"]*)"\s*$',
-        r"^(\d+)\s+focus\s+'([^']*)'\s*$",
+        r'^(\w+)\s+"([^"]*)"\s+focus\s*$',
+        r"^(\w+)\s+'([^']*)'\s+focus\s*$",
+        r'^(\w+)\s+focus\s+"([^"]*)"\s*$',
+        r"^(\w+)\s+focus\s+'([^']*)'\s*$",
     )
     for pattern in focus_patterns:
         m = re.match(pattern, arg, re.IGNORECASE)
         if m:
+            minutes = parse_timer_minutes(m.group(1))
+            if minutes is None:
+                return None
             return {
                 'mode': 'focus',
-                'work': int(m.group(1)),
+                'work': minutes,
                 'break': 0,
                 'cycles': 1,
                 'label': (m.group(2) or '').strip()[:255],
             }
-    m = re.match(r'^(\d+)\s+focus\s*$', arg, re.IGNORECASE)
+    m = re.match(r'^(\w+)\s+focus\s*$', arg, re.IGNORECASE)
     if m:
+        minutes = parse_timer_minutes(m.group(1))
+        if minutes is None:
+            return None
         return {
             'mode': 'focus',
-            'work': int(m.group(1)),
+            'work': minutes,
             'break': 0,
             'cycles': 1,
             'label': '',
@@ -19706,24 +19725,30 @@ def tracked_game_parse_duration(text):
     raw = str(text).strip().lower().replace(" ", "")
     if not raw:
         return None
-    clock = re.fullmatch(r"(\d+):(\d{1,2})", raw)
+    clock = re.fullmatch(r"(\d{1,6}):(\d{1,2})", raw)
     if clock:
         return int(clock.group(1)) * 3600 + int(clock.group(2)) * 60
-    hm = re.fullmatch(r"(?:(\d+)h(?:ours?)?)?(?:(\d+)m(?:in(?:utes?)?)?)?", raw)
+    hm = re.fullmatch(r"(?:(\d{1,6})h(?:ours?)?)?(?:(\d{1,6})m(?:in(?:utes?)?)?)?", raw)
     if hm and (hm.group(1) or hm.group(2)):
         hours = int(hm.group(1) or 0)
         minutes = int(hm.group(2) or 0)
         return hours * 3600 + minutes * 60
     return None
 
+def tracked_game_parse_duration_capped(text):
+    seconds = tracked_game_parse_duration(text)
+    if seconds is None or seconds > TRACKED_GAME_MAX_SECONDS:
+        return None
+    return seconds
+
 def tracked_game_peel_duration(tokens):
     if not tokens:
         return tokens, None
-    parsed = tracked_game_parse_duration(tokens[-1])
+    parsed = tracked_game_parse_duration_capped(tokens[-1])
     if parsed is not None:
         return tokens[:-1], parsed
     if len(tokens) >= 2:
-        parsed = tracked_game_parse_duration(tokens[-2] + tokens[-1])
+        parsed = tracked_game_parse_duration_capped(tokens[-2] + tokens[-1])
         if parsed is not None:
             return tokens[:-2], parsed
     return tokens, None
