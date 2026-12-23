@@ -13,6 +13,22 @@ if (!isset($_SESSION['access_token'])) {
     exit();
 }
 define('BOTS_REQUIRE_AUTH_AJAX_INCLUDED', true);
+// A POST may add or remove files. When it used the storage include the figure is rebuilt after the response; any other POST just marks it old.
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
+    $betaStorageUser = preg_replace('/[^A-Za-z0-9_-]/', '', (string) ($_SESSION['username'] ?? ''));
+    if ($betaStorageUser !== '') {
+        register_shutdown_function(function () use ($betaStorageUser) {
+            require_once __DIR__ . '/_storage_walk.php';
+            if (!empty($GLOBALS['beta_storage_rebuild'])) {
+                if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
+                beta_storage_refresh($betaStorageUser);
+            } else {
+                $file = beta_storage_cache_file($betaStorageUser);
+                if (is_file($file)) @touch($file, 1);
+            }
+        });
+    }
+}
 
 // Twitch answered 401 for this user's token: the sign-in has expired, so end
 // it the same way as a missing session (the page's guard sends them to sign in).

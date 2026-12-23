@@ -811,7 +811,7 @@ case 'ad_save':
     beta_md_ok('Ad notice settings saved.');
 case 'sound_upload':
     require_once '/var/www/dashboard/includes/upload_helpers.php';
-    include '/var/www/dashboard/includes/storage_used.php';
+    $storageFresh = true; include dirname(__DIR__) . '/_storage.php';
     $dir = beta_md_sound_dir($username);
     $f = $_FILES['file'] ?? null;
     if (count($_FILES) !== 1 || !is_array($f) || is_array($f['name'] ?? null)) beta_md_fail('Send one MP3 file per upload.');

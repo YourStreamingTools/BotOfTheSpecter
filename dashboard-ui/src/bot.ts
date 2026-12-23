@@ -24,7 +24,7 @@ export type Limit = { requests_remaining: number | null; requests_limit: number;
 export type Limits = Record<'shazam' | 'exchangerate' | 'weather', Limit>
 export type Service = { status: string; message?: string; latency_ms?: number; pid?: number; pid_running?: boolean }
 
-export async function get<T>(url: string, timeoutMs = 12000): Promise<T> {
+async function getOnce<T>(url: string, timeoutMs: number): Promise<T> {
   const ctrl = new AbortController()
   const t = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
@@ -32,6 +32,24 @@ export async function get<T>(url: string, timeoutMs = 12000): Promise<T> {
     if (!r.ok && r.status !== 200) throw new Error(`http_${r.status}`)
     return (await r.json()) as T
   } finally { clearTimeout(t) }
+}
+
+// A GET that waits up to 30s, tries once more if it timed out or the network dropped, and fails with plain words.
+export async function get<T>(url: string, timeoutMs = 30000): Promise<T> {
+  const timedOut = (e: unknown) => e instanceof DOMException && e.name === 'AbortError'
+  const dropped = (e: unknown) => e instanceof TypeError
+  try {
+    return await getOnce<T>(url, timeoutMs)
+  } catch (e) {
+    if (!timedOut(e) && !dropped(e)) throw e
+    try {
+      return await getOnce<T>(url, timeoutMs)
+    } catch (e2) {
+      if (timedOut(e2)) throw new Error('The server took too long to answer. Please try again.')
+      if (dropped(e2)) throw new Error('Could not reach the server. Check your connection and try again.')
+      throw e2
+    }
+  }
 }
 
 export async function post<T>(url: string, body: Record<string, string>, timeoutMs = 15000): Promise<T> {

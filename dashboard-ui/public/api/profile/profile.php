@@ -134,7 +134,7 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
             }
         }
 
-        include '/var/www/dashboard/includes/storage_used.php';
+        include dirname(__DIR__) . '/_storage.php';
         $storageUsedFormatted = formatBytes($current_storage_used ?? 0);
         $storageMaxFormatted = formatBytes($max_storage_size ?? 0);
         $storagePercent = isset($storage_percentage) ? max(0, min(100, round($storage_percentage, 2))) : 0;

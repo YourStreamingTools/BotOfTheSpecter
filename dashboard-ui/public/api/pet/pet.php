@@ -16,9 +16,7 @@ session_write_close();
 // Storage scan is the heavy work; paint the bar skeleton first, then fetch.
 if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
     header('Content-Type: application/json');
-    include '/var/www/dashboard/includes/storage_used.php';
-    $petMediaDir = rtrim($media_path, '/\\') . '/pet';
-    ensureDirectoryWritable($petMediaDir);
+    include dirname(__DIR__) . '/_storage.php';
     echo json_encode([
         'success' => true,
         'storage_used' => (int) $current_storage_used,
@@ -28,7 +26,7 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
     exit();
 }
 
-include '/var/www/dashboard/includes/file_paths.php';
+include dirname(__DIR__) . '/_paths.php';
 require_once '/var/www/dashboard/includes/upload_helpers.php';
 require_once '/var/www/dashboard/includes/pet_templates.php';
 
@@ -1195,7 +1193,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['pet_action'])) {
     }
 
     if ($action === 'upload_animation') {
-        include '/var/www/dashboard/includes/storage_used.php';
+        $storageFresh = true; include dirname(__DIR__) . '/_storage.php';
         $animName = pet_sanitize_anim_name($_POST['name'] ?? '');
         if ($animName === '' || !in_array($animName, $petAnimNameList, true)) {
             pet_json_exit(['success' => false, 'error' => t('pet_upload_error_invalid')]);

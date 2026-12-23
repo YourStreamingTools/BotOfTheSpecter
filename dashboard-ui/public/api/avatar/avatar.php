@@ -16,7 +16,7 @@ session_write_close();
 // Storage scan is the heavy work; paint the bar skeleton first, then fetch.
 if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
     header('Content-Type: application/json');
-    include '/var/www/dashboard/includes/storage_used.php';
+    include dirname(__DIR__) . '/_storage.php';
     echo json_encode([
         'success' => true,
         'storage_used' => (int) $current_storage_used,
@@ -26,7 +26,7 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
     exit();
 }
 
-include '/var/www/dashboard/includes/file_paths.php';
+include dirname(__DIR__) . '/_paths.php';
 require_once '/var/www/dashboard/includes/upload_helpers.php';
 
 
@@ -151,7 +151,7 @@ $av['weather_intensity'] = max(1, min(10, (int) ($av['weather_intensity'] ?? 5))
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['avatar_upload'])) {
     while (ob_get_level()) { ob_end_clean(); }
     header('Content-Type: application/json');
-    include '/var/www/dashboard/includes/storage_used.php';
+    $storageFresh = true; include dirname(__DIR__) . '/_storage.php';
     $slot = $_POST['slot'] ?? '';
     if (!isset($avatarUploadSlots[$slot])) {
         echo json_encode(['success' => false, 'error' => 'invalid_slot']);

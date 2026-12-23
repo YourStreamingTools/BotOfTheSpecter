@@ -36,7 +36,6 @@ include '/var/www/dashboard/includes/userdata.php';
 include '/var/www/dashboard/includes/bot_control.php';
 include "/var/www/dashboard/includes/mod_access.php";
 include '/var/www/dashboard/includes/user_db.php';
-include '/var/www/dashboard/includes/storage_used.php';
 session_write_close();
 
 // Discard any BOM/whitespace output from included files

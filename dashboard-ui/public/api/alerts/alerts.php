@@ -435,38 +435,10 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
             }
             $r->free();
         }
-        require_once '/var/www/dashboard/includes/file_paths.php';
         $channelPointRewards = [];
         if ($rewardStmt = $db->query("SELECT reward_id, reward_title, reward_cost FROM channel_point_rewards ORDER BY CONVERT(reward_cost, UNSIGNED) ASC")) {
             $channelPointRewards = $rewardStmt->fetch_all(MYSQLI_ASSOC);
             $rewardStmt->free();
-        }
-        $libraryImageExts = ['png', 'jpg', 'jpeg', 'gif', 'webm'];
-        $librarySoundExts = ['mp3'];
-        $libraryImages = [];
-        $librarySounds = [];
-        if (isset($media_path) && is_string($media_path) && $media_path !== '' && is_dir($media_path)) {
-            // Media library folders are one level deep (managed on media.php); nested files are listed as "folder/file.ext".
-            $libraryEntries = [];
-            foreach (scandir($media_path) as $entry) {
-                if ($entry === '.' || $entry === '..') continue;
-                $full = $media_path . '/' . $entry;
-                if (is_file($full)) {
-                    $libraryEntries[] = $entry;
-                } elseif (is_dir($full)) {
-                    foreach (scandir($full) as $sub) {
-                        if ($sub === '.' || $sub === '..') continue;
-                        if (is_file($full . '/' . $sub)) $libraryEntries[] = $entry . '/' . $sub;
-                    }
-                }
-            }
-            foreach ($libraryEntries as $f) {
-                $ext = strtolower(pathinfo($f, PATHINFO_EXTENSION));
-                if (in_array($ext, $libraryImageExts, true)) $libraryImages[] = $f;
-                elseif (in_array($ext, $librarySoundExts, true)) $librarySounds[] = $f;
-            }
-            sort($libraryImages, SORT_STRING | SORT_FLAG_CASE);
-            sort($librarySounds, SORT_STRING | SORT_FLAG_CASE);
         }
         // Live tests play a sound and video the streamer has mapped, the same files the bot sends.
         $testMedia = ['sound' => null, 'video' => null];
@@ -495,8 +467,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
             'success' => true,
             'alerts' => empty($allAlerts) ? new stdClass() : $allAlerts,
             'categoryRandomize' => empty($categoryRandomize) ? new stdClass() : $categoryRandomize,
-            'libraryImages' => $libraryImages,
-            'librarySounds' => $librarySounds,
             'channelPointRewards' => array_values($channelPointRewards),
             'testMedia' => $testMedia,
             'testTtsVoice' => $testTtsVoice,
@@ -518,6 +488,53 @@ date_default_timezone_set($timezone);
 
 // How many Specter Alerts pages are connected on this channel's key. More than one
 // means a stray OBS source (other scene, hidden source, browser tab) is also rendering.
+// The media library is listed on its own so a slow object mount never holds up the variants.
+if (($_GET['ajax_action'] ?? '') === 'library') {
+    header('Content-Type: application/json');
+    $libraryImageExts = ['png', 'jpg', 'jpeg', 'gif', 'webm'];
+    $librarySoundExts = ['mp3'];
+    $libraryImages = [];
+    $librarySounds = [];
+    $libraryRoot = '/var/www/media/' . $username;
+    // The first listing of a folder on the object mount can take seconds, so a one-minute copy is kept per channel.
+    $libraryCache = '/var/www/cache/alerts_library/' . preg_replace('/[^A-Za-z0-9_-]/', '', (string) $username) . '.json';
+    if (empty($_GET['fresh']) && is_file($libraryCache) && time() - (int) @filemtime($libraryCache) < 60) {
+        $cached = json_decode((string) @file_get_contents($libraryCache), true);
+        if (is_array($cached) && isset($cached['libraryImages'], $cached['librarySounds'])) {
+            echo json_encode(['success' => true, 'libraryImages' => $cached['libraryImages'], 'librarySounds' => $cached['librarySounds']]);
+            exit();
+        }
+    }
+    // Media library folders are one level deep (managed on media.php); nested files are listed as "folder/file.ext".
+    // Names with a media extension are files without a stat on the mount; only other names are checked as folders.
+    $libraryKnown = array_merge($libraryImageExts, $librarySoundExts);
+    $libraryEntries = [];
+    $libraryList = @scandir($libraryRoot);
+    foreach ($libraryList ?: [] as $entry) {
+        if ($entry === '.' || $entry === '..') continue;
+        if (in_array(strtolower(pathinfo($entry, PATHINFO_EXTENSION)), $libraryKnown, true)) {
+            $libraryEntries[] = $entry;
+        } elseif (is_dir($libraryRoot . '/' . $entry)) {
+            foreach (@scandir($libraryRoot . '/' . $entry) ?: [] as $sub) {
+                if ($sub === '.' || $sub === '..') continue;
+                if (in_array(strtolower(pathinfo($sub, PATHINFO_EXTENSION)), $libraryKnown, true)) $libraryEntries[] = $entry . '/' . $sub;
+            }
+        }
+    }
+    foreach ($libraryEntries as $f) {
+        $ext = strtolower(pathinfo($f, PATHINFO_EXTENSION));
+        if (in_array($ext, $libraryImageExts, true)) $libraryImages[] = $f;
+        elseif (in_array($ext, $librarySoundExts, true)) $librarySounds[] = $f;
+    }
+    sort($libraryImages, SORT_STRING | SORT_FLAG_CASE);
+    sort($librarySounds, SORT_STRING | SORT_FLAG_CASE);
+    $libraryOut = ['libraryImages' => $libraryImages, 'librarySounds' => $librarySounds];
+    if (!is_dir(dirname($libraryCache))) @mkdir(dirname($libraryCache), 0755, true);
+    @file_put_contents($libraryCache, json_encode($libraryOut), LOCK_EX);
+    echo json_encode(['success' => true] + $libraryOut);
+    exit();
+}
+
 if (($_GET['ajax_action'] ?? '') === 'overlay_instances') {
     header('Content-Type: application/json');
     include_once '/var/www/config/admin_actions.php';
@@ -771,7 +788,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_SERVER['HTTP_X_REQUESTED_W
     }
     if ($action === 'upload_alert_media') {
         require_once '/var/www/dashboard/includes/upload_helpers.php';
-        include '/var/www/dashboard/includes/storage_used.php';
+        $storageFresh = true; include dirname(__DIR__) . '/_storage.php';
         if (!isset($_FILES['media_file'])) {
             echo json_encode(['success' => false, 'message' => 'No file uploaded.']);
             exit;
@@ -814,7 +831,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_SERVER['HTTP_X_REQUESTED_W
     }
     if ($action === 'generate_alert_sound') {
         require_once '/var/www/dashboard/includes/upload_helpers.php';
-        include '/var/www/dashboard/includes/storage_used.php';
+        $storageFresh = true; include dirname(__DIR__) . '/_storage.php';
         $prompt = trim(preg_replace('/\s+/u', ' ', (string) ($_POST['prompt'] ?? '')));
         if ($prompt === '' || mb_strlen($prompt) > $soundGenPromptMax) {
             echo json_encode(['success' => false, 'message' => t('alerts_make_sound_err_prompt', ['count' => $soundGenPromptMax])]);

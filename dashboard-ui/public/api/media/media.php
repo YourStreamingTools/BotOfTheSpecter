@@ -84,7 +84,7 @@ if ((isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list')
     || (($_GET['action'] ?? '') === 'list_media_files')) {
     header('Content-Type: application/json; charset=utf-8');
     try {
-        include '/var/www/dashboard/includes/storage_used.php';
+        include dirname(__DIR__) . '/_storage.php';
         echo json_encode(beta_media_list(media_build_list_payload(
             $db,
             $media_path,
@@ -248,7 +248,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
     if (isset($_FILES["filesToUpload"])) {
-        include '/var/www/dashboard/includes/storage_used.php';
+        $storageFresh = true; include dirname(__DIR__) . '/_storage.php';
         $remaining_storage = $max_storage_size - $current_storage_used;
         $uploadStatus = "";
         $uploadHadError = false;

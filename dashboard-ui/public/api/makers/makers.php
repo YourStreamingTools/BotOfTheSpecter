@@ -340,7 +340,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['maker_action'])) {
 
     // Upload image file(s) and attach them to a project
     if ($action === 'upload_image') {
-        include '/var/www/dashboard/includes/storage_used.php';
+        $storageFresh = true; include dirname(__DIR__) . '/_storage.php';
         $projectId = intval($_POST['project_id'] ?? 0);
         if ($projectId <= 0) { maker_json(['success' => false, 'error' => t('makers_err_invalid_project')]); }
         if (!isset($_FILES['imageFiles'])) { maker_json(['success' => false, 'error' => t('makers_err_no_files')]); }

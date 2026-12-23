@@ -16,7 +16,7 @@ import {
 const API = '/api/alerts/alerts.php'
 const NOTIFY = '/api/alerts/notify.php'
 type Reward = { reward_id: string; reward_title: string; reward_cost: number | string | null }
-type ListResp = { success: boolean; message?: string; alerts: Record<string, Alert>; categoryRandomize: Record<string, number | boolean>; libraryImages: string[]; librarySounds: string[]; channelPointRewards: Reward[]; testMedia: { sound?: string | null; video?: string | null }; testTtsVoice: Record<string, string | null> | null }
+type ListResp = { success: boolean; message?: string; alerts: Record<string, Alert>; categoryRandomize: Record<string, number | boolean>; channelPointRewards: Reward[]; testMedia: { sound?: string | null; video?: string | null }; testTtsVoice: Record<string, string | null> | null }
 type PageResp = { success: boolean; variantLimits: Record<string, number>; canvas: string; mediaBase: string; soundGen: { remaining: number; limit: number; active: { id: number; elapsed: number } | null; promptMax: number } }
 type StatusF = 'all' | 'on' | 'off'
 type Filter = { status: StatusF; group: 'all' | Group }
@@ -53,7 +53,7 @@ function loadFont(f: string) {
 export default function Alerts() {
   const [alerts, setAlerts] = useState<Record<string, Alert> | null>(null)
   const [rand, setRand] = useState<Record<string, boolean>>({})
-  const [lib, setLib] = useState<{ images: string[]; sounds: string[] }>({ images: [], sounds: [] })
+  const [lib, setLib] = useState<Lib>({ images: [], sounds: [], state: 'loading' })
   const [rewards, setRewards] = useState<Reward[]>([])
   const [testMedia, setTestMedia] = useState<ListResp['testMedia']>({})
   const [voice, setVoice] = useState<ListResp['testTtsVoice']>(null)
@@ -80,11 +80,19 @@ export default function Alerts() {
       if (!l.success) throw new Error(l.message || 'Could not load your alerts.')
       setAlerts(Array.isArray(l.alerts) ? {} : l.alerts)
       setRand(Object.fromEntries(Object.entries(l.categoryRandomize && !Array.isArray(l.categoryRandomize) ? l.categoryRandomize : {}).map(([k, v]) => [k, !!Number(v)])))
-      setLib({ images: l.libraryImages || [], sounds: l.librarySounds || [] })
       setRewards(l.channelPointRewards || []); setTestMedia(l.testMedia || {}); setVoice(l.testTtsVoice || null)
       if (p.success) setPage(p)
       setErr('')
+      loadLibrary()
     } catch (e) { setErr(e instanceof Error && e.message ? e.message : 'Could not load your alerts.') }
+  }
+  async function loadLibrary(fresh = false) {
+    setLib((l) => ({ ...l, state: 'loading' }))
+    try {
+      const r = await get<{ success: boolean; libraryImages: string[]; librarySounds: string[] }>(`${API}?ajax_action=library${fresh ? '&fresh=1' : ''}`)
+      if (!r.success) throw new Error()
+      setLib((l) => { const im = r.libraryImages || [], so = r.librarySounds || []; return { images: [...im, ...l.images.filter((x) => !im.includes(x))], sounds: [...so, ...l.sounds.filter((x) => !so.includes(x))], state: 'ready' } })
+    } catch { setLib((l) => ({ ...l, state: 'error' })) }
   }
   async function instances() {
     try { const r = await get<{ success: boolean; count: number }>(`${API}?ajax_action=overlay_instances`); setDupes(r.success && r.count > 1 ? r.count : 0) } catch { /* keep last */ }
@@ -237,7 +245,7 @@ export default function Alerts() {
           </div>
         )}
         {alerts && filtered && hits.length > 0 && <p className="muted small tm-count" aria-live="polite">Showing {hits.length} of {all.length}</p>}
-        {err && <div className="notice notice-err"><i className="fas fa-triangle-exclamation" /> <span>{err}</span></div>}
+        {err && <div className="notice notice-err"><i className="fas fa-triangle-exclamation" /> <span>{err}</span> <button type="button" className="btn btn-quiet" onClick={() => { setErr(''); load() }}><i className="fas fa-rotate" /> Try again</button></div>}
         {!alerts && !err && <div className="cmd-list">{[0, 1, 2].map((i) => <div key={i} className="cmd-row"><span className="skel skel-line" /></div>)}</div>}
         {alerts && filtered && !hits.length && <div className="media-empty tm-empty"><p className="muted">No variants match these filters.</p><button type="button" className="btn btn-quiet" onClick={() => { setQ(''); filt({ status: 'all', group: 'all' }) }}>Clear filters</button></div>}
         {alerts && (!filtered || hits.length > 0) && CATS.map((c) => {
@@ -268,7 +276,7 @@ export default function Alerts() {
           )
         })}
       </section>
-        {editing && page ? <Editor key={editing.id} a={editing} page={page} lib={lib} setLib={setLib} rewards={rewards} testMedia={testMedia} voice={voice}
+        {editing && page ? <Editor key={editing.id} a={editing} page={page} lib={lib} setLib={setLib} reloadLibrary={() => loadLibrary(true)} rewards={rewards} testMedia={testMedia} voice={voice}
           post={post} onSaved={(p) => patch(editing.id, p)} onCanvas={(c) => setPage({ ...page, canvas: c })} obs={obsEl}
           job={job} pct={pct} soundDone={soundDone} onStartSound={(p, d) => startSound(p, d, editing.id)} apiRef={api} onState={setEd} onLive={(en) => setLiveEn({ id: editing.id, en })}
           onDeleted={() => { setAlerts((m) => { const n = { ...(m || {}) }; delete n[editing.id]; return n }); setEditId(null); setEd({ dirty: false, saving: false }); setToast({ kind: 'ok', text: 'Variant deleted.' }) }}
@@ -321,9 +329,9 @@ function Row({ a, prio, sel, onPick }: { a: Alert; prio?: boolean; sel: boolean;
 }
 
 type Post = <T extends { success: boolean; message?: string }>(b: Record<string, string>) => Promise<T>
-type Lib = { images: string[]; sounds: string[] }
+type Lib = { images: string[]; sounds: string[]; state?: 'loading' | 'ready' | 'error' }
 type EditorProps = {
-  a: Alert; page: PageResp; lib: Lib; setLib: (f: (l: Lib) => Lib) => void
+  a: Alert; page: PageResp; lib: Lib; setLib: (f: (l: Lib) => Lib) => void; reloadLibrary: () => void
   rewards: Reward[]; testMedia: ListResp['testMedia']; voice: ListResp['testTtsVoice']; post: Post; obs: ReactNode
   apiRef: React.MutableRefObject<{ save: () => Promise<boolean>; discard: () => void } | null>; onState: (s: { dirty: boolean; saving: boolean }) => void; onLive: (en: unknown) => void; onSaved: (p: Partial<Alert>) => void
   onCanvas: (c: string) => void; job: SoundJob | null; pct: number; soundDone: { alertId: number | null; file: string; n: number } | null; onStartSound: (p: string, d: string) => Promise<void>; onDeleted: () => void; toast: (t: Toast) => void
@@ -352,7 +360,7 @@ function Check({ label, v, onChange, hint }: { label: string; v: boolean; onChan
 }
 const asPos = (v: unknown) => v !== null && v !== undefined && v !== ''
 
-function Editor({ a, page, lib, setLib, rewards, testMedia, voice, post, obs, apiRef, onState, onLive, onSaved, onCanvas, job, pct, soundDone, onStartSound, onDeleted, toast }: EditorProps) {
+function Editor({ a, page, lib, setLib, reloadLibrary, rewards, testMedia, voice, post, obs, apiRef, onState, onLive, onSaved, onCanvas, job, pct, soundDone, onStartSound, onDeleted, toast }: EditorProps) {
   const cat = a.alert_category
   const isSimple = SIMPLE.includes(cat), isModule = MODULE.includes(cat), isAd = cat === 'ad_break', lock = FIXED.includes(cat)
   const init = (): Alert => ({
@@ -704,7 +712,7 @@ function Editor({ a, page, lib, setLib, rewards, testMedia, voice, post, obs, ap
         <div className="modal-acts"><button type="button" className="btn btn-ghost" data-autofocus onClick={() => setAsk(null)}>Keep editing</button><button type="button" className="btn btn-danger" onClick={() => { setS(init()); setDirty(false); setAsk(null); setMsg('') }}>Discard</button></div>
       </Modal>}
       {ask === 'delete' && <Delete a={a} post={post} onCancel={() => setAsk(null)} onDone={onDeleted} />}
-      {libMode && <Library mode={libMode} files={libMode === 'image' ? lib.images : lib.sounds} base={page.mediaBase} onClose={() => setLibMode(null)} onPick={(fl) => { set(libMode === 'image' ? { alert_image: fl } : { alert_sound: fl }); setLibMode(null) }} />}
+      {libMode && <Library mode={libMode} state={lib.state} onRetry={reloadLibrary} files={libMode === 'image' ? lib.images : lib.sounds} base={page.mediaBase} onClose={() => setLibMode(null)} onPick={(fl) => { set(libMode === 'image' ? { alert_image: fl } : { alert_sound: fl }); setLibMode(null) }} />}
       {makeOpen && <MakeSound gen={page.soundGen} job={job} pct={pct} onStart={onStartSound} onClose={() => setMakeOpen(false)} />}
     </>
   )
@@ -764,7 +772,7 @@ function Delete({ a, post, onCancel, onDone }: { a: Alert; post: Post; onCancel:
   )
 }
 
-function Library({ mode, files, base, onClose, onPick }: { mode: 'image' | 'sound'; files: string[]; base: string; onClose: () => void; onPick: (f: string) => void }) {
+function Library({ mode, files, state, onRetry, base, onClose, onPick }: { mode: 'image' | 'sound'; files: string[]; state?: 'loading' | 'ready' | 'error'; onRetry: () => void; base: string; onClose: () => void; onPick: (f: string) => void }) {
   const [q, setQ] = useState(''), [folder, setFolder] = useState('')
   const folderOf = (f: string) => (f.includes('/') ? f.slice(0, f.lastIndexOf('/')) : '')
   const counts: Record<string, number> = {}; let root = 0
@@ -777,7 +785,9 @@ function Library({ mode, files, base, onClose, onPick }: { mode: 'image' | 'soun
         {names.length > 0 && <div className="tm-trig"><Combobox label="Folder" searchable={false} value={folder} onChange={setFolder} options={[{ value: '', label: `All folders (${files.length})` }, ...(root ? [{ value: '/', label: `Not in a folder (${root})` }] : []), ...names.map((n) => ({ value: n, label: `${n} (${counts[n]})` }))]} /></div>}
         <label className="media-search tm-search"><i className="fa-solid fa-magnifying-glass" aria-hidden="true" /><input className="input" type="search" placeholder="Search files" aria-label="Search files" value={q} onChange={(e) => setQ(e.target.value)} /></label>
       </div>}
-      {!files.length ? <p className="muted media-empty">No files of this type in your library yet. Upload one in the editor or on the <a href="/media">Media</a> page.</p>
+      {!files.length && state === 'loading' ? <p className="muted media-empty"><i className="fas fa-spinner fa-spin" /> Loading your library</p>
+        : !files.length && state === 'error' ? <p className="muted media-empty">Your library could not load. <button type="button" className="btn btn-quiet" onClick={onRetry}><i className="fas fa-rotate" /> Try again</button></p>
+        : !files.length ? <p className="muted media-empty">No files of this type in your library yet. Upload one in the editor or on the <a href="/media">Media</a> page.</p>
         : !list.length ? <p className="muted media-empty">No files match your search in this folder.</p> : (
           <div className="al-lib">
             {list.map((fl) => { const url = base + fl.split('/').map(encodeURIComponent).join('/'); const d = folderOf(fl); return (

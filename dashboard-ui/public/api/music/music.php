@@ -206,7 +206,7 @@ function music_collect_lists($user_music_path = null, $public_user_music_path = 
 if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
     header('Content-Type: application/json');
     try {
-        include '/var/www/dashboard/includes/storage_used.php';
+        include dirname(__DIR__) . '/_storage.php';
         $prefs = music_load_preferences($db);
         $music_source = $prefs['music_source'];
         $music_playlist_filter = $prefs['music_playlist_filter'];
@@ -260,7 +260,7 @@ $music_autoplay = $prefs['music_autoplay'];
 // User-uploaded music handling
 $userMusicStatus = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && (isset($_FILES['userMusicFiles']) || isset($_POST['delete_user_music']) || isset($_POST['rename_user_music']))) {
-    include '/var/www/dashboard/includes/storage_used.php';
+    $storageFresh = true; include dirname(__DIR__) . '/_storage.php';
     require_once '/var/www/dashboard/includes/upload_helpers.php';
 }
 // Handle uploads
@@ -300,7 +300,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_FILES['userMusicFiles'])) {
             $userMusicStatus .= t('music_status_uploaded', [htmlspecialchars(basename($target))]) . "<br>";
             // Ensure a public copy/symlink exists under /var/www/usermusic/<username> so
             // overlays and external players can fetch the file via music.botspecter.com
-            if (isset($public_user_music_path)) {
+            if (isset($public_user_music_path) && ensureDirectoryWritable($public_user_music_path)) {
                 $publicTarget = $public_user_music_path . '/' . basename($target);
                 // Create or replace existing public entry
                 if (is_link($publicTarget) || is_file($publicTarget)) {
