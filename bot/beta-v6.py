@@ -4552,7 +4552,7 @@ class TwitchBot(commands.AutoBot):
                 except Exception as chat_relay_err:
                     CH.websocket_logger.error(f"[CHAT OVERLAY] CHAT_MESSAGE relay error: {chat_relay_err}")
                 # Command handling skips the bot. The overlay relay above still runs.
-                if message.chatter.id == str(BOT_ID):
+                if await is_own_chat_message(message):
                     return
                 _early_author = message.chatter.name if message.chatter else ""
                 _early_author_id = message.chatter.id if message.chatter else ""
@@ -16409,6 +16409,30 @@ async def cleanup_expired_shoutouts():
             CH.twitch_logger.error(f"Error in cleanup_expired_shoutouts: {e}")
             await sleep(60)
 
+# Message ids the bot sent in this channel, kept briefly so its own chat lines are not treated as viewer chat
+SENT_MESSAGE_ID_TTL = 120
+
+def remember_sent_message_id(message_id):
+    if not message_id:
+        return
+    now = time.monotonic()
+    CH.sent_message_ids = {mid: t for mid, t in CH.sent_message_ids.items() if now - t < SENT_MESSAGE_ID_TTL}
+    CH.sent_message_ids[str(message_id)] = now
+
+# True for a chat line the bot sent itself in any mode (Specter, custom bot or self); chat logging and the overlay still see it
+async def is_own_chat_message(message):
+    chatter_id = str(message.chatter.id) if message.chatter else ""
+    if chatter_id == str(BOT_ID) or str(message.id) in CH.sent_message_ids:
+        return True
+    if CH.CUSTOM_MODE and not CH.SELF_MODE:
+        creds = await get_current_custom_credentials()
+        return bool(creds and str(creds.get('bot_channel_id') or '') == chatter_id)
+    if CH.SELF_MODE and chatter_id == str(CH.CHANNEL_ID):
+        # The chat event can arrive before the send call returns its message id
+        await sleep(0.5)
+        return str(message.id) in CH.sent_message_ids
+    return False
+
 # Function to check if a user is already waiting in or being processed by the shoutout queue
 def is_shoutout_queued(user_id):
     if user_id is None:
@@ -23069,6 +23093,7 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
                     is_sent = msg_data.get("is_sent", False)
                     drop_reason = msg_data.get("drop_reason")
                     if is_sent:
+                        remember_sent_message_id(message_id)
                         CH.chat_logger.info(f"Successfully sent chat message: {message} (ID: {message_id})")
                         await track_chat_message()
                         _save_bot_reply_to_ai_history(message)
@@ -23456,6 +23481,7 @@ def init_channel_state(CH, HOST_CONFIG):
     CH._background_tasks = set()
     CH.shoutout_queue = Queue()
     CH.shoutout_queued_ids = set()
+    CH.sent_message_ids = {}
     CH.recent_shoutouts = {}
     CH.permitted_users = {}
     CH.song_request_permits = {}
