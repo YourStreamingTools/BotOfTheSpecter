@@ -4847,11 +4847,11 @@ class TwitchBot(commands.AutoBot):
                 # Check if the user is new or returning
                 await cursor.execute('SELECT * FROM seen_users WHERE username = %s', (messageAuthor,))
                 user_data = await cursor.fetchone()
-                if not user_data and is_bot_creator(messageAuthor):
+                if not user_data and is_bot_creator(messageAuthorID):
                     await cursor.execute('SELECT * FROM seen_users WHERE LOWER(username) = %s LIMIT 1', (messageAuthor.lower(),))
                     user_data = await cursor.fetchone()
                 # Hold the creator out of seen_users until the one-time hello is actually sent.
-                creator_first_visit = is_bot_creator(messageAuthor) and not user_data
+                creator_first_visit = is_bot_creator(messageAuthorID) and not user_data
                 if user_data:
                     has_welcome_message = user_data.get("welcome_message")
                     user_status_enabled = user_data.get("status", 'True') == 'True'
@@ -5048,7 +5048,7 @@ class TwitchBot(commands.AutoBot):
                 or getattr(message_chatter, 'moderator', False)
                 or getattr(message_chatter, 'broadcaster', False)
                 or (getattr(message_chatter, 'name', '') or "").lower() == (CH.CHANNEL_NAME or "").lower()
-                or (getattr(message_chatter, 'name', '') or "").lower() == (bot_owner or "").lower()
+                or is_bot_owner(message_chatter)
             ):
                 return False
             if messageAuthor and messageAuthor.lower() == CH.CHANNEL_NAME.lower():
@@ -5096,10 +5096,10 @@ class TwitchBot(commands.AutoBot):
                     is_mod, is_vip = await chat_roles(messageAuthorID, chatter)
                     await cursor.execute('SELECT * FROM seen_users WHERE username = %s', (messageAuthor,))
                     user_data = await cursor.fetchone()
-                    if not user_data and is_bot_creator(messageAuthor):
+                    if not user_data and is_bot_creator(messageAuthorID):
                         await cursor.execute('SELECT * FROM seen_users WHERE LOWER(username) = %s LIMIT 1', (messageAuthor.lower(),))
                         user_data = await cursor.fetchone()
-                    creator_first_visit = is_bot_creator(messageAuthor) and not user_data
+                    creator_first_visit = is_bot_creator(messageAuthorID) and not user_data
                     if user_data:
                         has_welcome_message = user_data.get("welcome_message")
                         user_status_enabled = user_data.get("status", 'True') == 'True'
@@ -5426,7 +5426,7 @@ class TwitchBot(commands.AutoBot):
             Path(HISTORY_DIR).mkdir(parents=True, exist_ok=True)
         except Exception as e:
             CH.api_logger.debug(f"Could not create history directory {HISTORY_DIR}: {e}")
-        premium_tier = await check_premium_feature(message_author_name)
+        premium_tier = await check_premium_feature(message_author_name, user_id)
         # Allow bot owner access even without premium subscription
         if premium_tier in (2000, 3000, 4000):
             # Chat-based behavior: read system instructions JSON if available and call the chat completions API
@@ -5538,7 +5538,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -5575,7 +5575,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -5616,7 +5616,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -5666,7 +5666,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -5723,7 +5723,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -5761,7 +5761,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -5801,7 +5801,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -5812,7 +5812,7 @@ class TwitchBot(commands.AutoBot):
                         add_usage('version', bucket_key, cooldown_bucket)
                         # Check premium feature status
                         message_user = ctx.author.name
-                        premium_tier = await check_premium_feature(message_user)
+                        premium_tier = await check_premium_feature(message_user, ctx.author.id)
                         uptime = time_right_now()- CH.bot_started
                         uptime_days = uptime.days
                         uptime_hours, remainder = divmod(uptime.seconds, 3600)
@@ -5833,7 +5833,7 @@ class TwitchBot(commands.AutoBot):
                         elif uptime_minutes > 1 or (uptime_days == 0 and uptime_hours == 0):
                             message += f"{uptime_minutes} minutes, "
                         # Add premium status information
-                        if message_user == bot_owner:
+                        if is_bot_owner(ctx.author):
                             premium_status = "Premium Features: Bot Owner Control"
                         elif premium_tier == 4000:
                             premium_status = "Premium Features: Beta User Access"
@@ -5871,7 +5871,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -5908,7 +5908,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if websocket is connected - weather data comes via websocket
                     # Weather is HTTP API; do not hard-block mid-reconnect
@@ -5966,7 +5966,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6063,7 +6063,7 @@ class TwitchBot(commands.AutoBot):
                 status = result.get("status")
                 permissions = result.get("permission")
                 cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                if status == "Disabled" and ctx.author.name != bot_owner:
+                if status == "Disabled" and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(permissions, ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -6193,7 +6193,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6237,7 +6237,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6281,7 +6281,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6380,7 +6380,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6431,7 +6431,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6479,7 +6479,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6516,7 +6516,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6559,7 +6559,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the required permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6597,7 +6597,7 @@ class TwitchBot(commands.AutoBot):
             status = result.get("status") if result else "Enabled"
             permissions = result.get("permission") if result else "mod"
             cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result) if result else (1, 0, "default")
-            if status == 'Disabled' and ctx.author.name != bot_owner:
+            if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                 return
             if not await command_permissions(permissions, ctx.author):
                 CH.chat_logger.info(f"[SR RESET] {ctx.author.name} tried to use srreset but lacked permissions.")
@@ -6634,7 +6634,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if await command_permissions(permissions, ctx.author):
                         bucket_key = await resolve_cooldown_bucket_key(cooldown_bucket, ctx.author)
@@ -6692,7 +6692,7 @@ class TwitchBot(commands.AutoBot):
                 status = result.get("status")
                 permissions = result.get("permission")
                 cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                if status == 'Disabled' and ctx.author.name != bot_owner:
+                if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(permissions, ctx.author):
                     CH.chat_logger.info(f"[WARN] {ctx.author.name} tried to use warn but lacked permissions.")
@@ -6775,7 +6775,7 @@ class TwitchBot(commands.AutoBot):
                 status = result.get("status")
                 permissions = result.get("permission")
                 cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                if status == 'Disabled' and ctx.author.name != bot_owner:
+                if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(permissions, ctx.author):
                     CH.chat_logger.info(f"[BIRTHDAY] {ctx.author.name} tried to use addbirthday but lacked permissions.")
@@ -6834,7 +6834,7 @@ class TwitchBot(commands.AutoBot):
                 status = result.get("status")
                 permissions = result.get("permission")
                 cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                if status == 'Disabled' and ctx.author.name != bot_owner:
+                if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(permissions, ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -6889,7 +6889,7 @@ class TwitchBot(commands.AutoBot):
                 status = result.get("status")
                 permissions = result.get("permission")
                 cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                if status == 'Disabled' and ctx.author.name != bot_owner:
+                if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(permissions, ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -6934,7 +6934,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the required permissions
                     if await command_permissions(permissions, ctx.author):
@@ -6976,7 +6976,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Verify user permissions
                     if await command_permissions(permissions, ctx.author):
@@ -7033,7 +7033,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -7091,7 +7091,7 @@ class TwitchBot(commands.AutoBot):
                     return
                 # Check if premium is available for Shazam failover
                 message_user = ctx.author.name
-                premium_tier = await check_premium_feature(message_user)
+                premium_tier = await check_premium_feature(message_user, ctx.author.id)
                 if premium_tier in (1000, 2000, 3000, 4000):
                     # Premium feature access granted - use Shazam as failover
                     await send_chat_message("Please stand by, checking what song is currently playing...")
@@ -7127,7 +7127,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         await send_chat_message(f"Requesting songs is currently disabled.")
                         return
                 # Verify user permissions
@@ -7146,7 +7146,7 @@ class TwitchBot(commands.AutoBot):
                 return
             headers = {"Authorization": f"Bearer {access_token}"}
             author_name = (ctx.author.name or "").lower()
-            is_broadcaster = author_name in ((CH.CHANNEL_NAME or "").lower(), (bot_owner or "").lower())
+            is_broadcaster = author_name == (CH.CHANNEL_NAME or "").lower() or is_bot_owner(ctx.author)
             # A song permit lets one request skip every song request limit; mods also skip the per-viewer limit
             permit_bypass = has_song_permit(CH.song_request_permits, ctx.author.name)
             skip_viewer_limit = is_broadcaster or permit_bypass or bool(getattr(ctx.author, "moderator", False))
@@ -7358,7 +7358,7 @@ class TwitchBot(commands.AutoBot):
                     return
             # Per-stream request cap; broadcaster, owner, mods and permit holders skip it
             stream_cap = int(settings.get("per_viewer_stream_limit") or 0)
-            if stream_cap > 0 and not permit_bypass and not is_song_limit_exempt(ctx.author, CH.CHANNEL_NAME, bot_owner) and not ctx.author.moderator:
+            if stream_cap > 0 and not permit_bypass and not is_song_limit_exempt(ctx.author, CH.CHANNEL_NAME, ctx.author.name if is_bot_owner(ctx.author) else None) and not ctx.author.moderator:
                 stream_count = await get_stream_request_count(connection, str(ctx.author.id), ctx.author.name)
                 if stream_count >= stream_cap:
                     await send_chat_message(stream_cap_message(ctx.author.name, stream_cap))
@@ -7412,7 +7412,7 @@ class TwitchBot(commands.AutoBot):
                 await cursor.execute("SELECT status, permission, cooldown_rate, cooldown_time, cooldown_bucket FROM builtin_commands WHERE command=%s", ("removesong",))
                 result = await cursor.fetchone()
                 if result:
-                    if result.get("status") == 'Disabled' and ctx.author.name != bot_owner:
+                    if result.get("status") == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         await send_chat_message("Removing songs is currently disabled.")
                         return
                     permissions = result.get("permission")
@@ -7462,7 +7462,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         await send_chat_message(f"Skipping songs is currently disabled.")
                         return
                 # Requester is stored on song_request_analytics (in_queue=1). Memory is only a cache.
@@ -7556,7 +7556,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         await send_chat_message(f"Sorry, checking the song queue is currently disabled.")
                         return
                 # Verify user permissions
@@ -7659,7 +7659,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -7734,7 +7734,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -7809,7 +7809,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -7884,7 +7884,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -7946,7 +7946,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -8004,7 +8004,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -8069,7 +8069,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -8151,7 +8151,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         CH.chat_logger.info(f"{ctx.author.name} tried to use the lurk command but lacked permissions.")
@@ -8217,7 +8217,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         CH.chat_logger.info(f"{ctx.author.name} tried to use the lurking command but lacked permissions.")
@@ -8273,7 +8273,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         CH.chat_logger.info(f"{ctx.author.name} tried to use the lurklead command but lacked permissions.")
@@ -8336,7 +8336,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -8405,7 +8405,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         CH.chat_logger.info(f"{ctx.author.name} tried to use the userslurking command but lacked permissions.")
@@ -8445,7 +8445,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -8506,7 +8506,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -8556,7 +8556,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -8637,7 +8637,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -8709,7 +8709,7 @@ class TwitchBot(commands.AutoBot):
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "wordreplaceoff")
-                if settings["status"] == 'Disabled' and ctx.author.name != bot_owner:
+                if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(settings["permission"], ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -8740,7 +8740,7 @@ class TwitchBot(commands.AutoBot):
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "wordreplaceon")
-                if settings["status"] == 'Disabled' and ctx.author.name != bot_owner:
+                if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(settings["permission"], ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -8779,7 +8779,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -8833,7 +8833,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -8877,7 +8877,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message(f"You do not have the required permissions to use this command.")
@@ -8947,7 +8947,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message(f"You do not have the required permissions to use this command.")
@@ -8995,7 +8995,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9053,7 +9053,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9091,7 +9091,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9128,7 +9128,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9253,7 +9253,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 if not await command_permissions(permissions, ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -9465,7 +9465,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9541,7 +9541,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9684,7 +9684,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9741,7 +9741,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9809,7 +9809,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9876,7 +9876,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -9928,7 +9928,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10085,7 +10085,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10154,7 +10154,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10228,7 +10228,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10282,7 +10282,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10368,7 +10368,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10430,7 +10430,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10530,7 +10530,7 @@ class TwitchBot(commands.AutoBot):
                 status = result.get("status") if result else "Enabled"
                 permissions = (result or {}).get("permission") or "everyone"
                 cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                if status == 'Disabled' and ctx.author.name != bot_owner:
+                if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(permissions, ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -10566,7 +10566,7 @@ class TwitchBot(commands.AutoBot):
                 status = result.get("status") if result else "Enabled"
                 permissions = (result or {}).get("permission") or "everyone"
                 cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                if status == 'Disabled' and ctx.author.name != bot_owner:
+                if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(permissions, ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -10606,7 +10606,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -10672,7 +10672,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10764,7 +10764,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10849,7 +10849,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -10895,7 +10895,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -10998,7 +10998,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -11093,7 +11093,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -11148,7 +11148,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the required permissions for this command
                     if not await command_permissions(permissions, ctx.author):
@@ -11230,7 +11230,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the required permissions for this command
                     if not await command_permissions(permissions, ctx.author):
@@ -11304,7 +11304,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the required permissions for this command
                     if not await command_permissions(permissions, ctx.author):
@@ -11353,7 +11353,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the required permissions for this command
                     if not await command_permissions(permissions, ctx.author):
@@ -11401,7 +11401,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the required permissions for this command
                     if not await command_permissions(permissions, ctx.author):
@@ -11462,7 +11462,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the required permissions for this command
                     if not await command_permissions(permissions, ctx.author):
@@ -11525,7 +11525,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -11607,7 +11607,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -11680,7 +11680,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -11746,7 +11746,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -11798,7 +11798,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -11928,7 +11928,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -11975,7 +11975,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -12069,7 +12069,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -12128,7 +12128,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -12185,7 +12185,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Verify user permissions
                     if not await command_permissions(permissions, ctx.author):
@@ -12234,7 +12234,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -12267,7 +12267,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -12321,7 +12321,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 if not await command_permissions(permissions, ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -12360,7 +12360,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 # Verify user permissions
                 if not await command_permissions(permissions, ctx.author):
@@ -12434,7 +12434,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                 if not await command_permissions(permissions, ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -12476,7 +12476,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -12553,7 +12553,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -12593,7 +12593,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -12691,7 +12691,7 @@ class TwitchBot(commands.AutoBot):
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "createraffle")
-                if settings["status"] == 'Disabled' and ctx.author.name != bot_owner:
+                if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(settings["permission"], ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -12736,7 +12736,7 @@ class TwitchBot(commands.AutoBot):
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "startraffle")
-                if settings["status"] == 'Disabled' and ctx.author.name != bot_owner:
+                if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(settings["permission"], ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -12779,7 +12779,7 @@ class TwitchBot(commands.AutoBot):
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "joinraffle")
-                if settings["status"] == 'Disabled' and ctx.author.name != bot_owner:
+                if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(settings["permission"], ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -12868,7 +12868,7 @@ class TwitchBot(commands.AutoBot):
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "leaveraffle")
-                if settings["status"] == 'Disabled' and ctx.author.name != bot_owner:
+                if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(settings["permission"], ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -12905,7 +12905,7 @@ class TwitchBot(commands.AutoBot):
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "stopraffle")
-                if settings["status"] == 'Disabled' and ctx.author.name != bot_owner:
+                if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(settings["permission"], ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -12942,7 +12942,7 @@ class TwitchBot(commands.AutoBot):
         try:
             async with connection.cursor(DictCursor) as cursor:
                 settings = await load_builtin_command_settings(cursor, "drawraffle")
-                if settings["status"] == 'Disabled' and ctx.author.name != bot_owner:
+                if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                     return
                 if not await command_permissions(settings["permission"], ctx.author):
                     await send_chat_message("You do not have the required permissions to use this command.")
@@ -13035,7 +13035,7 @@ class TwitchBot(commands.AutoBot):
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
                     # If the command is disabled, stop execution
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     # Check if the user has the correct permissions
                     if await command_permissions(permissions, ctx.author):
@@ -13082,7 +13082,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -13129,7 +13129,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -13170,7 +13170,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -13211,7 +13211,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -13252,7 +13252,7 @@ class TwitchBot(commands.AutoBot):
                     status = result.get("status")
                     permissions = result.get("permission")
                     cooldown_rate, cooldown_time, cooldown_bucket = parse_builtin_cooldown_row(result)
-                    if status == 'Disabled' and ctx.author.name != bot_owner:
+                    if status == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
                         return
                     if not await command_permissions(permissions, ctx.author):
                         await send_chat_message("You do not have the required permissions to use this command.")
@@ -13373,10 +13373,17 @@ async def save_birthday(cursor, user_id, user_name, day, month, added_by):
     )
 
 # The bot creator is not in this channel's seen_users until the one-time hello below is sent.
-def is_bot_creator(username):
-    if not username or not bot_owner:
+def is_bot_creator(user_id):
+    return is_bot_owner(user_id)
+
+# The owner is matched by Twitch user id (OWNER_ID), never by login name, because logins can be renamed and reclaimed
+def is_bot_owner(user, reason=None):
+    user_id = user if isinstance(user, (str, int)) else getattr(user, "id", None)
+    if not OWNER_ID or user_id is None or str(user_id) != str(OWNER_ID):
         return False
-    return str(username).lower() == str(bot_owner).lower()
+    if reason:
+        CH.chat_logger.info(f"Bot owner override used for {reason} in {CH.CHANNEL_NAME}")
+    return True
 
 BOT_CREATOR_WELCOME = "@{user} That's my creator! Welcome to the stream, {user}. First time I've seen you in this chat, so hello from me."
 
@@ -15007,7 +15014,7 @@ async def command_permissions(setting, user):
         CH.chat_logger.info(f"Command Permission granted to {user.name}. (Everyone allowed)")
         return True
     # Check if the user is the bot owner
-    if user.name == bot_owner:
+    if is_bot_owner(user):
         CH.chat_logger.info(f"Command Permission checked, {user.name}. (Bot owner)")
         return True
     # Check if the user is the broadcaster (general broadcaster access)
@@ -17610,7 +17617,7 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
     global bot_owner
     try:
         settings = await get_media_settings(connection)
-        if not settings.get("enabled") and ctx.author.name != bot_owner:
+        if not settings.get("enabled") and not is_bot_owner(ctx.author, "disabled command"):
             await send_chat_message("Song requests are currently disabled.")
             return
         parts = ctx.message.text.split(" ", 1)
@@ -17633,7 +17640,7 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
             viewer_count = (await cursor.fetchone())["c"]
         # Broadcaster, bot owner, mods and permit holders skip the per-viewer limit
         permit_bypass = has_song_permit(CH.song_request_permits, ctx.author.name)
-        if permit_bypass or (ctx.author.name or "").lower() in ((CH.CHANNEL_NAME or "").lower(), (bot_owner or "").lower()) or bool(getattr(ctx.author, "is_mod", False) or getattr(ctx.author, "moderator", False)):
+        if permit_bypass or (ctx.author.name or "").lower() == (CH.CHANNEL_NAME or "").lower() or is_bot_owner(ctx.author) or bool(getattr(ctx.author, "is_mod", False) or getattr(ctx.author, "moderator", False)):
             viewer_count = 0
         ok, reason = evaluate_guardrails(
             duration=resolved["duration"], queue_count=queue_count, viewer_count=viewer_count,
@@ -17649,14 +17656,14 @@ async def media_songrequest(ctx, connection, bucket_key, cooldown_bucket):
             return
         request_artist = clean_request_artist(resolved.get("uploader") or "") or (resolved.get("uploader") or "YouTube")
         author_name = (ctx.author.name or "").lower()
-        if author_name not in ((CH.CHANNEL_NAME or "").lower(), (bot_owner or "").lower()) and not permit_bypass:
+        if author_name != (CH.CHANNEL_NAME or "").lower() and not is_bot_owner(ctx.author) and not permit_bypass:
             artist_block = await artist_request_block_message(connection, request_artist, settings)
             if artist_block:
                 await send_chat_message(artist_block)
                 return
         # Per-stream request cap; broadcaster, owner, mods and permit holders skip it
         stream_cap = int(settings.get("per_viewer_stream_limit") or 0)
-        if stream_cap > 0 and not permit_bypass and not is_song_limit_exempt(ctx.author, CH.CHANNEL_NAME, bot_owner) and not ctx.author.moderator:
+        if stream_cap > 0 and not permit_bypass and not is_song_limit_exempt(ctx.author, CH.CHANNEL_NAME, ctx.author.name if is_bot_owner(ctx.author) else None) and not ctx.author.moderator:
             stream_count = await get_stream_request_count(connection, str(ctx.author.id), ctx.author.name)
             if stream_count >= stream_cap:
                 await send_chat_message(stream_cap_message(ctx.author.name, stream_cap))
@@ -18797,10 +18804,10 @@ def spam_action_allowed(username, limit):
     return True
 
 # True when the bot has never recorded this user in the channel; a failed read counts as known so the action stays a timeout
-async def spam_sender_is_new(login):
+async def spam_sender_is_new(login, user_id=None):
     name = (login or "").lower()
     # Known bots, the bot's own accounts and the creator are never recorded in seen_users, so they must not look new
-    if name in CH.IGNORED_WELCOME_USERNAMES or is_bot_creator(name) or name in await get_known_bots():
+    if name in CH.IGNORED_WELCOME_USERNAMES or is_bot_creator(user_id) or name in await get_known_bots():
         return False
     connection = None
     try:
@@ -18819,7 +18826,7 @@ async def punish_spam(username, user_id, message_id, login=None):
     # One message can arrive through chat, a hold and the suspicious user feed, so a repeat means a different message id
     # Read the limit and the chatter first: nothing may await between checking the strike and recording it
     limit = await spam_action_limit()
-    is_new = await spam_sender_is_new(login or username)
+    is_new = await spam_sender_is_new(login or username, user_id)
     first_message_id = CH.spam_strikes.get(user_id)
     if first_message_id == message_id and message_id is not None:
         return
@@ -20622,7 +20629,7 @@ async def note_view_handler(ctx, connection, lookup_text):
         await send_chat_message(f"{user.name}, please provide a note ID or title: !note <id|title>")
         return
     is_mod = await command_permissions("mod", user)
-    is_broadcaster = (user.name == CH.CHANNEL_NAME or user.name == bot_owner)
+    is_broadcaster = (user.name == CH.CHANNEL_NAME or is_bot_owner(user))
     async with connection.cursor(DictCursor) as cursor:
         if query.isdigit():
             note_id = int(query)
@@ -21404,10 +21411,10 @@ async def known_users():
             await connection.release()
 
 
-async def check_premium_feature(user):
-    global CLIENT_ID, bot_owner
+async def check_premium_feature(user, user_id=None):
+    global CLIENT_ID
     CH.api_logger.info("Starting premium feature check")
-    if user == bot_owner:
+    if is_bot_owner(user_id):
         CH.api_logger.info("User is bot owner, returning 4000")
         return 4000
     connection = None
@@ -22292,7 +22299,7 @@ async def handle_ad_break_start(duration_seconds, started_at=None):
     if CH.stream_session_started_at > 0:
         chat_history = [entry for entry in chat_history if entry['timestamp'] >= CH.stream_session_started_at]
     enable_ai = settings.get('enable_ai_ad_breaks', 0)
-    premium_tier = await check_premium_feature(CH.CHANNEL_NAME)
+    premium_tier = await check_premium_feature(CH.CHANNEL_NAME, CH.CHANNEL_ID)
     ai_enabled_for_start = bool(enable_ai and premium_tier >= 2000)
     ai_message_sent = False
     start_notice_sent = False
