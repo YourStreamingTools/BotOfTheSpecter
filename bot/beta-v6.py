@@ -16420,11 +16420,21 @@ def remember_sent_message_id(message_id):
     CH.sent_message_ids = {mid: t for mid, t in CH.sent_message_ids.items() if now - t < SENT_MESSAGE_ID_TTL}
     CH.sent_message_ids[str(message_id)] = now
 
-# The outgoing text is noted before the send, so self mode can recognise the echo even when it arrives before the message id is known
+# Control, zero width and tag characters are dropped and spacing is collapsed, so a line Twitch trims or cleans still matches
+def normalize_chat_text(text):
+    cleaned = re.sub(r"[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\U000e0000-\U000e007f]", "", str(text or ""))
+    return " ".join(cleaned.split())
+
+# The outgoing text is noted before the send (one entry per send), so self mode can recognise the echo even when it arrives before the message id is known
 def remember_pending_sent_text(text):
     now = time.monotonic()
-    CH.pending_sent_texts = {t: at for t, at in CH.pending_sent_texts.items() if now - at < SENT_TEXT_TTL}
-    CH.pending_sent_texts[" ".join(str(text).split())] = now
+    pending = {}
+    for key, times in CH.pending_sent_texts.items():
+        fresh = [at for at in times if now - at < SENT_TEXT_TTL]
+        if fresh:
+            pending[key] = fresh
+    pending.setdefault(normalize_chat_text(text), []).append(now)
+    CH.pending_sent_texts = pending
 
 # True for a chat line the bot sent itself in any mode (Specter, custom bot or self); chat logging and the overlay still see it
 async def is_own_chat_message(message):
@@ -16435,8 +16445,17 @@ async def is_own_chat_message(message):
         creds = await get_current_custom_credentials()
         return bool(creds and str(creds.get('bot_channel_id') or '') == chatter_id)
     if CH.SELF_MODE and chatter_id == str(CH.CHANNEL_ID):
-        sent_at = CH.pending_sent_texts.pop(" ".join(str(message.text or "").split()), None)
-        return sent_at is not None and time.monotonic() - sent_at < SENT_TEXT_TTL
+        key = normalize_chat_text(message.text)
+        now = time.monotonic()
+        times = [at for at in CH.pending_sent_texts.get(key, []) if now - at < SENT_TEXT_TTL]
+        if not times:
+            return False
+        times.pop(0)
+        if times:
+            CH.pending_sent_texts[key] = times
+        else:
+            CH.pending_sent_texts.pop(key, None)
+        return True
     return False
 
 # Function to check if a user is already waiting in or being processed by the shoutout queue
