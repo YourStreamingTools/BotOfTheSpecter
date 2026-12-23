@@ -2838,11 +2838,16 @@ async def process_twitch_eventsub_message(message):
                         CH.event_logger.info(f"Reset ad break count for {event_type}")
                     except Exception as e:
                         CH.event_logger.error(f"Error resetting ad break count: {e}")
+                    # Handled here at once; the websocket echo of the same event is skipped (see mark_stream_state_handled)
                     if event_type == "stream.online":
                         CH.bot_logger.info(f"Stream is now online!")
+                        mark_stream_state_handled("STREAM_ONLINE")
+                        safe_create_task(handle_stream_state_event("STREAM_ONLINE", "eventsub"))
                         safe_create_task(websocket_notice(event="STREAM_ONLINE"))
                     else:
                         CH.bot_logger.info(f"Stream is now offline.")
+                        mark_stream_state_handled("STREAM_OFFLINE")
+                        safe_create_task(handle_stream_state_event("STREAM_OFFLINE", "eventsub"))
                         safe_create_task(websocket_notice(event="STREAM_OFFLINE"))
                 # AutoMod Message Hold Event
                 elif event_type == "automod.message.hold":
@@ -3168,16 +3173,24 @@ async def message(data):
 @specter_socket_handlers.event
 async def STREAM_ONLINE(data):
     CH.websocket_logger.info(f"Stream online event received: {redact_for_log(data)}")
+    if stream_state_echo_already_handled("STREAM_ONLINE"):
+        CH.websocket_logger.info("Stream online event was already handled directly, skipping the echo")
+        return
     try:
-        await process_stream_online_websocket()
+        async with CH.stream_state_lock:
+            await process_stream_online_websocket()
     except Exception as e:
         CH.websocket_logger.error(f"Failed to process stream online event: {e}")
 
 @specter_socket_handlers.event
 async def STREAM_OFFLINE(data):
     CH.websocket_logger.info(f"Stream offline event received: {redact_for_log(data)}")
+    if stream_state_echo_already_handled("STREAM_OFFLINE"):
+        CH.websocket_logger.info("Stream offline event was already handled directly, skipping the echo")
+        return
     try:
-        await process_stream_offline_websocket()
+        async with CH.stream_state_lock:
+            await process_stream_offline_websocket()
     except Exception as e:
         CH.websocket_logger.error(f"Failed to process stream offline event: {e}")
 
@@ -16885,6 +16898,55 @@ async def process_weather_websocket(data):
     await send_chat_message(message)
 
 # Function to process the stream being online
+STREAM_STATE_MARKER_TTL = 60
+STREAM_BACKSTOP_EVERY = 5
+
+# Notes that a stream online/offline event is handled here, so the internal websocket echo of the same event is skipped
+def mark_stream_state_handled(event):
+    CH.stream_state_handled[event] = time.monotonic()
+
+# True once per marked event, within a minute of it being marked
+def stream_state_echo_already_handled(event):
+    at = CH.stream_state_handled.pop(event, None)
+    return at is not None and time.monotonic() - at < STREAM_STATE_MARKER_TTL
+
+# Handles a stream online/offline event straight away instead of waiting for the websocket echo; the caller has already marked it
+async def handle_stream_state_event(event, source):
+    try:
+        async with CH.stream_state_lock:
+            if event == "STREAM_ONLINE":
+                now = time.monotonic()
+                if source == "backstop" and CH.stream_online:
+                    return
+                if source == "eventsub" and CH.stream_online and now - CH.stream_backstop_online_at < 120:
+                    return
+                if source == "backstop":
+                    CH.stream_backstop_online_at = now
+                await process_stream_online_websocket()
+            else:
+                await process_stream_offline_websocket()
+    except Exception as e:
+        CH.stream_state_handled.pop(event, None)
+        CH.bot_logger.error(f"Failed to process {event} from {source}: {e}")
+
+# While the bot thinks the stream is offline, asks Twitch now and then so a missed stream.online event cannot leave it offline
+async def check_missed_stream_online():
+    url = f"https://api.twitch.tv/helix/streams?user_id={CH.CHANNEL_ID}&type=live"
+    headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {CH.CHANNEL_AUTH}"}
+    try:
+        async with httpClientSession(timeout=ClientTimeout(total=15)) as session:
+            async with session.get(url, headers=headers) as response:
+                if response.status != 200:
+                    CH.api_logger.error(f"Missed stream online check failed: {response.status}")
+                    return
+                data = await response.json()
+        if data.get("data") and not CH.stream_online:
+            CH.bot_logger.info("Twitch reports the stream is live but the bot missed the online event, going online now")
+            mark_stream_state_handled("STREAM_ONLINE")
+            await handle_stream_state_event("STREAM_ONLINE", "backstop")
+    except Exception as e:
+        CH.api_logger.error(f"Error checking for a missed stream online event: {e}")
+
 async def process_stream_online_websocket():
     global CLIENT_ID
     pass
@@ -19642,10 +19704,17 @@ async def refresh_stream_metadata():
 
 async def periodic_stream_metadata_refresh():
     pass
+    offline_ticks = 0
     while True:
         try:
             if CH.stream_online:
+                offline_ticks = 0
                 await refresh_stream_metadata()
+            else:
+                offline_ticks += 1
+                if offline_ticks >= STREAM_BACKSTOP_EVERY:
+                    offline_ticks = 0
+                    await check_missed_stream_online()
             await sleep(60)
         except asyncioCancelledError:
             CH.bot_logger.info("Periodic stream metadata refresh task cancelled")
@@ -23543,6 +23612,9 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.shoutout_queued_ids = set()
     CH.sent_message_ids = {}
     CH.pending_sent_texts = {}
+    CH.stream_state_handled = {}
+    CH.stream_state_lock = asyncio.Lock()
+    CH.stream_backstop_online_at = 0.0
     CH.recent_shoutouts = {}
     CH.permitted_users = {}
     CH.song_request_permits = {}
