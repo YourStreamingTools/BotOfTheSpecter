@@ -31,7 +31,7 @@ const KEY = 'sp-beta-bot'
 const DEMO_NOTE = 'This is a demo account and has no operational control.'
 
 function readBot(): BotType {
-  try { const v = localStorage.getItem(KEY); if (v === 'stable' || v === 'beta' || v === 'v6' || v === 'kick') return v } catch { /* ignore */ }
+  try { const v = localStorage.getItem(KEY); if (v === 'stable' || v === 'beta' || v === 'v6') return v } catch { /* ignore */ }
   return 'v6'
 }
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -215,7 +215,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
           <div className="bot-pickers">
             <div className="seg" role="tablist" aria-label="Platform">
               <button className={!isKick ? 'on' : ''} disabled={demo} onClick={() => isKick && setBot('v6')}><i className="fa-brands fa-twitch" /> Twitch</button>
-              <button className={isKick ? 'on' : ''} disabled={demo} onClick={() => !isKick && setBot('kick')}><i className="fa-solid fa-k" /> Kick</button>
+              <button className={isKick ? 'on' : ''} disabled title="Kick support is coming soon" onClick={() => !isKick && setBot('kick')}><i className="fa-solid fa-k" /> Kick <span className="pill pill-off">Coming soon</span></button>
             </div>
             {!isKick && (
               <div className="seg" role="tablist" aria-label="Bot version">

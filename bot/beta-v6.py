@@ -2819,7 +2819,9 @@ async def process_twitch_eventsub_message(message):
                         else:
                             message = f"The poll '{poll_title}' has ended!"
                         CH.event_logger.info(f"Poll end: {poll_title!r} status={status} choices={len(ranked)}")
-                        create_task(handel_twitch_poll(event="poll.end", poll_title=poll_title, message=message))
+                        # Twitch sends a second end event with status archived a minute later; the chat announcement already went out
+                        if status != "archived":
+                            create_task(handel_twitch_poll(event="poll.end", poll_title=poll_title, message=message))
                         try:
                             await save_poll_results(
                                 cursor, connection, poll_id, poll_title, choices,
@@ -16414,6 +16416,10 @@ async def add_shoutout(user_to_shoutout, user_id, is_automated=True, skip_if_que
         return "already_queued"
     # Per-user cooldown (any source) only blocks the Twitch API call; the chat line still goes out
     in_cooldown, cooldown_minutes, remaining_minutes = await get_shoutout_cooldown_state(user_id)
+    # A welcome message must not repeat a shoutout the user just got (for example from a raid)
+    if in_cooldown and source == "welcome_message":
+        CH.twitch_logger.info(f"[SHOUTOUT] Skipping welcome shoutout for {user_to_shoutout} (user_id: {user_id}) - already shouted out within the last {cooldown_minutes} minutes. [source={source}]")
+        return False
     if in_cooldown and trigger_api:
         CH.twitch_logger.info(f"[SHOUTOUT] Per-user cooldown active for {user_to_shoutout} (user_id: {user_id}) - skipping Twitch API only ({cooldown_minutes} min window, {remaining_minutes} min remaining); chat message will still send if present. [source={source}]")
         trigger_api = False
