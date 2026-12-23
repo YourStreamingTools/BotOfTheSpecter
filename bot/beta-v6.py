@@ -16411,6 +16411,7 @@ async def cleanup_expired_shoutouts():
 
 # Message ids the bot sent in this channel, kept briefly so its own chat lines are not treated as viewer chat
 SENT_MESSAGE_ID_TTL = 120
+SENT_TEXT_TTL = 30
 
 def remember_sent_message_id(message_id):
     if not message_id:
@@ -16418,6 +16419,12 @@ def remember_sent_message_id(message_id):
     now = time.monotonic()
     CH.sent_message_ids = {mid: t for mid, t in CH.sent_message_ids.items() if now - t < SENT_MESSAGE_ID_TTL}
     CH.sent_message_ids[str(message_id)] = now
+
+# The outgoing text is noted before the send, so self mode can recognise the echo even when it arrives before the message id is known
+def remember_pending_sent_text(text):
+    now = time.monotonic()
+    CH.pending_sent_texts = {t: at for t, at in CH.pending_sent_texts.items() if now - at < SENT_TEXT_TTL}
+    CH.pending_sent_texts[" ".join(str(text).split())] = now
 
 # True for a chat line the bot sent itself in any mode (Specter, custom bot or self); chat logging and the overlay still see it
 async def is_own_chat_message(message):
@@ -16428,9 +16435,8 @@ async def is_own_chat_message(message):
         creds = await get_current_custom_credentials()
         return bool(creds and str(creds.get('bot_channel_id') or '') == chatter_id)
     if CH.SELF_MODE and chatter_id == str(CH.CHANNEL_ID):
-        # The chat event can arrive before the send call returns its message id
-        await sleep(0.5)
-        return str(message.id) in CH.sent_message_ids
+        sent_at = CH.pending_sent_texts.pop(" ".join(str(message.text or "").split()), None)
+        return sent_at is not None and time.monotonic() - sent_at < SENT_TEXT_TTL
     return False
 
 # Function to check if a user is already waiting in or being processed by the shoutout queue
@@ -23054,6 +23060,10 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
     }
     if reply_parent_message_id:
         data["reply_parent_message_id"] = reply_parent_message_id
+    # for_source_only keeps the line out of shared chat partners; Twitch rejects it with a user token, so self mode leaves it out
+    if not CH.SELF_MODE:
+        data["for_source_only"] = bool(for_source_only)
+    remember_pending_sent_text(message)
     async def _get_shared_session():
         pass
         try:
@@ -23482,6 +23492,7 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.shoutout_queue = Queue()
     CH.shoutout_queued_ids = set()
     CH.sent_message_ids = {}
+    CH.pending_sent_texts = {}
     CH.recent_shoutouts = {}
     CH.permitted_users = {}
     CH.song_request_permits = {}
