@@ -4538,6 +4538,11 @@ class TwitchBot(commands.AutoBot):
             CH.bot_logger.info(f"[COOLDOWN] Command: '{command}' is on cooldown for {retry_after} seconds.")
             message = f"Command '{command}' is on cooldown. Try again in {retry_after} seconds."
             await send_chat_message(message)
+        elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
+            CH.bot_logger.info(f"Command: '{command}' was used with a missing or invalid argument: {error}")
+            signature = getattr(getattr(ctx, "command", None), "signature", None)
+            usage = f"!{command} {signature}" if signature else f"!{command}"
+            await send_chat_message(f"@{ctx.author.name} that didn't look right. Usage: {usage}")
         elif isinstance(error, commands.CommandNotFound):
             # Check if the command is a custom command
             connection = None
