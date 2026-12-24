@@ -1902,7 +1902,10 @@ async def handle_eventsub_notification(message_data):
             CH.event_logger.warning(f"Duplicate notification {eventsub_msg_id!r} ignored")
             return
         CH._seen_eventsub_message_ids[eventsub_msg_id] = now
-    CH.event_logger.info(f"Info from Twitch EventSub: {message_data}")
+    # The full payload holds chat text and ids, so it only goes to debug
+    sub_type = message_data.get('metadata', {}).get('subscription_type', 'unknown')
+    CH.event_logger.info(f"Twitch EventSub notification: {sub_type} ({eventsub_msg_id})")
+    CH.event_logger.debug(f"Info from Twitch EventSub: {message_data}")
     await process_twitch_eventsub_message(message_data)
 
 # Ask once for a revoked topic again, unless Twitch says the access itself is gone
@@ -4844,9 +4847,9 @@ class TwitchBot(commands.AutoBot):
                     create_task(word_replace_maybe_echo(messageAuthor, _early_content, is_echo=False))
             except Exception as e:
                 if isinstance(e, AttributeError) and "NoneType" in str(e):
-                    pass
+                    CH.bot_logger.warning(f"Missing value in event_message: {e}", exc_info=True)
                 else:
-                    CH.bot_logger.error(f"An error occurred in event_message: {e}")
+                    CH.bot_logger.error(f"An error occurred in event_message: {e}", exc_info=True)
             finally:
                 # Run the message counting / welcome / points / grouping flow for this message. Done in `finally` so it still runs after early returns from spam, command, or URL handling.
                 try:
@@ -19055,6 +19058,8 @@ async def ban_user(username, user_id, use_streamer=False, duration=None):
                     else:
                         error_text = await response.text()
                         CH.twitch_logger.error(f"Failed to ban or time out user: {username}. Status Code: {response.status}, Response: {error_text}")
+    except Exception as e:
+        CH.twitch_logger.error(f"Error banning or timing out {username}: {e}")
     finally:
         if connection:
             await connection.release()
