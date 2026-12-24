@@ -2589,7 +2589,8 @@ async def process_twitch_eventsub_message(message):
                     create_task(process_cheer_event(
                         event_data["user_id"],
                         event_data["user_name"],
-                        event_data["bits"]
+                        event_data["bits"],
+                        event_data.get("type") == "power_up"
                     ))
                 # Raid Event (incoming to us vs outgoing from us)
                 elif event_type == "channel.raid":
@@ -18390,7 +18391,7 @@ async def process_raid_event(from_broadcaster_id, from_broadcaster_name, viewer_
             await connection.release()
 
 # Function for BITS
-async def process_cheer_event(user_id, user_name, bits):
+async def process_cheer_event(user_id, user_name, bits, is_power_up=False):
     connection = None
     try:
         connection = await CH.mysql_handler.get_connection()
@@ -18401,6 +18402,9 @@ async def process_cheer_event(user_id, user_name, bits):
                 alert_message = result.get("alert_message")
             else:
                 alert_message = "Thank you (user) for (bits) bits! You've given a total of (total-bits) bits."
+            # A Power-up spends bits but is not a cheer, so it is not thanked with the cheer message
+            if is_power_up:
+                alert_message = "Thank you (user) for using a Power-up with (bits) bits! You've given a total of (total-bits) bits."
             # Check existing bits data
             await cursor.execute('SELECT bits FROM bits_data WHERE user_id = %s OR user_name = %s', (user_id, user_name))
             existing_bits = await cursor.fetchone()
