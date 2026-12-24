@@ -15146,7 +15146,8 @@ async def command_permissions(setting, user):
         return True
     # Check if the user is a subscriber for all-subs or t1-sub
     elif setting in ["all-subs", "t1-sub"]:
-        if user.subscriber or user.moderator:
+        # Founders carry their own badge instead of the subscriber one
+        if user.subscriber or user.moderator or any(badge.set_id == "founder" for badge in getattr(user, "badges", None) or []):
             if user.moderator:
                 CH.chat_logger.info(f"Command Permission checked, {user.name} is a Moderator")
             else:
