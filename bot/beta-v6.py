@@ -1736,33 +1736,69 @@ chat_last_forced_repair = 0.0
 
 
 # Setup Twitch EventSub
-async def twitch_eventsub():
-    twitch_websocket_uri = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"
-    while True:
+EVENTSUB_WS_URL = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"
+
+# Open an EventSub socket and return it with its session once Twitch has welcomed us
+async def open_eventsub_socket(uri):
+    twitch_websocket = await WebSocketConnect(uri)
+    try:
+        welcome = json.loads(await asyncio_wait_for(twitch_websocket.recv(), timeout=15))
+        if welcome.get('metadata', {}).get('message_type') != 'session_welcome':
+            raise RuntimeError(f"Expected session_welcome, got: {welcome.get('metadata', {}).get('message_type')}")
+        session = welcome['payload']['session']
+        CH.event_logger.info(f"Twitch WS Connected with session ID: {session['id']}")
+        return twitch_websocket, session['id'], session.get('keepalive_timeout_seconds') or 30
+    except BaseException:
+        await twitch_websocket.close()
+        raise
+
+async def close_eventsub_socket(twitch_websocket):
+    try:
+        await twitch_websocket.close()
+    except Exception as e:
+        CH.event_logger.debug(f"Error closing EventSub socket: {e}")
+
+# Handle what Twitch still had queued on the old socket while the new one was connecting
+async def drain_eventsub_socket(twitch_websocket):
+    for _ in range(100):
         try:
-            async with WebSocketConnect(twitch_websocket_uri) as twitch_websocket:
-                eventsub_welcome_message = await twitch_websocket.recv()
-                eventsub_welcome_data = json.loads(eventsub_welcome_message)
-                if eventsub_welcome_data.get('metadata', {}).get('message_type') == 'session_welcome':
-                    session_id = eventsub_welcome_data['payload']['session']['id']
-                    keepalive_timeout = eventsub_welcome_data['payload']['session']['keepalive_timeout_seconds']
-                    CH.event_logger.info(f"Twitch WS Connected with session ID: {session_id}")
-                    CH.event_logger.info(f"Twitch WS Keepalive timeout: {keepalive_timeout} seconds")
-                    await save_eventsub_session_id(session_id)
-                    await subscribe_to_events(session_id)
-                    await gather(twitch_receive_messages(twitch_websocket, keepalive_timeout))
-        except EventSubReconnect as e:
-            CH.event_logger.info(f"EventSub server-initiated reconnect to: {e.reconnect_url}")
-            twitch_websocket_uri = e.reconnect_url
-            continue
-        except WebSocketConnectionClosedError as e:
-            CH.event_logger.error(f"WebSocket connection closed unexpectedly: {e}")
-            twitch_websocket_uri = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"
-            await sleep(10)
+            message_data = json.loads(await asyncio_wait_for(twitch_websocket.recv(), timeout=0.5))
+            if message_data.get('metadata', {}).get('message_type') == 'notification':
+                await handle_eventsub_notification(message_data)
+        except Exception:
+            return
+
+async def twitch_eventsub():
+    ready = None
+    while True:
+        twitch_websocket = None
+        try:
+            if ready is None:
+                twitch_websocket, session_id, keepalive_timeout = await open_eventsub_socket(EVENTSUB_WS_URL)
+                CH.eventsub_session_id = session_id
+                await save_eventsub_session_id(session_id)
+                await subscribe_to_events(session_id)
+            else:
+                twitch_websocket, session_id, keepalive_timeout = ready
+                ready = None
+            try:
+                await twitch_receive_messages(twitch_websocket, keepalive_timeout)
+            except EventSubReconnect as e:
+                # Subscriptions move to the reconnect URL, so connect there first and do not subscribe again
+                CH.event_logger.info(f"EventSub server-initiated reconnect to: {e.reconnect_url}")
+                ready = await open_eventsub_socket(e.reconnect_url)
+                CH.eventsub_session_id = ready[1]
+                await save_eventsub_session_id(ready[1])
+                await drain_eventsub_socket(twitch_websocket)
+                continue
+            await sleep(5)
         except Exception as e:
-            CH.event_logger.error(f"An unexpected error occurred: {e}")
-            twitch_websocket_uri = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"
+            CH.event_logger.error(f"EventSub connection failed: {e}")
+            ready = None
             await sleep(10)
+        finally:
+            if twitch_websocket is not None:
+                await close_eventsub_socket(twitch_websocket)
 
 async def subscribe_to_events(session_id):
     global CLIENT_ID
@@ -1851,6 +1887,40 @@ async def subscribe_to_events(session_id):
             CH.twitch_logger.error(f"Failed to subscribe to {failed_events} events: {', '.join(events_failed_to_subscribe)}")
     CH.twitch_logger.info("===== Twitch EventSub Subscription Complete =====")
 
+async def handle_eventsub_notification(message_data):
+    eventsub_msg_id = message_data.get('metadata', {}).get('message_id')
+    if eventsub_msg_id:
+        now = time.time()
+        # Purge expired entries to keep the dict small
+        expired_ids = [k for k, t in CH._seen_eventsub_message_ids.items() if now - t > _EVENTSUB_DEDUP_TTL]
+        for k in expired_ids:
+            del CH._seen_eventsub_message_ids[k]
+        if eventsub_msg_id in CH._seen_eventsub_message_ids:
+            CH.event_logger.warning(f"Duplicate notification {eventsub_msg_id!r} ignored")
+            return
+        CH._seen_eventsub_message_ids[eventsub_msg_id] = now
+    CH.event_logger.info(f"Info from Twitch EventSub: {message_data}")
+    await process_twitch_eventsub_message(message_data)
+
+# Ask once for a revoked topic again, unless Twitch says the access itself is gone
+async def resubscribe_revoked_topic(subscription):
+    sub_type = subscription.get('type', 'unknown')
+    if subscription.get('status') in ('authorization_revoked', 'user_removed', 'version_removed', 'chat_user_banned'):
+        return
+    key = f"{sub_type}:{json.dumps(subscription.get('condition'), sort_keys=True)}"
+    if time.time() - CH.eventsub_resubscribed.get(key, 0) < 3600:
+        return
+    CH.eventsub_resubscribed[key] = time.time()
+    await sleep(30)
+    payload = {"type": sub_type, "version": subscription.get('version'), "condition": subscription.get('condition'), "transport": {"method": "websocket", "session_id": CH.eventsub_session_id}}
+    headers = {"Client-Id": CLIENT_ID, "Authorization": f"Bearer {CH.CHANNEL_AUTH}", "Content-Type": "application/json"}
+    async with httpClientSession() as session:
+        async with session.post("https://api.twitch.tv/helix/eventsub/subscriptions", headers=headers, json=payload) as response:
+            if response.status in (200, 202, 409):
+                CH.twitch_logger.info(f"Resubscribed revoked EventSub topic {sub_type}")
+            else:
+                CH.twitch_logger.error(f"Could not resubscribe {sub_type}: HTTP {response.status} - {await response.text()}")
+
 async def twitch_receive_messages(twitch_websocket, keepalive_timeout):
     while True:
         try:
@@ -1859,20 +1929,8 @@ async def twitch_receive_messages(twitch_websocket, keepalive_timeout):
             message_data = json.loads(message)
             if 'metadata' in message_data:
                 message_type = message_data['metadata'].get('message_type')
-                if message_type == 'notification':
-                    eventsub_msg_id = message_data['metadata'].get('message_id')
-                    if eventsub_msg_id:
-                        now = time.time()
-                        # Purge expired entries to keep the dict small
-                        expired_ids = [k for k, t in CH._seen_eventsub_message_ids.items() if now - t > _EVENTSUB_DEDUP_TTL]
-                        for k in expired_ids:
-                            del CH._seen_eventsub_message_ids[k]
-                        if eventsub_msg_id in CH._seen_eventsub_message_ids:
-                            CH.event_logger.warning(f"Duplicate notification {eventsub_msg_id!r} ignored")
-                            continue
-                        CH._seen_eventsub_message_ids[eventsub_msg_id] = now
                 if message_type == 'session_keepalive':
-                    CH.event_logger.info("Received session keepalive message from Twitch WebSocket")
+                    CH.event_logger.debug("Received session keepalive message from Twitch WebSocket")
                 elif message_type == 'session_reconnect':
                     reconnect_url = (
                         message_data.get('payload', {})
@@ -1889,23 +1947,22 @@ async def twitch_receive_messages(twitch_websocket, keepalive_timeout):
                     CH.event_logger.error(f"EventSub subscription revoked - type={sub_type}, status={sub_status}, id={sub_id}")
                     if sub_status in ('chat_user_banned', 'user_removed') and sub_type.startswith('channel.chat'):
                         CH.event_logger.error(f"Bot removed from chat (status={sub_status}).")
+                    safe_create_task(resubscribe_revoked_topic(sub))
                 else:
-                    CH.event_logger.info(f"Info from Twitch EventSub: {message_data}")
-                    await process_twitch_eventsub_message(message_data)
+                    await handle_eventsub_notification(message_data)
             else:
                 CH.event_logger.error("Received unrecognized message format")
         except EventSubReconnect:
             raise
         except asyncioTimeoutError:
             CH.event_logger.error("Keepalive timeout exceeded, reconnecting...")
-            await twitch_websocket.close()
-            continue
+            return
         except WebSocketConnectionClosedError as e:
             CH.event_logger.error(f"WebSocket connection closed unexpectedly: {str(e)}")
-            break
+            return
         except Exception as e:
             CH.event_logger.error(f"Error receiving message: {e}")
-            break
+            return
 
 async def connect_to_integrations():
     CH.looped_tasks["stream_bingo_websocket"] = create_task(stream_bingo_websocket())
@@ -23613,6 +23670,8 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.sent_message_ids = {}
     CH.pending_sent_texts = {}
     CH.stream_state_handled = {}
+    CH.eventsub_resubscribed = {}
+    CH.eventsub_session_id = None
     CH.stream_state_lock = asyncio.Lock()
     CH.stream_backstop_online_at = 0.0
     CH.recent_shoutouts = {}
