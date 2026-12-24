@@ -3853,3 +3853,32 @@ for f in $(grep -rl "includes/\(write_guard\|modules_validate\)\.php" public/api
   sed -i -E "s#__DIR__ \. '/(\.\./)?includes/(write_guard|modules_validate)\.php'#'/var/www/dashboard/includes/\2.php'#g" "$f"
 done
 echo "shared include paths fixed"
+
+# Twitch calls in these pages have no timeout in the live files; give each a
+# connect and total limit so a stalled Twitch cannot hang the request.
+python3 - <<'PY'
+import re
+for f in ['community/vips', 'community/subscribers', 'community/mods', 'welcome/banned', 'channel-rewards/rewards', 'channel-rewards/manage']:
+    p = f'public/api/{f}.php'
+    s = open(p, newline='').read()
+    crlf = '\r\n' in s
+    s = s.replace('\r\n', '\n')
+    def add(m):
+        ind, var = m.group(1), m.group(2)
+        return m.group(0) + '\n' + ind + 'curl_setopt(' + var + ', CURLOPT_CONNECTTIMEOUT, 10);\n' + ind + 'curl_setopt(' + var + ', CURLOPT_TIMEOUT, 20);'
+    s = re.sub(r'^([ \t]*)(\$\w+) = curl_init\([^;]*\);(?!\n[ \t]*curl_setopt\(\$\w+, CURLOPT_CONNECTTIMEOUT)', add, s, flags=re.M)
+    if crlf: s = s.replace('\n', '\r\n')
+    open(p, 'w', newline='').write(s)
+def swap(path, old, new, count):
+    s = open(path, newline='').read()
+    crlf = '\r\n' in s
+    s = s.replace('\r\n', '\n')
+    if old in s:
+        assert s.count(old) == count, path
+        s = s.replace(old, new)
+    if crlf: s = s.replace('\n', '\r\n')
+    open(path, 'w', newline='').write(s)
+swap('public/api/welcome/banned.php', '    $response = curl_exec($ch);\n$data = json_decode($response, true);', "    $response = curl_exec($ch);\n    if ($response === false) { fbs_json_response(502, ['error' => 'Twitch did not answer. Please try again.']); exit(); }\n$data = json_decode($response, true);", 2)
+swap('public/api/community/vips.php', '  $userID = file_get_contents("https://decapi.me/twitch/id/" . urlencode($VIPusername));\n', '  $userID = @file_get_contents("https://decapi.me/twitch/id/" . urlencode($VIPusername), false, stream_context_create([\'http\' => [\'timeout\' => 10]]));\n  if ($userID === false) beta_cm_fail(\'Twitch did not answer. Please try again.\', 502);\n', 1)
+PY
+echo "twitch timeouts added"

@@ -42,9 +42,12 @@ function getTwitchUserIds($usernames, $accessToken, $clientID) {
     $url = "https://api.twitch.tv/helix/users?" . implode('&', $loginParams);
     $headers = [ "Authorization: Bearer $accessToken", "Client-Id: $clientID" ];
     $ch = curl_init($url);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
     $response = curl_exec($ch);
+    if ($response === false) { fbs_json_response(502, ['error' => 'Twitch did not answer. Please try again.']); exit(); }
 $data = json_decode($response, true);
     $userMap = [];
     if (isset($data['data'])) { foreach ($data['data'] as $user) { $userMap[$user['login']] = $user['id']; } }
@@ -57,9 +60,12 @@ function getBannedUsers($userIds, $accessToken, $broadcasterID, $clientID) {
     $url = "https://api.twitch.tv/helix/moderation/banned?broadcaster_id=$broadcasterID&" . implode('&', $userIdParams);
     $headers = [ "Authorization: Bearer $accessToken", "Client-Id: $clientID" ];
     $ch = curl_init($url);
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
     $response = curl_exec($ch);
+    if ($response === false) { fbs_json_response(502, ['error' => 'Twitch did not answer. Please try again.']); exit(); }
 $data = json_decode($response, true);
     $bannedUserIds = [];
     if (isset($data['data'])) { foreach ($data['data'] as $bannedUser) { $bannedUserIds[] = $bannedUser['user_id']; } }

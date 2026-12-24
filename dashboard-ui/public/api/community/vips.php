@@ -48,6 +48,8 @@ $VIPUserStatus="";
 do {
   // Set up cURL request with headers
   $curl = curl_init($vipsURL);
+  curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+  curl_setopt($curl, CURLOPT_TIMEOUT, 20);
   curl_setopt($curl, CURLOPT_HTTPHEADER, [
       'Authorization: Bearer ' . $authToken,
       'Client-ID: ' . $clientID
@@ -82,6 +84,8 @@ if (!empty($vipUserIds)) {
     $idsParam = implode('&id=', $chunk);
     $usersUrl = "https://api.twitch.tv/helix/users?id=" . $idsParam;
     $curl = curl_init($usersUrl);
+    curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($curl, CURLOPT_TIMEOUT, 20);
     curl_setopt($curl, CURLOPT_HTTPHEADER, [
       'Authorization: Bearer ' . $authToken,
       'Client-ID: ' . $clientID
@@ -108,7 +112,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_SERVER['HTTP_X_REQUESTED_W
   $action = $_POST['action'];
   $ajaxStatus = '';
   $ajaxSuccess = false;
-  $userID = file_get_contents("https://decapi.me/twitch/id/" . urlencode($VIPusername));
+  $userID = @file_get_contents("https://decapi.me/twitch/id/" . urlencode($VIPusername), false, stream_context_create(['http' => ['timeout' => 10]]));
+  if ($userID === false) beta_cm_fail('Twitch did not answer. Please try again.', 502);
   if ($userID && !str_contains($userID, 'User not found')) {
     $vipEndpoint = "https://api.twitch.tv/helix/channels/vips?broadcaster_id=$broadcasterID&user_id=" . urlencode(trim($userID));
     $headers = [
@@ -117,6 +122,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_SERVER['HTTP_X_REQUESTED_W
       "Content-Type: application/json"
     ];
     $ch = curl_init();
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
     curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     if ($action === 'add') {
@@ -146,6 +153,8 @@ if ($httpcode == 204) {
   $freshVIPsURL = "https://api.twitch.tv/helix/channels/vips?broadcaster_id=$broadcasterID";
   do {
     $curl = curl_init($freshVIPsURL);
+    curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($curl, CURLOPT_TIMEOUT, 20);
     curl_setopt($curl, CURLOPT_HTTPHEADER, [
       'Authorization: Bearer ' . $authToken,
       'Client-ID: ' . $clientID
@@ -169,6 +178,8 @@ if ($freshResponse !== false) {
       $idsParam = implode('&id=', $chunk);
       $usersUrl = "https://api.twitch.tv/helix/users?id=" . $idsParam;
       $curl = curl_init($usersUrl);
+      curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+      curl_setopt($curl, CURLOPT_TIMEOUT, 20);
       curl_setopt($curl, CURLOPT_HTTPHEADER, [
         'Authorization: Bearer ' . $authToken,
         'Client-ID: ' . $clientID

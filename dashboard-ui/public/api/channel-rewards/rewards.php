@@ -50,6 +50,8 @@ $channelTwitchId = '';
 // Try to fetch user info to determine broadcaster_type
 $usersUrl = "https://api.twitch.tv/helix/users?id={$broadcasterID}";
 $curl = curl_init($usersUrl);
+curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+curl_setopt($curl, CURLOPT_TIMEOUT, 20);
 curl_setopt($curl, CURLOPT_HTTPHEADER, [
     'Authorization: Bearer ' . ($_SESSION['access_token'] ?? ''),
     'Client-ID: ' . ($clientID ?? '')
@@ -145,6 +147,8 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['deleteRewardId'])) {
     if ($managedBy === 'specter') {
         // Validate OAuth token and scopes before attempting delete
         $valCh = curl_init();
+        curl_setopt($valCh, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($valCh, CURLOPT_TIMEOUT, 20);
         curl_setopt($valCh, CURLOPT_URL, "https://id.twitch.tv/oauth2/validate");
         curl_setopt($valCh, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($valCh, CURLOPT_HTTPHEADER, ["Authorization: Bearer {$_SESSION['access_token']}"]);
@@ -194,6 +198,8 @@ if ($valCode !== 200) {
         // Proceed to delete on Twitch
         $deleteUrl = "https://api.twitch.tv/helix/channel_points/custom_rewards?broadcaster_id={$_SESSION['twitchUserId']}&id={$deleteRewardId}";
         $ch = curl_init();
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 20);
         curl_setopt($ch, CURLOPT_URL, $deleteUrl);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'DELETE');
@@ -295,6 +301,8 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['syncRewards'])) {
 $syncErrors = [];
 if (!$showNoChannelPoints && isset($_SESSION['access_token']) && !empty($clientID)) {
     $ch = curl_init();
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
     $after = null;
     do {
         $url = "https://api.twitch.tv/helix/channel_points/custom_rewards?broadcaster_id={$_SESSION['twitchUserId']}&only_manageable_rewards=true&first=50";
@@ -369,6 +377,8 @@ $twitchRewards = []; $twitchError = false; $dbRewardsMap = [];
                                 $tClientId = isset($clientID) ? $clientID : '';
                                 if (!empty($tToken) && !empty($tBroadcasterId)) {
                                     $ch = curl_init();
+                                    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+                                    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
                                     curl_setopt($ch, CURLOPT_URL, "https://api.twitch.tv/helix/channel_points/custom_rewards?broadcaster_id=" . $tBroadcasterId);
                                     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
                                     curl_setopt($ch, CURLOPT_HTTPHEADER, [

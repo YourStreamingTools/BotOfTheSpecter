@@ -19,6 +19,8 @@ if (empty($clientID)) {
 function twitchApiCall($method, $url, $token, $clientID, $body = null)
 {
     $ch = curl_init();
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
     curl_setopt($ch, CURLOPT_URL, $url);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
@@ -90,6 +92,8 @@ if (isset($_POST['action']) && $_POST['action'] === 'complete_manual') {
         $patchUrl = "https://api.twitch.tv/helix/channel_points/custom_rewards?broadcaster_id={$broadcasterId}&id={$newRewardId}";
 
         $ch = curl_init();
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 20);
         curl_setopt($ch, CURLOPT_URL, $patchUrl);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PATCH');
@@ -262,6 +266,8 @@ if ($imageBase64 !== null) {
     $patchUrl = "https://api.twitch.tv/helix/channel_points/custom_rewards?broadcaster_id={$broadcasterId}&id={$newRewardId}";
 
     $ch = curl_init();
+    curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 10);
+    curl_setopt($ch, CURLOPT_TIMEOUT, 20);
     curl_setopt($ch, CURLOPT_URL, $patchUrl);
     curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
     curl_setopt($ch, CURLOPT_CUSTOMREQUEST, 'PATCH');

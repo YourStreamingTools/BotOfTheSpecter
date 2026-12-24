@@ -52,6 +52,8 @@ $channelDisplayName = t('subscribers_default_channel_name');
 // Determine broadcaster type first, so non-affiliate/partner channels show a friendly message.
 $usersUrl = "https://api.twitch.tv/helix/users?id=$broadcasterID";
 $curl = curl_init($usersUrl);
+curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+curl_setopt($curl, CURLOPT_TIMEOUT, 20);
 curl_setopt($curl, CURLOPT_HTTPHEADER, [
     'Authorization: Bearer ' . $authToken,
     'Client-ID: ' . $clientID
@@ -79,6 +81,8 @@ if (!$showNoSubscriberAccessMessage && !$subscribersError) {
     do {
         // Set up cURL request with headers
         $curl = curl_init($subscribersURL);
+        curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($curl, CURLOPT_TIMEOUT, 20);
         curl_setopt($curl, CURLOPT_HTTPHEADER, [
             'Authorization: Bearer ' . $authToken,
             'Client-ID: ' . $clientID
@@ -130,6 +134,8 @@ if (!$showNoSubscriberAccessMessage && !$subscribersError && !empty($userIds)) {
         $idsParam = implode('&id=', $chunk);
         $usersUrl = "https://api.twitch.tv/helix/users?id=" . $idsParam;
         $curl = curl_init($usersUrl);
+        curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+        curl_setopt($curl, CURLOPT_TIMEOUT, 20);
         curl_setopt($curl, CURLOPT_HTTPHEADER, [
             'Authorization: Bearer ' . $authToken,
             'Client-ID: ' . $clientID

@@ -152,6 +152,8 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
                 $moderatorsURL .= '&after=' . rawurlencode($cursor);
             }
             $curl = curl_init($moderatorsURL);
+            curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+            curl_setopt($curl, CURLOPT_TIMEOUT, 20);
             curl_setopt($curl, CURLOPT_HTTPHEADER, [
                 'Authorization: Bearer ' . $authToken,
                 'Client-ID: ' . $clientID
@@ -309,6 +311,8 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
                 $idsParam = implode('&id=', $chunk);
                 $usersUrl = 'https://api.twitch.tv/helix/users?id=' . $idsParam;
                 $curl = curl_init($usersUrl);
+                curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, 10);
+                curl_setopt($curl, CURLOPT_TIMEOUT, 20);
                 curl_setopt($curl, CURLOPT_HTTPHEADER, [
                     'Authorization: Bearer ' . $authToken,
                     'Client-ID: ' . $clientID
