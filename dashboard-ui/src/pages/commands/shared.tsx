@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import type { ComboOption } from '../../components/Combobox'
+import { fetchTimed, readJson } from '../../bot'
 
 // Display name (what the live forms post) to the value stored in the user DB.
 export const PERMS: [string, string][] = [
@@ -14,14 +15,14 @@ export const BUCKETS: ComboOption[] = [
 export const bucketShort = (b: string) => (b === 'user' ? 'per user' : b === 'mod' || b === 'mods' ? 'mods only' : 'shared')
 export const cleanName = (s: string) => s.toLowerCase().replace(/\s+/g, '').replace(/[^a-z0-9]/g, '')
 
-export async function send<T = { success: boolean; message?: string }>(url: string, body: Record<string, string>, ajax = false): Promise<T> {
-  const r = await fetch(url, {
+export async function send<T = { success: boolean; message?: string }>(url: string, body: Record<string, string>, ajax = false, timeoutMs = 30000): Promise<T> {
+  const r = await fetchTimed(url, {
     method: 'POST', credentials: 'same-origin',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(ajax ? { 'X-Requested-With': 'XMLHttpRequest' } : {}) },
     body: new URLSearchParams(body).toString(),
-  })
+  }, timeoutMs)
   if (r.status === 401) throw new Error('Your session expired. Sign in again.')
-  return (await r.json()) as T
+  return readJson<T>(r)
 }
 
 export function Switch({ on, label, busy, onChange }: { on: boolean; label: string; busy?: boolean; onChange: (v: boolean) => void }) {

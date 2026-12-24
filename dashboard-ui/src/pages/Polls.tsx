@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import Combobox from '../components/Combobox'
 import Modal from '../components/Modal'
-import { get } from '../bot'
+import { fetchTimed, get, readJson } from '../bot'
 import { ToastBar, type Toast } from './commands/shared'
 
 // Port of dashboard/polls.php: Start a Twitch Poll card (question, 2 to 5 choices,
@@ -18,9 +18,9 @@ const ctrl = /[\x00-\x1F\x7F]/
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : '-')
 
 async function postForm(body: URLSearchParams): Promise<Res> {
-  const r = await fetch(API, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() })
+  const r = await fetchTimed(API, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() })
   if (r.status === 401) throw new Error('Your session expired. Sign in again.')
-  return (await r.json()) as Res
+  return readJson<Res>(r)
 }
 
 function Results({ choices }: { choices: Choice[] }) {

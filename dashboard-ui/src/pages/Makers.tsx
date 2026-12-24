@@ -3,7 +3,7 @@ import Combobox from '../components/Combobox'
 import Modal from '../components/Modal'
 import { UrlReveal } from '../components/UrlReveal'
 import { BgSwatches, ExpandButton, ExpandLayer, SNAP_LINES, SnapGuides, snapAxis, useExpandLayer, type Guide } from '../components/OverlayCanvas'
-import { get } from '../bot'
+import { fetchTimed, get, readJson } from '../bot'
 import { ToastBar, send, type Toast } from './commands/shared'
 
 // Port of dashboard/makers.php, same sections in the same order: overlay URL alert,
@@ -31,10 +31,10 @@ const SNAP_PX = 7
 async function post(body: Record<string, string> | FormData) {
   let r: Res
   if (body instanceof FormData) {
-    const x = await fetch(API, { method: 'POST', credentials: 'same-origin', body })
+    const x = await fetchTimed(API, { method: 'POST', credentials: 'same-origin', body }, 120000)
     if (x.status === 401) throw new Error('Your session expired. Sign in again.')
     if (x.status === 413) throw new Error('The server rejected the request. Your images may be too large to upload at once.')
-    r = await x.json() as Res
+    r = await readJson<Res>(x)
   } else r = await send<Res>(API, body)
   if (!r.success) throw new Error(r.error || 'Could not save that change.')
   return r

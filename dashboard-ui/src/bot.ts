@@ -41,6 +41,7 @@ export async function get<T>(url: string, timeoutMs = 30000, retry = true): Prom
   const plain = (e: unknown) => {
     if (timedOut(e)) return new Error('The server took too long to answer. Please try again.')
     if (dropped(e)) return new Error('Could not reach the server. Check your connection and try again.')
+    if (e instanceof SyntaxError) return new Error('The server sent an unexpected answer. Please try again.')
     return e
   }
   try {
@@ -63,17 +64,34 @@ export function skipIfBusy(fn: () => Promise<void>): () => Promise<void> {
   }
 }
 
-export async function post<T>(url: string, body: Record<string, string>, timeoutMs = 15000): Promise<T> {
+// Plain words for a failed request; a POST may have reached the server before it timed out, so say to check first.
+export function plainError(e: unknown, isPost = false): unknown {
+  if (e instanceof DOMException && e.name === 'AbortError') return new Error(isPost ? 'The server took too long to answer. If you were saving something, check whether it went through before trying again.' : 'The server took too long to answer. Please try again.')
+  if (e instanceof TypeError) return new Error('Could not reach the server. Check your connection and try again.')
+  if (e instanceof SyntaxError) return new Error('The server sent an unexpected answer. Please try again.')
+  return e
+}
+
+// One fetch that gives up after timeoutMs (no retry), failing with plainError.
+export async function fetchTimed(url: string, init: RequestInit = {}, timeoutMs = 30000): Promise<Response> {
   const ctrl = new AbortController()
   const t = setTimeout(() => ctrl.abort(), timeoutMs)
-  try {
-    const r = await fetch(url, {
-      method: 'POST', credentials: 'same-origin', signal: ctrl.signal,
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams(body).toString(),
-    })
-    return (await r.json()) as T
-  } finally { clearTimeout(t) }
+  try { return await fetch(url, { ...init, signal: ctrl.signal }) }
+  catch (e) { throw plainError(e, init.method === 'POST') }
+  finally { clearTimeout(t) }
+}
+
+export async function readJson<T>(r: Response): Promise<T> {
+  try { return (await r.json()) as T } catch (e) { throw plainError(e) }
+}
+
+export async function post<T>(url: string, body: Record<string, string>, timeoutMs = 30000): Promise<T> {
+  const r = await fetchTimed(url, {
+    method: 'POST', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(body).toString(),
+  }, timeoutMs)
+  return readJson<T>(r)
 }
 
 export const fetchOverview = () => get<Overview>('/api/bot/overview.php')

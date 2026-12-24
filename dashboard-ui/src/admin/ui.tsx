@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import Modal from '../components/Modal'
+import { fetchTimed } from '../bot'
 export { Switch, ToastBar, type Toast } from '../pages/commands/shared'
 
 // Admin endpoints answer JSON from public-admin/api (all behind _admin.php).
@@ -8,7 +9,7 @@ export type Res = { success: boolean; message?: string; [k: string]: unknown }
 export async function post<T = Res>(url: string, body: Record<string, string | number>): Promise<T> {
   const fd = new URLSearchParams()
   Object.entries(body).forEach(([k, v]) => fd.append(k, String(v)))
-  const r = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' }, body: fd.toString() })
+  const r = await fetchTimed(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Requested-With': 'XMLHttpRequest', Accept: 'application/json' }, body: fd.toString() }, 120000)
   if (r.status === 401) throw new Error('Your session expired. Sign in again.')
   if (r.status === 403) throw new Error('Admins only.')
   const t = await r.text()
