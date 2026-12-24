@@ -759,7 +759,18 @@ class V6Host:
                 await self.leave(tid, "reauth_needed")
                 self.resync_needed = True
 
+    # Channel bots never log in, so hand them the host's app token again whenever it has rotated
+    def share_app_token(self):
+        app_token = getattr(getattr(self.bot, "_http", None), "_app_token", None)
+        if not app_token:
+            return
+        for runtime in self.channels.values():
+            http = getattr(runtime.bot, "_http", None)
+            if http is not None and getattr(http, "_app_token", None) != app_token:
+                http._app_token = app_token
+
     async def reconcile(self):
+        self.share_app_token()
         await self.leave_dead_logins()
         rows = await self.fetch_rows()
         by_id = {str(r["twitch_user_id"]): r for r in rows}
@@ -23561,6 +23572,12 @@ async def hosted_stop():
         await asyncio.gather(*pending, return_exceptions=True)
     CH.scheduled_tasks.clear()
     CH.looped_tasks.clear()
+    # The channel bot holds its own HTTP client; it has no tokens of its own to save
+    if getattr(CH, "BOTS_TWITCH_BOT", None) is not None:
+        try:
+            await CH.BOTS_TWITCH_BOT.close(save_tokens=False)
+        except Exception as e:
+            CH.bot_logger.debug(f"Error closing the channel bot: {e}")
     if CH._shared_http_session is not None:
         try:
             await CH._shared_http_session.close()
