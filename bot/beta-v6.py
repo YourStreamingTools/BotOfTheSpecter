@@ -9267,6 +9267,9 @@ class TwitchBot(commands.AutoBot):
                             await send_chat_message(f"@{ctx.author.name} format: !tasktimer set <focus>/<break>/<cycles> (e.g. 50/10/4)")
                             return
                         focus, break_time, cycles = parsed
+                        if not (1 <= focus <= TIMER_MAX_MINUTES and 0 <= break_time <= TIMER_MAX_MINUTES // 2 and 1 <= cycles <= 100):
+                            await send_chat_message(f"@{ctx.author.name} focus can be up to {TIMER_MAX_MINUTES} minutes, breaks up to {TIMER_MAX_MINUTES // 2} and cycles up to 100.")
+                            return
                         await cursor.execute(
                             "UPDATE working_study_overlay_settings SET focus_minutes = %s, micro_break_minutes = %s, recharge_break_minutes = %s, cycle_count = %s",
                             (focus, break_time, break_time * 2, cycles)
