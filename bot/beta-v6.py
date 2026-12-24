@@ -1571,12 +1571,19 @@ def _split_pronouns(pronoun_str):
     return 'they', 'them'
 
 # Connect to database spam_pattern and fetch patterns
+SPAM_PATTERN_CACHE_SECONDS = 60
+_spam_pattern_cache = {"at": 0.0, "patterns": None}
+
+# The pattern table is shared by every channel, so one read a minute serves them all
 async def get_spam_patterns():
+    if _spam_pattern_cache["patterns"] is not None and time.monotonic() - _spam_pattern_cache["at"] < SPAM_PATTERN_CACHE_SECONDS:
+        return _spam_pattern_cache["patterns"]
     async with await CH.mysql_handler.get_connection(db_name="spam_pattern") as connection:
         async with connection.cursor(DictCursor) as cursor:
             await cursor.execute("SELECT spam_pattern FROM spam_patterns")
             results = await cursor.fetchall()
     compiled_patterns = [re.compile(re.escape(row["spam_pattern"]), re.IGNORECASE) for row in results if row["spam_pattern"]]
+    _spam_pattern_cache.update(at=time.monotonic(), patterns=compiled_patterns)
     return compiled_patterns
 
 # Setup Token Refresh
