@@ -8552,6 +8552,11 @@ class TwitchBot(commands.AutoBot):
                                 clip_data = await clip_response.json()
                                 clip_id = clip_data['data'][0]['id']
                                 clip_url = f"https://clips.twitch.tv/{clip_id}"
+                                # 202 only means Twitch started the clip; check it exists before posting the link
+                                if not await wait_for_clip(clip_id, headers):
+                                    CH.twitch_logger.error(f"Clip {clip_id} was not ready after waiting")
+                                    await send_chat_message("Twitch didn't finish creating that clip. Please try again.")
+                                    return
                                 await send_chat_message(f"{ctx.author.name} created a clip: {clip_url}")
                                 marker_description = f"Clip creation by {ctx.author.name}"
                                 if await make_stream_marker(marker_description):
@@ -23209,6 +23214,19 @@ async def wait_for_chat_send_slot():
                 await sleep(CHAT_SEND_WINDOW - (now - CH.chat_send_times[0]) + 0.05)
     finally:
         CH.chat_send_waiting -= 1
+
+# Twitch processes clips after accepting them; a clip that shows up in Get Clips is really there
+async def wait_for_clip(clip_id, headers, attempts=6, delay=3):
+    for _ in range(attempts):
+        await sleep(delay)
+        try:
+            async with httpClientSession() as session:
+                async with session.get('https://api.twitch.tv/helix/clips', headers=headers, params={"id": clip_id}, timeout=ClientTimeout(total=10)) as response:
+                    if response.status == 200 and (await response.json()).get('data'):
+                        return True
+        except Exception as e:
+            CH.twitch_logger.warning(f"Could not check clip {clip_id}: {e}")
+    return False
 
 # Function to send chat message via Twitch API
 async def send_chat_message(message, for_source_only=True, reply_parent_message_id=None):
