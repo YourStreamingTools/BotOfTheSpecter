@@ -1014,6 +1014,10 @@ AD_BREAK_CHAT_MAX_LINES = 300
 MAX_CHAT_MESSAGE_LENGTH = 500
 # A long message is split into at most this many chat lines; anything beyond is cut so one oversized reply (API text, AI output) can't flood chat
 MAX_CHAT_MESSAGE_PARTS = 3
+CHAT_SEND_WINDOW = 30
+CHAT_SEND_LIMIT = 90
+CHAT_SEND_LIMIT_CUSTOM = 18
+CHAT_SEND_MAX_WAITING = 50
 SSH_USERNAME = os.getenv('SSH_USERNAME')
 SSH_PASSWORD = os.getenv('SSH_PASSWORD')
 SSH_HOSTS = {
@@ -23176,6 +23180,25 @@ async def fetch_joke(blacklist):
             CH.api_logger.error(f"JokeAPI request failed (attempt {attempt + 1}): {e}")
     return None, "Couldn't fetch a joke right now. Please try again later."
 
+# Wait for room under Twitch's per-channel chat limit (20 per 30s, 100 as broadcaster or mod), keeping a little spare
+async def wait_for_chat_send_slot():
+    limit = CHAT_SEND_LIMIT_CUSTOM if CH.CUSTOM_MODE else CHAT_SEND_LIMIT
+    if CH.chat_send_waiting >= CHAT_SEND_MAX_WAITING:
+        return False
+    CH.chat_send_waiting += 1
+    try:
+        async with CH.chat_send_lock:
+            while True:
+                now = time.monotonic()
+                while CH.chat_send_times and now - CH.chat_send_times[0] >= CHAT_SEND_WINDOW:
+                    CH.chat_send_times.popleft()
+                if len(CH.chat_send_times) < limit:
+                    CH.chat_send_times.append(now)
+                    return True
+                await sleep(CHAT_SEND_WINDOW - (now - CH.chat_send_times[0]) + 0.05)
+    finally:
+        CH.chat_send_waiting -= 1
+
 # Function to send chat message via Twitch API
 async def send_chat_message(message, for_source_only=True, reply_parent_message_id=None):
     global CLIENT_ID, TWITCH_OAUTH_API_TOKEN, TWITCH_OAUTH_API_CLIENT_ID
@@ -23239,7 +23262,11 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
     # for_source_only keeps the line out of shared chat partners; Twitch rejects it with a user token, so self mode leaves it out
     if not CH.SELF_MODE:
         data["for_source_only"] = bool(for_source_only)
+    if not await wait_for_chat_send_slot():
+        CH.chat_logger.warning(f"Chat send queue is full; dropping message: {message}")
+        return False
     remember_pending_sent_text(message)
+    rate_limit = {}
     async def _get_shared_session():
         pass
         try:
@@ -23255,6 +23282,7 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
         try:
             async with session.post(url, headers=hdrs, json=data, timeout=10) as resp:
                 status = resp.status
+                rate_limit['reset'] = getattr(resp, 'headers', {}).get('Ratelimit-Reset')
                 try:
                     text = await resp.text()
                 except Exception:
@@ -23319,6 +23347,16 @@ async def send_chat_message(message, for_source_only=True, reply_parent_message_
                     text = resp_text2
                     CH.chat_logger.error(f"Retry failed after app token refresh: {status2} - {text}")
                     return False
+            if status == 429 and attempt < max_attempts:
+                try:
+                    wait = float(rate_limit.get('reset')) - time.time()
+                except (TypeError, ValueError):
+                    wait = 2.0
+                wait = min(max(wait, 1.0), CHAT_SEND_WINDOW)
+                CH.chat_logger.warning(f"Chat rate limited by Twitch; retrying in {wait:.1f}s. Attempt {attempt}/{max_attempts}")
+                await sleep(wait)
+                remember_pending_sent_text(message)
+                continue
             if status in retryable_statuses:
                 text = resp_text
                 CH.chat_logger.warning(f"Transient error sending chat message (status {status}): {text}. Attempt {attempt}/{max_attempts}")
@@ -23672,6 +23710,9 @@ def init_channel_state(CH, HOST_CONFIG):
     CH.stream_state_handled = {}
     CH.eventsub_resubscribed = {}
     CH.eventsub_session_id = None
+    CH.chat_send_times = deque()
+    CH.chat_send_lock = asyncio.Lock()
+    CH.chat_send_waiting = 0
     CH.stream_state_lock = asyncio.Lock()
     CH.stream_backstop_online_at = 0.0
     CH.recent_shoutouts = {}
