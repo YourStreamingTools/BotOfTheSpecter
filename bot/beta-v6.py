@@ -1844,7 +1844,6 @@ async def subscribe_to_events(session_id):
     ]
     chat_topics = [
         {"type": "channel.chat.notification", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "user_id": bot_user_id}},
-        {"type": "channel.chat.user_message_hold", "version": "1", "condition": {"broadcaster_user_id": CH.CHANNEL_ID, "user_id": bot_user_id}},
     ]
     def build_payloads(topics, headers):
         result = []
@@ -2913,18 +2912,6 @@ async def process_twitch_eventsub_message(message):
                 # AutoMod Message Hold Event
                 elif event_type == "automod.message.hold":
                     CH.event_logger.info(f"Got an AutoMod Message Hold: {event_data}")
-                    messageContent = event_data["message"]["text"]
-                    messageAuthor = event_data["user_name"]
-                    messageAuthorID = event_data["user_id"]
-                    messageHoldID = event_data["message_id"]
-                    matched = await find_spam_ban_match(messageAuthorID, messageContent)
-                    if matched:
-                        CH.twitch_logger.info(f"Spam pattern match from {messageAuthor} with ID {messageAuthorID}: {matched}")
-                        safe_create_task(deny_automod_message(messageHoldID))
-                        safe_create_task(punish_spam(messageAuthor, messageAuthorID, messageHoldID, event_data.get("user_login")))
-                # User Message Hold Event
-                elif event_type == "channel.chat.user_message_hold":
-                    CH.event_logger.info(f"Got a User Message Hold in Chat: {event_data}")
                     messageContent = event_data["message"]["text"]
                     messageAuthor = event_data["user_name"]
                     messageAuthorID = event_data["user_id"]
@@ -4434,14 +4421,6 @@ class TwitchBot(commands.AutoBot):
                     f"[COMMANDS] Failed to register {getattr(member, 'name', _attr_name)!r}: {reg_err}"
                 )
         CH.bot_logger.info(f"[COMMANDS] Registered {registered} AutoBot command(s) for TwitchIO 3.x")
-
-    async def event_token_refreshed(self, payload: twitchio.TokenRefreshedPayload) -> None:
-        pass
-        if payload.user_id == str(CH.CHANNEL_ID) or payload.user_id == str(BOT_ID):
-            CH.CHANNEL_AUTH = payload.token
-            CH.bot_logger.info(f"Token refreshed for user_id={payload.user_id}; CHANNEL_AUTH updated.")
-
-
 
     async def event_ready(self):
         try:
