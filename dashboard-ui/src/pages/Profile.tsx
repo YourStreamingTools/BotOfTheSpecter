@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import Combobox, { timezoneOptions } from '../components/Combobox'
-import { get, post } from '../bot'
+import { get, plainError, post } from '../bot'
 import { getConsent, onConsentChange, setConsent } from '../consent'
 
 const API = '/api/profile/profile.php'
@@ -101,7 +101,7 @@ export default function Profile() {
       if (!d.success) throw new Error(d.error || 'Could not update your deletion request. Please try again.')
       setDeletion(d)
       setToast({ ok: true, text: d.message || 'Saved.' })
-    } catch (x) { setToast({ ok: false, text: (x as Error).message || 'Could not update your deletion request. Please try again.' }) }
+    } catch (x) { setToast({ ok: false, text: (plainError(x, true) as Error).message || 'Could not update your deletion request. Please try again.' }) }
     setBusy('')
   }
 

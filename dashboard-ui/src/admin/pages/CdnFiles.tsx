@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import Modal from '../../components/Modal'
 import { LoadErr, Loading, ToastBar, useLoad, type Toast } from '../ui'
+import { plainError } from '../../bot'
 
 // Port of dashboard/admin/cdn_files.php: store select, breadcrumb, Upload / New Folder (super admin),
 // listing with folders (per-user root shows the matching user or a No account badge) and files
@@ -12,7 +13,8 @@ type Dlg = { kind: 'delete'; key: string; folder: boolean; name: string } | { ki
 const API = '/api/cdn_files.php'
 async function call(data: Record<string, string>, file?: File) {
   const fd = new FormData(); Object.entries(data).forEach(([k, v]) => fd.append(k, v)); if (file) fd.append('file', file)
-  const r = await fetch(API, { method: 'POST', body: fd, credentials: 'same-origin' }); return r.json()
+  try { const r = await fetch(API, { method: 'POST', body: fd, credentials: 'same-origin' }); return await r.json() }
+  catch (e) { throw plainError(e, true) }
 }
 const when = (t: string | number) => { const d = new Date(typeof t === 'number' ? t * 1000 : t); return isNaN(+d) ? String(t) : d.toLocaleString() }
 

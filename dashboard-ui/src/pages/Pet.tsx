@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import Combobox from '../components/Combobox'
 import Modal from '../components/Modal'
 import { UrlReveal } from '../components/UrlReveal'
-import { get } from '../bot'
+import { get, plainError } from '../bot'
 import { Counter, Switch, ToastBar, send, type Toast } from './commands/shared'
 
 // Port of dashboard/pet.php. Everything comes from public/api/pet/pet.php
@@ -362,7 +362,7 @@ function UploadModal({ page, animOpts, onClose, onDone, toast }: { page: Page; a
       const j = await r.json() as Res
       if (!j.success) throw new Error(j.error || 'Upload failed. Try again.')
       toast({ kind: 'ok', text: `${name} uploaded. The overlay picks it up right away.` }); onDone()
-    } catch (x) { setErr((x as Error).message || 'Upload failed. Try again.') }
+    } catch (x) { setErr((plainError(x, true) as Error).message || 'Upload failed. Try again.') }
     setBusy(false)
   }
   const n = (k: keyof typeof v) => <div className="fld"><label htmlFor={`pu-${k}`}>{lim[k][2]}</label><input id={`pu-${k}`} className={`input${bad(k) ? ' is-bad' : ''}`} type="number" inputMode="numeric" min={lim[k][0]} max={lim[k][1]} value={v[k]} onChange={(e) => setV({ ...v, [k]: e.target.value })} />{bad(k) && <small className="counter over">Enter {bad(k)}.</small>}</div>

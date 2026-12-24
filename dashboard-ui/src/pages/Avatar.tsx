@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import Combobox from '../components/Combobox'
 import { UrlReveal } from '../components/UrlReveal'
-import { get } from '../bot'
+import { get, plainError } from '../bot'
 import { Switch, ToastBar, send, type Toast } from './commands/shared'
 import { SpecterAvatarWeather } from './avatar/weather.gen.js'
 
@@ -221,7 +221,7 @@ function Frames({ page, store, onUp, toast }: { page: Page; store: Storage | nul
       if (!j.success || !j.url) throw new Error(j.message || (j.error && j.error !== 'invalid_slot' ? j.error : 'Upload failed. Try again.'))
       onUp(slot, j.url, j.filename || file.name, typeof j.storage_used === 'number' ? { storage_used: j.storage_used, max_storage: j.max_storage!, storage_percentage: j.storage_percentage! } : undefined)
       toast({ kind: 'ok', text: 'Frame uploaded. The overlay picks it up when it next loads.' })
-    } catch (e) { toast({ kind: 'err', text: (e as Error).message || 'Upload failed. Try again.' }) }
+    } catch (e) { toast({ kind: 'err', text: (plainError(e, true) as Error).message || 'Upload failed. Try again.' }) }
     setBusy(null)
   }
   const p = store ? Math.max(0, Math.min(100, store.storage_percentage)) : 0, level = p >= 90 ? 'err' : p >= 70 ? 'warn' : 'ok'

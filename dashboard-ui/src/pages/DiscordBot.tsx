@@ -1,5 +1,5 @@
 import { Children, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { get } from '../bot'
+import { plainError, get } from '../bot'
 import Modal from '../components/Modal'
 import Combobox, { type ComboOption } from '../components/Combobox'
 import { Switch, ToastBar, send, type Toast } from './commands/shared'
@@ -102,7 +102,7 @@ export default function DiscordBot() {
       const r = await res.json() as { success: boolean; message?: string; error?: string }
       if (!r.success) throw new Error(r.message || r.error || 'That did not save. Please try again.')
       setToast({ kind: 'ok', text: r.message || 'Configuration saved successfully' }); after?.()
-    } catch (e) { setToast({ kind: 'err', text: `Failed to save: ${errText(e)}` }) }
+    } catch (e) { setToast({ kind: 'err', text: `Failed to save: ${errText(plainError(e, true))}` }) }
     setBusy('')
   }
   async function feature(name: string, value: boolean) {
@@ -113,7 +113,7 @@ export default function DiscordBot() {
       const r = await res.json() as { success: boolean; message?: string; error?: string }
       if (!r.success) throw new Error(r.message || r.error)
       setToast({ kind: 'ok', text: 'Setting updated successfully' })
-    } catch (e) { setP((x) => x && { ...x, features: { ...x.features, [name]: !value } }); setToast({ kind: 'err', text: errText(e) }) }
+    } catch (e) { setP((x) => x && { ...x, features: { ...x.features, [name]: !value } }); setToast({ kind: 'err', text: errText(plainError(e, true)) }) }
   }
   if (!p) return <div className="page cmds dc">{err ? <div className="notice notice-err" role="alert"><i className="fas fa-triangle-exclamation" /> <span>{err}</span></div> : <section className="card" aria-busy="true">{[0, 1, 2].map((i) => <span key={i} className="skel skel-line" />)}</section>}</div>
   const v = p.values, linked = p.is_linked && !p.needs_relink, ready = linked && p.has_guild && (!p.act_as || !!p.act_as_edit)

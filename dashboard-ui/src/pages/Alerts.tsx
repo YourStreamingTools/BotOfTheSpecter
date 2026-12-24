@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import Modal from '../components/Modal'
 import { BgSwatches, ExpandButton, ExpandLayer, SNAP_LINES, SnapGuides, snapAxis, useExpandLayer } from '../components/OverlayCanvas'
 import Combobox, { type ComboOption } from '../components/Combobox'
-import { get } from '../bot'
+import { get, plainError } from '../bot'
 import { hasConsent } from '../consent'
 import { Switch, ToastBar, VarsHelp, send, type Toast } from './commands/shared'
 import {
@@ -501,7 +501,7 @@ function Editor({ a, page, lib, setLib, reloadLibrary, rewards, testMedia, voice
       const fn = r.filename, snd = ext(fn) === 'mp3'
       setLib((l) => (snd ? { ...l, sounds: l.sounds.includes(fn) ? l.sounds : [...l.sounds, fn] } : { ...l, images: l.images.includes(fn) ? l.images : [...l.images, fn] }))
       set(upKind.current === 'sound' ? { alert_sound: fn } : { alert_image: fn })
-    } catch (e) { toast({ kind: 'err', text: (e as Error).message || 'Upload failed.' }) } finally { setUploading(false) }
+    } catch (e) { toast({ kind: 'err', text: (plainError(e, true) as Error).message || 'Upload failed.' }) } finally { setUploading(false) }
   }
   async function test() {
     if (dirty) { setMsg('The live test plays your saved settings. Save your changes, then send the test.'); return }
