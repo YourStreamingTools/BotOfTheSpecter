@@ -992,7 +992,47 @@ $needsReauth = false;
 $canUpload = false;
 $youtubeJobs = [];
 
-$list = streamApiRequest($streamApiBase, $streamUserApiKey, '/api/me/recordings', $streamApiTimeout);
+// The page polls every 5s and may be open in several tabs, so one stream-server answer is shared for 4s.
+// While another request is already fetching, or the stream server fails, the last good answer (up to a minute old) is used instead of waiting.
+function beta_stream_recordings(string $base, string $apiKey, int $timeout, int $userId): array
+{
+    $dir = '/var/www/cache/stream_recordings';
+    $file = $dir . '/' . $userId . '.json';
+    $read = function () use ($file) {
+        if (!is_file($file)) return null;
+        $c = json_decode((string) @file_get_contents($file), true);
+        return is_array($c) && isset($c['body'], $c['at']) ? $c : null;
+    };
+    $cached = $userId > 0 ? $read() : null;
+    if ($cached && time() - (int) $cached['at'] < 4) {
+        return ['ok' => true, 'error' => '', 'http' => 200, 'body' => $cached['body']];
+    }
+    $lock = null;
+    if ($userId > 0) {
+        if (!is_dir($dir)) @mkdir($dir, 0755, true);
+        $lock = @fopen($file . '.lock', 'c');
+        if ($lock && !flock($lock, LOCK_EX | LOCK_NB)) {
+            fclose($lock);
+            $lock = null;
+            if ($cached && time() - (int) $cached['at'] < 60) {
+                return ['ok' => true, 'error' => '', 'http' => 200, 'body' => $cached['body']];
+            }
+        }
+    }
+    $res = streamApiRequest($base, $apiKey, '/api/me/recordings', $timeout);
+    if ($userId > 0 && $res['ok']) {
+        @file_put_contents($file, json_encode(['at' => time(), 'body' => (string) $res['body']]), LOCK_EX);
+    } elseif ($userId > 0 && $cached && time() - (int) $cached['at'] < 60) {
+        $res = ['ok' => true, 'error' => '', 'http' => 200, 'body' => $cached['body']];
+    }
+    if ($lock) {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+    return $res;
+}
+
+$list = beta_stream_recordings($streamApiBase, $streamUserApiKey, $streamApiTimeout, $userId);
 if (!$list['ok']) {
     $remoteFileError = t('recording_error_could_not_connect');
 } else {

@@ -34,21 +34,32 @@ async function getOnce<T>(url: string, timeoutMs: number): Promise<T> {
   } finally { clearTimeout(t) }
 }
 
-// A GET that waits up to 30s, tries once more if it timed out or the network dropped, and fails with plain words.
-export async function get<T>(url: string, timeoutMs = 30000): Promise<T> {
+// A GET that waits up to 30s, tries once more if it timed out or the network dropped (not for polls: the next tick is the retry), and fails with plain words.
+export async function get<T>(url: string, timeoutMs = 30000, retry = true): Promise<T> {
   const timedOut = (e: unknown) => e instanceof DOMException && e.name === 'AbortError'
   const dropped = (e: unknown) => e instanceof TypeError
+  const plain = (e: unknown) => {
+    if (timedOut(e)) return new Error('The server took too long to answer. Please try again.')
+    if (dropped(e)) return new Error('Could not reach the server. Check your connection and try again.')
+    return e
+  }
   try {
     return await getOnce<T>(url, timeoutMs)
   } catch (e) {
-    if (!timedOut(e) && !dropped(e)) throw e
+    if (!retry || (!timedOut(e) && !dropped(e))) throw plain(e)
     try {
       return await getOnce<T>(url, timeoutMs)
-    } catch (e2) {
-      if (timedOut(e2)) throw new Error('The server took too long to answer. Please try again.')
-      if (dropped(e2)) throw new Error('Could not reach the server. Check your connection and try again.')
-      throw e2
-    }
+    } catch (e2) { throw plain(e2) }
+  }
+}
+
+// Wraps a poll so a tick is skipped while the previous one is still waiting on the server.
+export function skipIfBusy(fn: () => Promise<void>): () => Promise<void> {
+  let busy = false
+  return async () => {
+    if (busy) return
+    busy = true
+    try { await fn() } finally { busy = false }
   }
 }
 

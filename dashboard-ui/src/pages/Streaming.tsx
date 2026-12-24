@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { get } from '../bot'
+import { get, skipIfBusy } from '../bot'
 import Modal from '../components/Modal'
 import { ToastBar, send, type Toast } from './commands/shared'
 import { Confirm } from './insights/shared'
@@ -62,11 +62,14 @@ export default function Streaming() {
   useEffect(() => { const f = () => { setTab(readTab()); setHashTick((n) => n + 1) }; addEventListener('popstate', f); return () => removeEventListener('popstate', f) }, [])
   // The live page polls every 5 seconds for downloads, uploads and the file list.
   const poll = useRef<() => Promise<void>>(async () => {})
-  poll.current = async () => {
+  const pollGap = useRef(5000)
+  const pollOnce = useRef(skipIfBusy(async () => {
     if (document.hidden) return
-    try { const r = await get<Poll>(`${API}?ajax=vods&_ts=${Date.now()}`, 20000); setP((o) => o && { ...o, rerun_candidates: r.rerun_candidates ?? o.rerun_candidates, rows: r.rows, stats: r.stats, vod_states: { ...o.vod_states, ...r.vod_states }, pulls: r.pulls, remoteFileError: r.remoteFileError, youtube_jobs: r.youtube_jobs, s3_jobs: r.s3_jobs, can_upload: r.can_upload, can_s3: r.can_s3 }) } catch { /* next tick */ }
-  }
-  useEffect(() => { const t = setInterval(() => poll.current(), 5000); return () => clearInterval(t) }, [])
+    try { const r = await get<Poll>(`${API}?ajax=vods&_ts=${Date.now()}`, 20000, false); pollGap.current = 5000; setP((o) => o && { ...o, rerun_candidates: r.rerun_candidates ?? o.rerun_candidates, rows: r.rows, stats: r.stats, vod_states: { ...o.vod_states, ...r.vod_states }, pulls: r.pulls, remoteFileError: r.remoteFileError, youtube_jobs: r.youtube_jobs, s3_jobs: r.s3_jobs, can_upload: r.can_upload, can_s3: r.can_s3 }) } catch { pollGap.current = 15000 /* slow or failing: ease off, keep the last list */ }
+  }))
+  poll.current = () => pollOnce.current()
+  // One poll at a time; after a slow or failed one the next waits 15s, and a good one returns it to 5s.
+  useEffect(() => { let t = 0, stop = false; const tick = async () => { await poll.current(); if (!stop) t = window.setTimeout(tick, pollGap.current) }; t = window.setTimeout(tick, 5000); return () => { stop = true; clearTimeout(t) } }, [])
   useEffect(() => { if (p && tab === 'setup' && location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView({ block: 'start' }) }, [!!p, tab, hashTick])
   function go(t: Tab) { setTab(t); history.pushState(null, '', `/streaming?tab=${t}`) }
   async function act(key: string, body: Record<string, string>, after: 'poll' | 'load' = 'poll') {

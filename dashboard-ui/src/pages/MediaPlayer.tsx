@@ -2,7 +2,7 @@ import { UrlReveal } from '../components/UrlReveal'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import Modal from '../components/Modal'
 import Combobox from '../components/Combobox'
-import { get } from '../bot'
+import { get, skipIfBusy } from '../bot'
 import { Switch, ToastBar, send, type Toast } from './commands/shared'
 import SpotifyAccount from './SpotifyAccount'
 
@@ -63,7 +63,8 @@ export default function MediaPlayer() {
   useEffect(() => { load() }, [])
   // The live page hears MEDIA_QUEUE_UPDATE over the websocket; beta reads the same rows every 5s.
   useEffect(() => {
-    const t = setInterval(async () => { if (!visible()) return; try { const r = await get<{ success: boolean; queue: Queue }>(`${API}?beta=queue`); if (r.success) setQ(r.queue) } catch { /* keep the last queue */ } }, 5000)
+    const tick = skipIfBusy(async () => { if (!visible()) return; try { const r = await get<{ success: boolean; queue: Queue }>(`${API}?beta=queue`, 30000, false); if (r.success) setQ(r.queue) } catch { /* keep the last queue */ } })
+    const t = setInterval(tick, 5000)
     return () => clearInterval(t)
   }, [])
   async function post(body: Record<string, string>) {
@@ -281,13 +282,14 @@ function SpotifyCard({ actAs }: { actAs: boolean }) {
   const holdVol = useRef(0)
   const spVolRef = useCommit((v) => { holdVol.current = Date.now() + 3000; call('volume', { value: String(v) }) })
   const poll = async () => {
-    try { const r = await get<Sp>(`${SPOTIFY}?action=state`); setSt(r); setProg(r.progress_ms || 0); if (Date.now() > holdVol.current && r.device) setVol(r.device.volume_percent); setMsg(!r.success || !r.active || !r.track ? SP_ERR.no_device : '') }
+    try { const r = await get<Sp>(`${SPOTIFY}?action=state`, 30000, false); setSt(r); setProg(r.progress_ms || 0); if (Date.now() > holdVol.current && r.device) setVol(r.device.volume_percent); setMsg(!r.success || !r.active || !r.track ? SP_ERR.no_device : '') }
     catch { setSt((s) => s || { success: false }); setMsg((m) => m || SP_ERR.generic) }
   }
   useEffect(() => {
     if (actAs) return
     poll()
-    const p = setInterval(() => { if (visible()) poll() }, 5000)
+    const guarded = skipIfBusy(poll)
+    const p = setInterval(() => { if (visible()) guarded() }, 5000)
     const onVis = () => { if (visible()) poll() }
     document.addEventListener('visibilitychange', onVis)
     return () => { clearInterval(p); document.removeEventListener('visibilitychange', onVis) }

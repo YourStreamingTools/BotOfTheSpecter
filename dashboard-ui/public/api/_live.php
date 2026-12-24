@@ -19,6 +19,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
     if ($betaStorageUser !== '') {
         register_shutdown_function(function () use ($betaStorageUser) {
             require_once __DIR__ . '/_storage_walk.php';
+            @unlink('/var/www/cache/stream_recordings/' . (int) ($_SESSION['user_id'] ?? 0) . '.json');
             if (!empty($GLOBALS['beta_storage_rebuild'])) {
                 if (function_exists('fastcgi_finish_request')) fastcgi_finish_request();
                 beta_storage_refresh($betaStorageUser);

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { get } from '../bot'
+import { get, skipIfBusy } from '../bot'
 import { send, Switch, ToastBar, type Toast } from './commands/shared'
 import { Confirm } from './insights/shared'
 import { Masonry } from './DiscordBot'
@@ -359,7 +359,7 @@ function Shoutouts({ c }: { c: Ctx }) {
   const { p, act, busy, ro } = c
   const [m, setM] = useState(String(p.shoutouts.cooldown_minutes || 60)), [tr, setTr] = useState(p.shoutouts.tracking || [])
   useEffect(() => setTr(p.shoutouts.tracking || []), [p])
-  useEffect(() => { const h = setInterval(() => { if (document.visibilityState === 'visible') get<{ success: boolean; shoutouts: P['shoutouts'] }>(`${API}?part=shoutouts`).then((r) => r.success && setTr(r.shoutouts.tracking || [])).catch(() => {}) }, 15000); return () => clearInterval(h) }, [])
+  useEffect(() => { const tick = skipIfBusy(() => get<{ success: boolean; shoutouts: P['shoutouts'] }>(`${API}?part=shoutouts`, 30000, false).then((r) => { if (r.success) setTr(r.shoutouts.tracking || []) }).catch(() => {})); const h = setInterval(() => { if (document.visibilityState === 'visible') tick() }, 15000); return () => clearInterval(h) }, [])
   const ok = /^\d+$/.test(m) && +m >= 60 && +m <= 10080
   const rows = [...tr].sort((a, b) => b.shoutout_time.localeCompare(a.shoutout_time))
   return <>

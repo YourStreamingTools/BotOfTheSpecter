@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import Modal from '../components/Modal'
 import Combobox from '../components/Combobox'
-import { get } from '../bot'
+import { get, skipIfBusy } from '../bot'
 import { Switch, ToastBar, send, type Toast } from './commands/shared'
 import { UrlReveal } from '../components/UrlReveal'
 import { ColourField, colourOk } from './Overlays'
@@ -47,7 +47,7 @@ export default function Music() {
   const refresh = async (spin = false) => {
     if (spin) setBusy('refresh')
     try {
-      const r = await get<State>(`${API}?beta=state`); setSt(r)
+      const r = await get<State>(`${API}?beta=state`, 30000, !!spin); setSt(r)
       if (r.settings) { if (r.settings.volume !== null && !local) setVol(r.settings.volume); setRep(r.settings.repeat); setShf(r.settings.shuffle) }
       if (!local && r.connected) { setNp(r.now_playing ? { title: clean(r.now_playing.title), artist: r.now_playing.artist } : null); setCur(r.now_playing?.file ?? null); setPlaying(!!r.now_playing) }
     } catch { setSt({ success: false, connected: false }) }
@@ -55,7 +55,7 @@ export default function Music() {
   }
   useEffect(() => { load(); refresh() }, []) // eslint-disable-line react-hooks/exhaustive-deps
   // The live page keeps a socket open; beta asks the same questions every 15s while the tab is visible.
-  useEffect(() => { if (local) return; const t = setInterval(() => { if (visible()) refresh() }, 15000); return () => clearInterval(t) }, [local]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (local) return; const guarded = skipIfBusy(() => refresh()); const t = setInterval(() => { if (visible()) guarded() }, 15000); return () => clearInterval(t) }, [local]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const source: Source = list?.music_source ?? 'system'
   const tracks = useMemo<Track[]>(() => !list ? [] : [
