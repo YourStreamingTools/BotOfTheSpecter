@@ -352,7 +352,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['action']) && isset($_P
     $success = false;
     $output = '';
     // Define allowed services
-    $allowedServices = ['discordbot.service', 'v6-host.service', 'bots-api.service', 'bots-caddy.service', 'fastapi.service', 'api-caddy.service', 'websocket.service', 'websocket-control.service', 'yourchat-piper.service', 'ws-caddy.service', 'mysql.service', 'sql-api.service', 'sql-caddy.service', 'export_queue_worker.service', 'twitch-recorder.service', 'stream.service', 'rerun-scheduler.service', 'caddy.service'];
+    $allowedServices = ['discordbot.service', 'specterbot.service', 'bots-api.service', 'bots-caddy.service', 'fastapi.service', 'api-caddy.service', 'websocket.service', 'websocket-control.service', 'yourchat-piper.service', 'ws-caddy.service', 'mysql.service', 'sql-api.service', 'sql-caddy.service', 'export_queue_worker.service', 'twitch-recorder.service', 'stream.service', 'rerun-scheduler.service', 'caddy.service'];
     // Some allowed "service" identifiers are dashboard-only aliases so the same real unit name
     // (e.g. caddy.service) can be routed to different hosts; map alias -> actual systemd unit here.
     $serviceUnitOverrides = [
@@ -439,7 +439,7 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['action']) && isset($_P
                     if ($success && empty(trim($output))) {
                         $serviceNames = [
                             'discordbot.service' => 'Discord Bot',
-                            'v6-host.service' => 'Twitch Bot v6 Host',
+                            'specterbot.service' => 'SpecterSystems Bot',
                             'bots-api.service' => 'Bots API',
                             'bots-caddy.service' => 'CADDY — BOTS SERVER',
                             'fastapi.service' => 'FastAPI',
@@ -1860,9 +1860,9 @@ ob_start();
                             <div><span class="sp-badge sp-badge-grey" id="v6-host-pid" aria-busy="true"><span class="sp-skeleton-badge" aria-hidden="true" style="width:3.2rem;"></span></span></div>
                         </div>
                         <div class="sp-btn-group" style="margin-top:1rem;" id="v6-host-buttons">
-                            <button type="button" class="sp-btn sp-btn-success sp-btn-sm" onclick="controlService('v6-host.service', 'start')" disabled><span class="icon"><i class="fas fa-play"></i></span></button>
-                            <button type="button" class="sp-btn sp-btn-danger sp-btn-sm" onclick="controlService('v6-host.service', 'stop')" disabled><span class="icon"><i class="fas fa-stop"></i></span></button>
-                            <button type="button" class="sp-btn sp-btn-warning sp-btn-sm" onclick="controlService('v6-host.service', 'restart')" disabled><span class="icon"><i class="fas fa-redo"></i></span></button>
+                            <button type="button" class="sp-btn sp-btn-success sp-btn-sm" onclick="controlService('specterbot.service', 'start')" disabled><span class="icon"><i class="fas fa-play"></i></span></button>
+                            <button type="button" class="sp-btn sp-btn-danger sp-btn-sm" onclick="controlService('specterbot.service', 'stop')" disabled><span class="icon"><i class="fas fa-stop"></i></span></button>
+                            <button type="button" class="sp-btn sp-btn-warning sp-btn-sm" onclick="controlService('specterbot.service', 'restart')" disabled><span class="icon"><i class="fas fa-redo"></i></span></button>
                         </div>
                     </div>
                 </div>
@@ -2775,7 +2775,7 @@ document.addEventListener('DOMContentLoaded', function() {
     }
     const serviceConfig = {
         'discordbot.service': { statusKey: 'discordbot', statusId: 'discord-status', pidId: 'discord-pid', buttonsId: 'discord-buttons' },
-        'v6-host.service': { statusKey: 'v6_host', statusId: 'v6-host-status', pidId: 'v6-host-pid', buttonsId: 'v6-host-buttons' },
+        'specterbot.service': { statusKey: 'v6_host', statusId: 'v6-host-status', pidId: 'v6-host-pid', buttonsId: 'v6-host-buttons' },
         'bots-api.service': { statusKey: 'bots_api', statusId: 'bots-api-status', pidId: 'bots-api-pid', buttonsId: 'bots-api-buttons' },
         'bots-caddy.service': { statusKey: 'bots_caddy', statusId: 'bots-caddy-status', pidId: 'bots-caddy-pid', buttonsId: 'bots-caddy-buttons' },
         'fastapi.service': { statusKey: 'fastapi', statusId: 'api-status', pidId: 'api-pid', buttonsId: 'api-buttons' },

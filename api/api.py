@@ -562,7 +562,7 @@ async def _get_twitch_profile_images(logins) -> dict:
 BOT_SCRIPT_PATHS = {
     "stable": "bot.py",
     "beta": "beta.py",
-    "v6": "beta-v6.py",
+    "v6": "specterbot.py",
     "kick": "kick.py",
 }
 

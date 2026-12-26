@@ -23,7 +23,6 @@ const PLANS: Plan[] = [
     features: [
       { text: '!song Command', tip: 'Use this command to view what song is playing in chat. (NOT REQUIRED FOR SPOTIFY)' },
       { text: 'Full Support', tip: 'Get priority assistance and support for any bot-related issues.' },
-      { text: 'Exclusive Beta Features', tip: 'Early access to new and experimental bot features.' },
     ] },
   { key: '2000', name: 'Twitch Tier 2', price: '$9.99 USD', icon: 'fas fa-crown', mod: 't2', storage: 100, sounds: 30,
     storageTip: 'Store more of your own sound effects and music files for alerts and walk-on sounds.',

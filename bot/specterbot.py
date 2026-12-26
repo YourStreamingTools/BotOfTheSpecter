@@ -1472,9 +1472,9 @@ async def get_website_twitch_app_credentials(force_refresh=False):
 
 async def announce_ready():
     if CH.HOST_CONFIG.get("announce") == "joined":
-        message = f"SpecterSystems joined your channel, connected and ready! Running V{VERSION} {CH.SYSTEM}"
+        message = f"SpecterSystems joined your channel, connected and ready! Running V{VERSION}"
     else:
-        message = f"SpecterSystems restarted, connected and ready! Running V{VERSION} {CH.SYSTEM}"
+        message = f"SpecterSystems restarted, connected and ready! Running V{VERSION}"
     for attempt in range(ANNOUNCE_ATTEMPTS):
         if attempt:
             await sleep(ANNOUNCE_RETRY_SECONDS)
@@ -3460,20 +3460,11 @@ async def SYSTEM_UPDATE(data):
             async with session.get("https://api.botofthespecter.com/versions") as response:
                 if response.status == 200:
                     version_data = await response.json()
-                    # Select appropriate version based on SYSTEM variable
-                    if CH.SYSTEM == "BETA":
-                        latest_version = version_data.get("beta_version")
-                    # Custom-mode bots run this same v6 code
-                    elif CH.SYSTEM in ("V6", "CUSTOM"):
-                        latest_version = version_data.get("v6_version") or version_data.get("beta_version")
-                    elif CH.SYSTEM == "STABLE":
-                        latest_version = version_data.get("stable_version")
-                    else:
-                        CH.websocket_logger.error(f"Unknown SYSTEM value: {CH.SYSTEM}")
-                        return
+                    # v6_version is the older name for the same field
+                    latest_version = version_data.get("specter_systems") or version_data.get("v6_version")
                     # Only send message if versions differ
                     if latest_version and latest_version != VERSION:
-                        message = f"I have a new update ready ({latest_version}), please restart me from the dashboard when you are ready."
+                        message = f"I have a new update ready (V{latest_version}). It will be applied automatically."
                         await send_chat_message(message)
                         CH.websocket_logger.info(f"Update notification sent for version {latest_version}")
                     else:
@@ -5930,7 +5921,7 @@ class TwitchBot(commands.AutoBot):
                         uptime_hours, remainder = divmod(uptime.seconds, 3600)
                         uptime_minutes, _ = divmod(remainder, 60)
                         # Build the message
-                        message = f"The version that I'm currently running is V{VERSION} {CH.SYSTEM}. "
+                        message = f"The version that I'm currently running is SpecterSystems V{VERSION}. "
                         message += "I've been running for: "
                         if uptime_days == 1:
                             message += f"1 day, "
@@ -11232,21 +11223,20 @@ class TwitchBot(commands.AutoBot):
                     async with session.get(API_URL, headers={'accept': 'application/json'}) as response:
                         if response.status == 200:
                             data = await response.json()
-                            # Custom-mode bots run this same v6 code, so they follow the v6 version
-                            version_key = 'v6_version' if CH.SYSTEM in ('V6', 'CUSTOM') else f'{CH.SYSTEM.lower()}_version'
-                            remote_version = data.get(version_key, '').strip()
+                            # v6_version is the older name for the same field
+                            remote_version = str(data.get('specter_systems') or data.get('v6_version') or '').strip()
                             if remote_version and remote_version != f"{VERSION}":
                                 # Compare number by number so versions with two or four parts (e.g. 5.8 or 6.0.0.1) work too
                                 remote_parts = tuple(int(n) for n in re.findall(r'\d+', remote_version))
                                 local_parts = tuple(int(n) for n in re.findall(r'\d+', str(VERSION)))
                                 if remote_parts > local_parts:
-                                    message = f"A new {CH.SYSTEM.lower()} update (V{remote_version}) is available. Please head over to the website and restart the bot. You are currently running V{VERSION}."
+                                    message = f"A new SpecterSystems update (V{remote_version}) is available and will be applied automatically. You are currently running V{VERSION}."
                                 else:
-                                    message = f"There is no {CH.SYSTEM.lower()} update pending. You are currently running V{VERSION}."
-                                CH.bot_logger.info(f"Bot {CH.SYSTEM.lower()} update available. (V{remote_version})")
+                                    message = f"There is no SpecterSystems update pending. You are currently running V{VERSION}."
+                                CH.bot_logger.info(f"SpecterSystems version check: the API lists (V{remote_version})")
                                 await send_chat_message(message)
                             else:
-                                message = f"There is no {CH.SYSTEM.lower()} update pending. You are currently running V{VERSION}."
+                                message = f"There is no SpecterSystems update pending. You are currently running V{VERSION}."
                                 CH.bot_logger.info(f"{message}")
                                 await send_chat_message(message)
                         else:
@@ -23640,7 +23630,7 @@ async def hosted_stop():
         CH._shared_http_session = None
 
 
-# Pet module (modules/pet.py) is shared by beta.py and beta-v6.py, so hand it this bot's own helpers
+# Pet module (modules/pet.py) is a separate file, so hand it this bot's own helpers
 class _CurrentChannelLogger:
     # The pet module is shared by every channel, so it logs through whichever channel is running the call
     def __getattr__(self, name):

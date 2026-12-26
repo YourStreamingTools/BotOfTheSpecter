@@ -7,11 +7,9 @@ type: project
 # BotOfTheSpecter BOT System - Complete Architecture
 
 ## Overview
-Three-version Twitch chat bot system based on TwitchIO:
-- **bot.py (v5.7.7 STABLE)**: Production bot, TwitchIO 2.10.0, never changed except critical bugs
-- **beta.py (v5.8 BETA)**: Testing ground for features before stable release, TwitchIO 2.10.0
-- **beta-v6.py (v6.0 REWRITE)**: Major rewrite using TwitchIO 3.3.3 with native EventSub support (`from twitchio import eventsub`; docs https://twitchio.dev/en/stable/)
-  - **Multi-channel host (since 2026-12-07)**: `python beta-v6.py` is the **v6 host** (the whole bot, no `-channel` flags) (`v6-host.service`, one process like the Discord bot). It polls `website.users.v6_joined`, keeps ONE shared Twitch conduit (TwitchIO `AutoBot`), and serves every joined channel from one shared copy of the code; per-channel state lives on a `ChannelState` reached as `CH.<name>` (a ContextVar picks the active channel; `init_channel_state`, `hosted_prepare`, `hosted_stop`). Chat arrives on the host and is routed by `payload.broadcaster.id`. A channel joins when `v6_joined=1` AND Specter is a mod (self mode and Specter's own channel skip the mod check); losing mod leaves, regaining it rejoins; unknown Helix answers never remove a channel. Status is written to `users.v6_status` (`joined`, `joining`, `checking`, `not_mod`, `leaving`, `left`, `reauth_needed`, `error`). A host restart reloads the code for every channel.
+One Twitch bot, **SpecterSystems** (`./bot/specterbot.py`, called `beta-v6.py` until 2026-12-26). `bot.py` and `beta.py` are retired in `./bot/retired/`; mentions of them below are history.
+- **specterbot.py (v6.0)**: uses TwitchIO 3.3.3 with native EventSub support (`from twitchio import eventsub`; docs https://twitchio.dev/en/stable/)
+  - **Multi-channel host (since 2026-12-07)**: `python specterbot.py` is the **v6 host** (the whole bot, no `-channel` flags) (`specterbot.service`, one process like the Discord bot). It polls `website.users.v6_joined`, keeps ONE shared Twitch conduit (TwitchIO `AutoBot`), and serves every joined channel from one shared copy of the code; per-channel state lives on a `ChannelState` reached as `CH.<name>` (a ContextVar picks the active channel; `init_channel_state`, `hosted_prepare`, `hosted_stop`). Chat arrives on the host and is routed by `payload.broadcaster.id`. A channel joins when `v6_joined=1` AND Specter is a mod (self mode and Specter's own channel skip the mod check); losing mod leaves, regaining it rejoins; unknown Helix answers never remove a channel. Status is written to `users.v6_status` (`joined`, `joining`, `checking`, `not_mod`, `leaving`, `left`, `reauth_needed`, `error`). A host restart reloads the code for every channel.
   - **Stable/beta cannot run on a channel while `v6_joined=1`** (PHP guard in `bot_action.php`; joining stops any stable/beta process). **No further beta work after v6**: beta.py is retired.
   - Beta dashboard `Bot.tsx`: v6 shows one dynamic "Join my channel" / "Leave my channel" button (`bot_action.php` actions `join`/`leave`; legacy `run`/`stop` map to them). Tests: `./bot/tests/test_v6_host.py`.
 
@@ -35,7 +33,7 @@ Plus companion bots (separate platforms, share databases/integrations):
 
 ## Command System
 
-**Command Categories** (sets in `beta.py` / `beta-v6.py`):
+**Command Categories** (sets in `beta.py` / `specterbot.py`):
 1. **Builtin Commands (80+)**: Hardcoded system commands in `builtin_commands` set
    - Core: commands, bot, quote, rps, story, roulette, songrequest, songqueue, watchtime, points, slots, game, joke, ping, weather, time, song, translate, steam, schedule, lurk, uptime, gamble, clip, convert, subathon, …
    - **Working & Study / task list**: `task`, `done`, `rename`, `remove`, `taskclear`, `mytasks`, `now`, `later`, `soon`, `backlog`, `project`, `projects`, `taskhelp`
@@ -310,7 +308,7 @@ See also: `.grok/rules/bots-api.md`
 - Beta: `MAX_CHAT_MESSAGE_LENGTH` = 500 (stable lower)
 - Beta: full Working & Study task list + personal timers, cooldown normalization above
 
-**beta.py vs beta-v6.py**:
+**beta.py vs specterbot.py**:
 - v6 uses TwitchIO 3.3.3 with native EventSub (API differs - do not paste 2.x handlers blindly; EventSub is `twitchio.eventsub` not `twitchio.ext.eventsub`)
 - Task list + personal timer + cooldown helpers are ported for parity; re-check TwitchIO message/ctx APIs when changing either file
 - Raffle/puzzle and other v6-only surfaces as implemented in that file
@@ -324,8 +322,7 @@ See also: `.grok/rules/bots-api.md`
 
 ## Configuration Files
 
-- **Main Entry**: `./bot/bot.py` (~10.4k lines, STABLE)
-- **Beta**: `./bot/beta.py` (~18.7k lines), `./bot/beta-v6.py` (~16.9k lines)
+- **Main Entry**: `./bot/specterbot.py`
 - **Custom Modules**: `./bot/custom_channel_modules/*.py`
 - **Token Refresh Scripts**: `./bot/refresh_custom_bot_tokens.py`, `./bot/refresh_spotify_tokens.py`, `./bot/refresh_streamelements_tokens.py`, `./bot/refresh_discord_tokens.py`, `./bot/refresh_twitch_app_token.py` (Twitch **user** token refresh is **in-process** `twitch_token_refresh()` — there is no `refresh_twitch_tokens.py`. The shared Specter **app** token in `website.bot_chat_token` is checked by `refresh_twitch_app_token.py` via `token_refresh_scheduler` every 15 minutes.)
 - **Bots control API**: `./bot/bots_api/` (private process control on bot host)
@@ -344,8 +341,8 @@ See also: `.grok/rules/bots-api.md`
 - `HYPERATE_API_KEY` - Heart rate integration
 - SSH_* - SSH credentials for remote operations
 
-## Why:** The bot is the core streaming companion: chat, EventSub, cooldowns, Working & Study tasks/timers, tokens, and 13+ external integrations. Three versions keep production stable while beta/v6 take features.
+## Why:** The bot is the core streaming companion: chat, EventSub, cooldowns, Working & Study tasks/timers, tokens, and 13+ external integrations.
 
-## How to apply:** Target **beta.py** (or beta-v6 for TwitchIO 3.x) for features; stable only for critical bugs. Cooldowns must go through `load_builtin_command_settings` + `check_cooldown`/`add_usage`. Task/timer work must keep `backlog_position` per-user and WebSocket `TASK_*` / `USER_POMO_*` in sync with overlays. Port carefully across TwitchIO versions.
+## How to apply:** All work goes in **specterbot.py**. Cooldowns must go through `load_builtin_command_settings` + `check_cooldown`/`add_usage`. Task/timer work must keep `backlog_position` per-user and WebSocket `TASK_*` / `USER_POMO_*` in sync with overlays. Port carefully across TwitchIO versions.
 
 **Last verified**: 2026-07-29 (bots-api process control documented; username rename stops old channel)

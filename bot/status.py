@@ -64,7 +64,7 @@ for process in psutil.process_iter(attrs=['pid', 'name', 'cmdline']):
             if script_name == 'beta.py':
                 match = True
         elif requested_system == 'v6':
-            if script_name in ('beta-v6.py', 'beta_v6.py'):
+            if script_name in ('specterbot.py', 'beta-v6.py', 'beta_v6.py'):
                 match = True
         elif requested_system == 'kick':
             if script_name == 'kick.py':

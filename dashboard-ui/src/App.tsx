@@ -116,7 +116,7 @@ export default function App() {
   if (me === null) {
     return (
       <div className="public">
-        <V6Notice />
+        <AnnouncementBars />
         <header className="topbar public-top">
           <div className="brand">
             <img src="https://cdn.botofthespecter.com/logo.png" alt="" />
@@ -177,7 +177,7 @@ export default function App() {
         </div>
       </aside>
       <div className="main">
-        <V6Notice />
+        <AnnouncementBars />
         <header className="topbar">
           <button className="hamburger" onClick={() => setNavOpen(true)} aria-label="Open menu" aria-controls="sidebar" aria-expanded={navOpen}>
             <i className="fa-solid fa-bars" />
@@ -245,16 +245,3 @@ function ActAsNote() {
   return text ? <div className="notice notice-error act-as-bar" role="alert"><i className="fas fa-triangle-exclamation" /> <span>{text}</span></div> : null
 }
 
-// Always shown. The old session-dismiss key is cleared so earlier dismissals no longer hide it.
-try { sessionStorage.removeItem('sp-v6-notice') } catch { /* ignore */ }
-function V6Notice() {
-  return (
-    <>
-      <div className="v6-notice" role="note">
-        <i className="fa-solid fa-flask" aria-hidden="true" />
-        <span>This is the Version 6 dashboard, built for the upcoming Version 6 bot. Most features will become available over time as the new dashboard is worked on.</span>
-      </div>
-      <AnnouncementBars />
-    </>
-  )
-}

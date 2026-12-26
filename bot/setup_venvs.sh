@@ -5,9 +5,8 @@
 # (server: typically /home/botofthespecter, which mirrors ./bot/ in the repo).
 #
 # Layout (server):
-#   /home/botofthespecter/venvs/stable   → bot.py          (TwitchIO 2.10)
-#   /home/botofthespecter/venvs/beta     → beta.py         (TwitchIO 2.10)
-#   /home/botofthespecter/venvs/v6       → beta-v6.py      (TwitchIO 3.3.2)
+#   /home/botofthespecter/venvs/stable   → bots_api and helper scripts
+#   /home/botofthespecter/venvs/v6       → specterbot.py   (TwitchIO 3.3.2)
 #   /home/botofthespecter/venvs/discord  → specterdiscord.py
 #   /home/botofthespecter/venvs/kick     → kick.py
 #
@@ -19,7 +18,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Prefer cwd = bot home on server; fall back to script dir (repo ./bot/).
-if [[ -f "${PWD}/bot.py" || -f "${PWD}/requirements.txt" ]]; then
+if [[ -f "${PWD}/specterbot.py" || -f "${PWD}/requirements.txt" ]]; then
   BOT_HOME="${PWD}"
 else
   BOT_HOME="${SCRIPT_DIR}"
@@ -159,9 +158,7 @@ fi
 
 echo
 echo "Done. Example launches (server paths):"
-echo "  ${VENV_ROOT}/stable/bin/python -u ${BOT_HOME}/bot.py ..."
-echo "  ${VENV_ROOT}/beta/bin/python -u ${BOT_HOME}/beta.py ..."
-echo "  ${VENV_ROOT}/v6/bin/python -u ${BOT_HOME}/beta-v6.py ..."
+echo "  ${VENV_ROOT}/v6/bin/python -u ${BOT_HOME}/specterbot.py"
 echo "  ${VENV_ROOT}/discord/bin/python -u ${BOT_HOME}/specterdiscord.py"
 echo "  ${VENV_ROOT}/kick/bin/python -u ${BOT_HOME}/kick.py ..."
 echo

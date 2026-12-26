@@ -145,7 +145,8 @@ $serviceMap = [
     'v6host' => [
         'name' => 'Bot Service',
         'type' => 'ssh_service',
-        'service_name' => 'v6-host',
+        // v6-host is this service's name until the bot server next reboots
+        'service_name' => 'specterbot v6-host',
         'ssh_host' => $bots_ssh_host,
         'ssh_username' => $bots_ssh_username,
         'ssh_password' => $bots_ssh_password,

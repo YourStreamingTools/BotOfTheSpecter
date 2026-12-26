@@ -1,6 +1,6 @@
 # ./bot/modules/pet.py
 # Virtual pet: trigger cache, lazy stat decay, stat/xp effects, and the chat/event/redemption/interaction triggers.
-# Shared by beta.py and beta-v6.py. The bots inject their own helpers once at startup through configure().
+# Used by specterbot.py. The bot injects its own helpers once at startup through configure().
 import asyncio
 import random
 import time

@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react'
 type Item = { id: number; message: string; level: 'info' | 'success' | 'warning' | 'danger' }
 const ICONS: Record<Item['level'], string> = { info: 'fa-circle-info', success: 'fa-circle-check', warning: 'fa-triangle-exclamation', danger: 'fa-circle-exclamation' }
 
-// Admin-written bars shown under the Version 6 notice. Fails quietly: no bars is a fine answer.
+// Admin-written bars shown at the top of the dashboard. Fails quietly: no bars is a fine answer.
 export default function AnnouncementBars() {
   const [items, setItems] = useState<Item[]>([])
   useEffect(() => {

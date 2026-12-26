@@ -3,9 +3,8 @@ import Modal from '../../components/Modal'
 import { openStream, startStream, stripAnsi } from '../termStream'
 import { Confirm, getJson, LoadErr, Loading, post, ToastBar, useLoad, type Ask, type Res, type Toast } from '../ui'
 
-// Port of dashboard/admin/start_bots.php: intro, missing-bots banner, toolbar (Refresh All,
-// Refresh Status, Refresh Token Status, Refresh Mod Status, Restart All, search) and the users
-// table with bot status, type, uptime, token, mod status and per-row actions, plus the console.
+// Moves channels from the retired per-channel bots onto SpecterSystems, the one shared bot service.
+// Shows who has moved, why a channel could not join, the memory each side uses, tokens and mod status.
 // Like the old page, every user's token is validated on load and an invalid one is renewed straight
 // away, because that token is what the mod status lookup uses. Mod status follows each token check.
 type U = { id: number; username: string; twitch_user_id: string; display_name: string; profile_image: string; custom_enabled: boolean }
@@ -13,7 +12,14 @@ type Inv = { username: string; bot_type?: string; pid?: number | string; uptime_
 type Running = { success: boolean; message?: string; bots: Inv[]; snapshot: { missing?: Inv[] } | null }
 type Tok = { state: 'idle' | 'busy' | 'ok' | 'bad' | 'renewing' | 'renewed' | 'failed' | 'err'; text?: string }
 type Mod = { state: 'busy' | 'mod' | 'banned' | 'not' | 'skip' | 'err'; reason?: string }
-const API = '/api/start_bots.php', BOT_ID = '971436498'
+type Move = { success: boolean; message?: string; channels: Record<string, { joined: boolean; status: string }>; reachable: boolean; service_up: boolean; memory: Memory | null }
+type Memory = { server: { ram_total: number; ram_used: number; swap_total: number; swap_used: number }; service: { ram: number; swap: number } | null; old_bots: { channels: number; ram: number; swap: number } }
+const API = '/api/start_bots.php', MOVE = '/api/move_bots.php', BOT_ID = '971436498', BATCH = 5
+const STATE: Record<string, [string, string]> = {
+  joined: ['ok', 'In the channel'], joining: ['info', 'Joining'], checking: ['info', 'Checking moderator'], restarting: ['info', 'Restarting'], host_stopped: ['info', 'Waiting for the service'],
+  not_mod: ['err', 'Not a moderator'], reauth_needed: ['err', 'Streamer must log in again'], custom_bot_unverified: ['err', 'Custom bot not verified'], chat_lost: ['err', 'Cannot read chat'], error: ['err', 'Could not join, retrying'],
+}
+const mb = (n: number) => n >= 1024 ? `${(n / 1024).toFixed(1)} GB` : `${Math.round(n)} MB`
 const fmt = (s: string, ...v: (string | number)[]) => { let i = 0; return s.replace(/%s/g, () => String(v[i++] ?? '')) }
 const lower = (s?: string) => String(s || '').toLowerCase()
 
@@ -21,16 +27,20 @@ export default function StartBots() {
   const { data, err, reload } = useLoad<{ users: U[]; L: Record<string, string> }>(API)
   const [inv, setInv] = useState<Running | null>(null), [invErr, setInvErr] = useState('')
   const [tok, setTok] = useState<Record<string, Tok>>({}), [mod, setMod] = useState<Record<string, Mod>>({})
-  const [busy, setBusy] = useState<Record<string, string>>({}), [custom, setCustom] = useState<Record<string, boolean>>({})
+  const [busy, setBusy] = useState<Record<string, string>>({}), [mv, setMv] = useState<Move | null>(null), [mvErr, setMvErr] = useState('')
   const [q, setQ] = useState(''), [toast, setToast] = useState<Toast | null>(null), [ask, setAsk] = useState<Ask>(null)
   const [con, setCon] = useState<{ user: string; status: string; tone: string; text: string } | null>(null), closeCon = useRef<() => void>(() => {}), conOut = useRef<HTMLPreElement>(null)
-  const [restartAll, setRestartAll] = useState('')
+  const [moving, setMoving] = useState(''), [failed, setFailed] = useState<Record<string, string>>({}), halt = useRef(false)
   const ready = !!data
 
   const loadInv = async () => {
     setInvErr('')
     try { const r = await getJson<Running>(`${API}?get_running_bots=1`); if (!r.success) throw new Error(r.message || 'Error'); setInv(r); return r }
     catch (e) { setInvErr((e as Error).message); return null }
+  }
+  const loadMove = async () => {
+    try { const r = await getJson<Move>(MOVE); if (!r.success) throw new Error(r.message || 'Error'); setMv(r); setMvErr('') }
+    catch (e) { setMvErr((e as Error).message) }
   }
   const checkMod = async (id: string) => {
     if (id === BOT_ID) { setMod((m) => ({ ...m, [id]: { state: 'skip' } })); return }
@@ -39,7 +49,7 @@ export default function StartBots() {
     catch { setMod((m) => ({ ...m, [id]: { state: 'err' } })) }
   }
   const allMods = async (users: U[]) => { const queue = users.filter((u) => u.twitch_user_id).map((u) => u.twitch_user_id); await Promise.all([0, 1, 2].map(async () => { while (queue.length) await checkMod(queue.shift()!) })) }
-  useEffect(() => { if (!ready) return; loadInv(); allTokens(data!.users); return () => closeCon.current() }, [ready]) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (!ready) return; loadInv(); loadMove(); allTokens(data!.users); const t = window.setInterval(() => { if (!document.hidden) void loadMove() }, 10000); return () => { window.clearInterval(t); halt.current = true; closeCon.current() } }, [ready]) // eslint-disable-line react-hooks/exhaustive-deps
   // validate() is declared after the early returns; it only reads state setters and L, which exist by then
   const allTokens = async (users: U[]) => { const queue = users.filter((u) => u.twitch_user_id).map((u) => u.twitch_user_id); await Promise.all([0, 1, 2].map(async () => { while (queue.length) await validateRef.current(queue.shift()!) })) }
   const validateRef = useRef<(id: string) => Promise<void>>(async () => {})
@@ -58,8 +68,13 @@ export default function StartBots() {
     const miss = (inv.snapshot?.missing || []).find((b) => lower(b.username) === lower(u)); return miss ? { ...miss, currently_running: false, was_running: true } : null
   }
   const missing = inv?.snapshot?.missing || []
-  const running = data.users.map((u) => ({ u, i: find(u.username) })).filter((x) => x.i?.currently_running)
-  const wantCustom = (u: U, i: Inv | null) => custom[u.username] ?? !!(i?.currently_running && (i.custom || lower(i.bot_type) === 'custom'))
+  const onService = (u: U) => !!mv?.channels[u.twitch_user_id]?.joined
+  const stateOf = (u: U) => mv?.channels[u.twitch_user_id]
+  // Channels still on an old bot, or that were on one when the server went down
+  const waiting = inv && mv ? data.users.filter((u) => { const i = find(u.username); return !!i && !i.host && lower(i.bot_type) !== 'kick' && !onService(u) }) : []
+  const needsHelp = mv ? data.users.filter((u) => { const s = stateOf(u); return !!s && STATE[s.status]?.[0] === 'err' && (s.joined || s.status === 'not_mod') }) : []
+  const joinedN = mv ? data.users.filter((u) => onService(u) && stateOf(u)?.status === 'joined').length : 0
+  const totalN = new Set([...data.users.filter(onService), ...waiting, ...needsHelp].map((u) => u.id)).size
   const setB = (u: string, v: string) => setBusy((b) => ({ ...b, [u]: v }))
 
   const validate = async (id: string) => {
@@ -86,46 +101,36 @@ export default function StartBots() {
   } })
   const refreshStatus = async () => { setToast({ kind: 'ok', text: l('toast_refreshing_status') }); const r = await loadInv(); if (r) setToast({ kind: 'ok', text: l('toast_status_refreshed') }) }
   const refreshMods = async () => { setToast({ kind: 'ok', text: l('toast_refreshing_mods', data.users.length) }); await allMods(data.users); setToast({ kind: 'ok', text: l('toast_mod_refresh_complete') }) }
-  const refreshAll = async () => { setToast({ kind: 'ok', text: l('toast_refreshing_all') }); await loadInv(); await allTokens(data.users) }
-  const pollOne = async (u: string, type: string) => { for (let a = 0; a < 3; a++) { await new Promise((r) => setTimeout(r, 1500)); try { const c = await getJson<{ running?: boolean }>(`${API}?check_one_bot=1&username=${encodeURIComponent(u)}&bot_type=${encodeURIComponent(type)}`); if (c.running) break } catch { /* keep polling */ } } await loadInv() }
+  const refreshAll = async () => { setToast({ kind: 'ok', text: l('toast_refreshing_all') }); await Promise.all([loadInv(), loadMove()]); await allTokens(data.users) }
 
-  // v6 has no lang key on the old page, so its button label falls back to plain text.
-  const startLbl = (type: string) => type === 'beta' ? l('btn_start_beta') : type === 'v6' ? (L.btn_start_v6 ?? 'Start V6') : l('btn_start_stable')
-  const start = (u: U, type: string, i: Inv | null) => {
-    const live = i?.currently_running ? lower(i.bot_type) : ''
-    const go = async () => {
-      setB(u.username, 'start'); setToast({ kind: 'ok', text: `Starting the ${typeLabel(type)} bot for ${u.username}...` })
-      try {
-        const body: Record<string, string | number> = { start_user_bot: 1, username: u.username, bot_type: type }
-        if (u.custom_enabled) body.use_custom = wantCustom(u, i) ? '1' : '0'
-        const r = await post(API, body)
-        setToast(r.success ? { kind: 'ok', text: l('toast_started', typeLabel(type), u.username) } : { kind: 'err', text: l('toast_start_failed', u.username, r.message || l('could_not_start')) })
-        if (r.success) await pollOne(u.username, type)
-      } catch { setToast({ kind: 'err', text: l('toast_error_starting', u.username) }) } finally { setB(u.username, '') }
-    }
-    setAsk(live && live !== type
-      ? { title: l('switch_title'), ok: l('switch_confirm'), danger: true, text: l('switch_text_stop_start', typeLabel(live), typeLabel(type)), run: go }
-      : { title: `${startLbl(type)}?`, ok: startLbl(type), text: <>Start the {typeLabel(type)} bot for <strong>{u.username}</strong> on the live bots server.</>, run: go })
+  const moveOne = async (u: U): Promise<string> => {
+    setB(u.username, 'move')
+    try {
+      const r = await post(MOVE, { move_channel: 1, twitch_user_id: u.twitch_user_id })
+      setFailed((f) => { const n = { ...f }; if (r.success) delete n[u.username]; else n[u.username] = r.message || 'The move failed.'; return n })
+      return r.success ? '' : r.message || 'The move failed.'
+    } catch (e) { const m = (e as Error).message; setFailed((f) => ({ ...f, [u.username]: m })); return m } finally { setB(u.username, '') }
   }
-  const switchType = (u: U, i: Inv, target: string) => setAsk({ title: l('switch_title'), ok: l('switch_confirm_target', typeLabel(target)), danger: true, text: l('switch_text_target', typeLabel(target)), run: async () => {
-    setB(u.username, 'switch')
-    try {
-      const body: Record<string, string | number> = { start_user_bot: 1, username: u.username, bot_type: target === 'custom' ? 'beta' : target }
-      if (u.custom_enabled) body.use_custom = target === 'custom' ? '1' : '0'
-      const r = await post(API, body)
-      setToast(r.success ? { kind: 'ok', text: l('toast_started', typeLabel(target), u.username) } : { kind: 'err', text: l('toast_start_failed', u.username, r.message || l('could_not_start')) })
-      if (r.success) await pollOne(u.username, String(body.bot_type))
-    } catch { setToast({ kind: 'err', text: l('toast_error_starting', u.username) }) } finally { setB(u.username, '') }
-    void i
-  } })
-  const restart = (u: U, i: Inv) => setAsk({ title: l('restart_confirm_title'), ok: l('restart_confirm_btn'), danger: true, text: <>{l('restart_confirm_text')} <strong>{u.username}</strong> ({typeLabel(i.bot_type)}, PID {i.pid})</>, run: async () => {
-    setB(u.username, 'restart'); setToast({ kind: 'ok', text: l('toast_restarting', typeLabel(i.bot_type), u.username) })
-    try {
-      const body: Record<string, string | number> = { restart_bot: 1, username: u.username, bot_type: String(i.bot_type || 'stable'), pid: Number(i.pid) || 0 }
-      if (u.custom_enabled) body.use_custom = wantCustom(u, i) ? '1' : '0'
-      const r = await post(API, body); setToast({ kind: r.success ? 'ok' : 'err', text: `${u.username}: ${r.message || l(r.success ? 'restart_success_default' : 'restart_failed_default')}` })
-      if (r.success) await pollOne(u.username, String(i.bot_type || 'stable'))
-    } catch { setToast({ kind: 'err', text: l('network_error_restart', u.username) }) } finally { setB(u.username, '') }
+  const move = (u: U, old: boolean) => setAsk({ title: old ? 'Move to SpecterSystems' : 'Join with SpecterSystems', ok: old ? 'Move channel' : 'Join channel',
+    text: old ? <>This stops the old bot in <strong>{u.username}</strong> and SpecterSystems joins in its place.</> : <>SpecterSystems joins <strong>{u.username}</strong>. No bot is running there now.</>,
+    run: async () => { const e = await moveOne(u); setToast(e ? { kind: 'err', text: `${u.username}: ${e}` } : { kind: 'ok', text: `${u.username} is joining SpecterSystems.` }); await Promise.all([loadMove(), loadInv()]) } })
+  const moveMany = (list: U[]) => setAsk({ title: `Move ${list.length} channel${list.length === 1 ? '' : 's'}`, ok: `Move ${list.length}`, danger: true,
+    text: <><p>Each old bot is stopped and SpecterSystems joins in its place, one channel at a time. Keep this page open until it finishes.</p><p className="muted">{list.map((u) => u.username).join(', ')}</p></>,
+    run: async () => {
+      let ok = 0, bad = 0; halt.current = false
+      for (let n = 0; n < list.length && !halt.current; n++) {
+        setMoving(`Moving ${list[n].username} (${n + 1} of ${list.length})`)
+        if (await moveOne(list[n])) bad++; else ok++
+        if (n % BATCH === BATCH - 1) void loadMove()
+      }
+      const left = list.length - ok - bad
+      setMoving(''); await Promise.all([loadMove(), loadInv()])
+      setToast({ kind: bad ? 'err' : 'ok', text: `${ok} moved${bad ? `, ${bad} failed (the reason is on each row)` : ''}${left ? `, ${left} not started` : ''}.` })
+    } })
+  const leave = (u: U) => setAsk({ title: 'Leave channel', ok: 'Leave channel', danger: true, text: <>SpecterSystems leaves <strong>{u.username}</strong>, and the channel has no bot until it joins again.</>, run: async () => {
+    setB(u.username, 'leave')
+    try { const r = await post(MOVE, { leave_channel: 1, twitch_user_id: u.twitch_user_id }); setToast({ kind: r.success ? 'ok' : 'err', text: `${u.username}: ${r.message || 'The change could not be saved.'}` }) }
+    catch (e) { setToast({ kind: 'err', text: `${u.username}: ${(e as Error).message}` }) } finally { setB(u.username, ''); await loadMove() }
   } })
   const stop = (u: U, i: Inv) => setAsk({ title: l('stop_confirm_title'), ok: l('stop_confirm_btn'), danger: true, text: l('stop_confirm_text', u.username), run: async () => {
     setB(u.username, 'stop'); setToast({ kind: 'ok', text: l('toast_stopping', u.username) })
@@ -138,19 +143,6 @@ export default function StartBots() {
     catch { setToast({ kind: 'err', text: l('make_mod_error_text') }) }
     await checkMod(u.twitch_user_id)
   } })
-  const doRestartAll = () => {
-    if (!running.length) { setToast({ kind: 'err', text: l('toast_no_running') }); return }
-    setAsk({ title: l('restart_all_title'), ok: l('restart_all_confirm'), danger: true, text: l('restart_all_text', running.length), run: async () => {
-      const ok: string[] = [], bad: string[] = []
-      for (let n = 0; n < running.length; n++) {
-        const { u, i } = running[n]; setRestartAll(l('restart_all_progress', u.username, n + 1, running.length))
-        try { const r = await post(API, { restart_bot: 1, username: u.username, bot_type: String(i!.bot_type || 'stable'), pid: Number(i!.pid) || 0 }); (r.success ? ok : bad).push(u.username) } catch { bad.push(u.username) }
-        await new Promise((r) => setTimeout(r, 300))
-      }
-      setRestartAll(''); await loadInv()
-      setToast(bad.length ? { kind: 'err', text: `${l('restart_all_issues_title')}. ${l('restart_all_issues_success', ok.join(', ') || '-')} ${l('restart_all_issues_failed', bad.join(', '))}` } : { kind: 'ok', text: `${l('restart_all_done_title')} ${l('restart_all_done_html', ok.length)}` })
-    } })
-  }
   const attach = async (u: U) => {
     closeCon.current()
     setCon({ user: u.username, status: l('console_connecting'), tone: 'info', text: '' })
@@ -178,14 +170,29 @@ export default function StartBots() {
     : m.state === 'banned' ? <span className="pill pill-err" title={l('mod_reason_prefix') + (m.reason || l('mod_no_reason'))}><i className="fas fa-ban" /> {l('mod_banned')}</span>
     : m.state === 'not' ? <span className="pill pill-warn"><i className="fas fa-exclamation-triangle" /> {running ? l('mod_running_without_mod') : l('mod_not_a_moderator')}</span> : <span className="pill pill-err">{l('mod_check_failed')}</span> }
 
+  const mem = mv?.memory, memNote = mv?.reachable ? 'Shows after the bot server restarts' : 'Not available'
+
   return (
     <div className="cmds adm">
       <section className="card">
         <h2 className="card-h"><i className="fas fa-play-circle" /> {l('page_title')}</h2>
-        <p className="muted adm-gap">{l('intro')}</p>
+        <p className="muted adm-gap">SpecterSystems runs every channel from one service. Move the channels that are still on an old bot, or join a channel that has none.</p>
+        <div className="adm-stats adm-gap">
+          <div className="adm-stat adm-stat-accent"><span className="adm-stat-label">Moved to SpecterSystems</span><span className="adm-stat-val">{inv && mv ? `${joinedN} of ${totalN}` : '-'}</span><span className="muted small">{waiting.length} still to move{needsHelp.length ? `, ${needsHelp.length} need attention` : ''}</span></div>
+          <div className={`adm-stat ${mv && mv.reachable && !mv.service_up ? 'adm-stat-err' : 'adm-stat-ok'}`}><span className="adm-stat-label">SpecterSystems memory</span><span className="adm-stat-val">{mem?.service ? mb(mem.service.ram + mem.service.swap) : '-'}</span><span className="muted small">{mv && mv.reachable && !mv.service_up ? 'The service is not running' : mem?.service ? `${mb(mem.service.ram)} RAM, ${mb(mem.service.swap)} swap` : memNote}</span></div>
+          <div className="adm-stat adm-stat-warn"><span className="adm-stat-label">Old bots memory</span><span className="adm-stat-val">{mem ? mb(mem.old_bots.ram + mem.old_bots.swap) : '-'}</span><span className="muted small">{mem ? `${mem.old_bots.channels} channel${mem.old_bots.channels === 1 ? '' : 's'}, ${mb(mem.old_bots.swap)} of it in swap` : memNote}</span></div>
+          <div className="adm-stat"><span className="adm-stat-label">Bot server RAM</span><span className="adm-stat-val">{mem ? `${mb(mem.server.ram_used)} of ${mb(mem.server.ram_total)}` : '-'}</span><span className="muted small">{mem ? `${mb(mem.server.swap_used)} of ${mb(mem.server.swap_total)} swap used` : memNote}</span></div>
+        </div>
+        {mvErr && <div className="notice notice-error adm-gap">{mvErr}</div>}
+        {mv && !mv.reachable && <div className="notice notice-error adm-gap">The bot server did not answer, so running bots and memory are unknown.</div>}
+        <div className="adm-inline adm-gap">
+          <button type="button" className="btn btn-ok" disabled={!waiting.length || !!moving} onClick={() => moveMany(waiting)}><i className={`fas ${moving ? 'fa-spinner fa-spin' : 'fa-right-left'}`} /> {moving || `Move all (${waiting.length})`}</button>
+          <button type="button" className="btn" disabled={waiting.length <= BATCH || !!moving} onClick={() => moveMany(waiting.slice(0, BATCH))}><i className="fas fa-arrow-right" /> Move next {BATCH}</button>
+          {moving && <button type="button" className="btn btn-danger" onClick={() => { halt.current = true }}><i className="fas fa-stop" /> Stop after this one</button>}
+        </div>
         {missing.length > 0 && <div className="notice notice-warn adm-gap adm-banner" role="status">
           <div><strong><i className="fas fa-exclamation-triangle" /> {l('snapshot_banner_title')}</strong>
-            <p>{l('snapshot_banner_text', missing.length)}</p>
+            <p>{missing.length} old bot{missing.length === 1 ? ' was' : 's were'} running before and {missing.length === 1 ? 'is' : 'are'} not now, for example after a reboot. Use Move all to bring {missing.length === 1 ? 'it' : 'them'} back on SpecterSystems.</p>
             <p className="muted">{missing.slice(0, 12).map((m) => l('snapshot_list_item', m.username || '?', typeLabel(m.bot_type), ago(m.last_seen_ago_seconds))).join(' \u00b7 ')}{missing.length > 12 ? ` \u00b7 +${missing.length - 12}` : ''}</p></div>
           <button type="button" className="btn btn-warn" onClick={refreshStatus}><i className="fas fa-tasks" /> {l('btn_refresh_status')}</button>
         </div>}
@@ -195,39 +202,32 @@ export default function StartBots() {
           <button type="button" className="btn" onClick={refreshStatus}><i className="fas fa-tasks" /> {l('btn_refresh_status')}</button>
           <button type="button" className="btn btn-ghost" onClick={refreshTokens}><i className="fas fa-key" /> {l('btn_refresh_token_status')}</button>
           <button type="button" className="btn btn-ghost" onClick={refreshMods}><i className="fas fa-user-shield" /> {l('btn_refresh_mod_status')}</button>
-          <button type="button" className="btn btn-warn" disabled={!inv || !running.length || !!restartAll} onClick={doRestartAll}><i className={`fas ${restartAll ? 'fa-spinner fa-spin' : 'fa-redo-alt'}`} /> {restartAll || l('btn_restart_all')}</button>
         </div>
         <div className="adm-inline adm-gap"><input className="input" type="search" value={q} placeholder={l('search_placeholder')} aria-label={l('search_placeholder')} onChange={(e) => setQ(e.target.value)} /></div>
         <div className="bp-table adm-left adm-sb"><table>
           <thead><tr><th>{l('th_user')}</th><th>{l('th_twitch_id')}</th><th>{l('th_bot_status')}</th><th>{l('th_bot_type')}</th><th>{l('th_running_for')}</th><th>{l('th_token_status')}</th><th>{l('th_mod_status')}</th><th>{l('th_actions')}</th></tr></thead>
           <tbody>{rows.map((u) => {
-            const i = find(u.username), live = !!i?.currently_running, was = !!i?.was_running, rt = lower(i?.bot_type), b = busy[u.username], m = mod[u.twitch_user_id]
+            const st = stateOf(u), on = onService(u), seen = find(u.username), i = on || seen?.host ? null : seen, live = !!i?.currently_running, was = !!i?.was_running, b = busy[u.username], m = mod[u.twitch_user_id]
             const up = i && live ? (i.uptime_seconds !== null && i.uptime_seconds !== undefined && i.uptime_seconds !== '' && Number.isFinite(Number(i.uptime_seconds)) ? upt(Number(i.uptime_seconds)) : (i.uptime_human || l('label_unknown'))) : ''
             return (
               <tr key={u.id}>
                 <td><div className="adm-user">{u.profile_image && <img src={u.profile_image} alt="" width={32} height={32} loading="lazy" />}<span>{u.username}</span></div></td>
                 <td>{u.twitch_user_id}</td>
-                <td>{!inv ? (invErr ? <span className="pill pill-err">{l('error')}</span> : <span className="bp-skel adm-skel-pill" aria-label={l('status_checking')} />)
+                <td>{on ? <span className={`pill pill-${(STATE[st!.status] ?? ['info'])[0]}`}>{(STATE[st!.status] ?? ['', st!.status || 'Joining'])[1]}</span> : !inv ? (invErr ? <span className="pill pill-err">{l('error')}</span> : <span className="bp-skel adm-skel-pill" aria-label={l('status_checking')} />)
                   : live ? <span className="pill pill-ok"><i className="fas fa-check-circle" /> {l('status_running_pid', String(i!.pid))}</span>
                   : was ? <span className="pill pill-warn" title={l('status_last_seen_ago', ago(i!.last_seen_ago_seconds))}><i className="fas fa-exclamation-triangle" /> {l('status_was_running', ago(i!.last_seen_ago_seconds))}</span>
                   : <span className="pill pill-err"><i className="fas fa-times-circle" /> {l('status_not_running')}</span>}</td>
-                <td>{inv && (live || was ? <span className={`pill pill-${typeTone(i!.bot_type)}`}>{typeLabel(i!.bot_type || 'stable')}</span> : <span className="pill">{l('status_bot_not_running')}</span>)}</td>
+                <td>{on ? <span className="pill pill-accent">SpecterSystems</span> : inv && (live || was ? <span className={`pill pill-${typeTone(i!.bot_type)}`}>{typeLabel(i!.bot_type || 'stable')}</span> : <span className="pill">{l('status_bot_not_running')}</span>)}</td>
                 <td>{inv && (live ? <span className="pill pill-info">{up}</span> : was ? <span className="pill pill-warn" title={i!.last_seen_at || ''}>{l('status_last_seen_ago', ago(i!.last_seen_ago_seconds))}</span> : <span className="pill">-</span>)}</td>
                 <td>{tokPill(tok[u.twitch_user_id])}</td>
-                <td>{modPill(u.twitch_user_id, live)}</td>
+                <td>{modPill(u.twitch_user_id, live || on)}</td>
                 <td><div className="adm-sb-acts">
                   {m?.state === 'not' && <button type="button" className="btn btn-warn" title={l('btn_make_mod_title')} onClick={() => makeMod(u)}><i className="fas fa-user-shield" /> <span className="lbl">{l('btn_make_mod')}</span></button>}
-                  {u.custom_enabled && <label className="adm-check" title={l('custom_toggle_title')}><input type="checkbox" checked={wantCustom(u, i)} onChange={(e) => setCustom((c) => ({ ...c, [u.username]: e.target.checked }))} /> {l('custom_toggle')}</label>}
-                  {inv && !live && <>
-                    <button type="button" className="btn btn-ok" disabled={!!b} onClick={() => start(u, 'stable', i)}><i className="fas fa-play" /> <span className="lbl">{l('btn_start_stable')}</span></button>
-                    <button type="button" className="btn" disabled={!!b} onClick={() => start(u, 'beta', i)}><i className="fas fa-flask" /> <span className="lbl">{l('btn_start_beta')}</span></button>
-                    <button type="button" className="btn" disabled={!!b} onClick={() => start(u, 'v6', i)}><i className="fas fa-rocket" /> <span className="lbl">{startLbl('v6')}</span></button></>}
-                  {live && !i?.host && <>
-                    <button type="button" className="btn btn-warn" disabled={!!b} onClick={() => restart(u, i!)}><i className={`fas ${b === 'restart' ? 'fa-spinner fa-spin' : 'fa-sync-alt'}`} /> <span className="lbl">{l('btn_restart')}</span></button>
-                    <button type="button" className="btn btn-ghost" disabled={!!b} onClick={() => switchType(u, i!, rt === 'beta' || rt === 'custom' ? 'stable' : 'beta')}><i className="fas fa-exchange-alt" /> <span className="lbl">{rt === 'beta' || rt === 'custom' ? l('switch_to_stable') : l('switch_to_beta')}</span></button>
-                    {(rt === 'custom' || u.custom_enabled) && <button type="button" className="btn" disabled={!!b} onClick={() => switchType(u, i!, rt === 'custom' ? 'beta' : 'custom')}><i className="fas fa-user-astronaut" /> <span className="lbl">{rt === 'custom' ? l('switch_to_beta') : l('switch_to_custom')}</span></button>}</>}
-                  {(live || was) && !i?.host && <button type="button" className="btn btn-danger" disabled={!!b} onClick={() => stop(u, i!)}><i className={`fas ${b === 'stop' ? 'fa-spinner fa-spin' : 'fa-stop'}`} /> <span className="lbl">{l('btn_stop')}</span></button>}
-                  {live && !i?.host && <button type="button" className="btn btn-ghost" title={l('btn_attach_console_title')} onClick={() => attach(u)}><i className="fas fa-terminal" /> <span className="lbl">{l('btn_attach_console')}</span></button>}
+                  {on && <button type="button" className="btn btn-danger" title="Leave channel" disabled={!!b || !!moving} onClick={() => leave(u)}><i className={`fas ${b === 'leave' ? 'fa-spinner fa-spin' : 'fa-right-from-bracket'}`} /> <span className="lbl">Leave channel</span></button>}
+                  {!on && inv && mv && <button type="button" className={`btn ${live || was ? 'btn-ok' : ''}`} title={live || was ? 'Move to SpecterSystems' : 'Join with SpecterSystems'} disabled={!!b || !!moving} onClick={() => move(u, live || was)}><i className={`fas ${b === 'move' ? 'fa-spinner fa-spin' : live || was ? 'fa-right-left' : 'fa-right-to-bracket'}`} /> {live || was ? 'Move' : 'Join'}</button>}
+                  {(live || was) && <button type="button" className="btn btn-danger" disabled={!!b || !!moving} onClick={() => stop(u, i!)}><i className={`fas ${b === 'stop' ? 'fa-spinner fa-spin' : 'fa-stop'}`} /> <span className="lbl">{l('btn_stop')}</span></button>}
+                  {(live || on) && <button type="button" className="btn btn-ghost" title={l('btn_attach_console_title')} onClick={() => attach(u)}><i className="fas fa-terminal" /> <span className="lbl">{l('btn_attach_console')}</span></button>}
+                  {!on && (failed[u.username] || st?.status === 'not_mod') && <span className="pill pill-err" title={failed[u.username]}>{failed[u.username] || 'Left: Specter lost moderator'}</span>}
                 </div></td>
               </tr>)
           })}</tbody>

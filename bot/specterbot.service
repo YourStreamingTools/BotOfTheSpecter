@@ -1,6 +1,8 @@
 [Unit]
-Description=BotOfTheSpecter v6 host (beta-v6.py, every joined channel in one process)
+Description=SpecterSystems Twitch bot (specterbot.py, every joined channel in one process)
 After=network.target
+# The old name for this same service. Both at once would answer every command twice
+Conflicts=v6-host.service
 
 [Service]
 Type=simple
@@ -8,7 +10,7 @@ User=botofthespecter
 Group=botofthespecter
 WorkingDirectory=/home/botofthespecter
 EnvironmentFile=-/home/botofthespecter/.env
-ExecStart=/home/botofthespecter/venvs/v6/bin/python -u /home/botofthespecter/beta-v6.py
+ExecStart=/home/botofthespecter/venvs/v6/bin/python -u /home/botofthespecter/specterbot.py
 Restart=on-failure
 RestartSec=5
 # Give every channel time to leave cleanly before systemd stops waiting

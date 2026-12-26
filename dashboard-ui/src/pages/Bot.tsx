@@ -1,18 +1,15 @@
-import { hasConsent } from '../consent'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   botAction, fetchBotStatus, fetchLimits, fetchList, fetchOverview, fetchService, saveUseCustom, saveUseCustomModule,
   type BotStatus, type BotType, type Limits, type ListStatus, type Overview, type Service,
 } from '../bot'
 
-const BOTS: Array<[BotType, string]> = [['v6', 'Version 6'], ['beta', 'Beta'], ['stable', 'Stable']]
-const DESC: Record<BotType, string> = {
-  stable: 'The stable version is well-tested and reliable for everyday use. We recommend this version for every stream.',
-  beta: 'The beta version contains new features that are still being tested. Recommended for testing new functionality.',
-  v6: 'Version 6 is a complete rewrite. It stays in your channel for as long as the bot is a moderator there, and updates reach every channel automatically.',
+type Platform = Extract<BotType, 'v6' | 'kick'>
+const DESC: Record<Platform, string> = {
+  v6: 'SpecterSystems is the bot for your Twitch channel. Join to bring it into your chat, or leave to remove it.',
   kick: 'The Kick bot runs in your Kick channel. You can run it at the same time as your Twitch bot.',
 }
-const NAME: Record<BotType, string> = { stable: 'Stable bot', beta: 'Beta bot', v6: 'Version 6 bot', kick: 'Kick bot' }
+const NAME: Record<Platform, string> = { v6: 'SpecterSystems', kick: 'Kick bot' }
 const V6_AUTO_UPDATE = 'An update is pending and will be deployed automatically. There is nothing for you to do.'
 const V6_STATE: Record<string, string> = {
   joined: 'In your channel', joining: 'Joining your channel...', checking: 'Checking moderator status...', leaving: 'Leaving your channel...',
@@ -27,20 +24,15 @@ const SERVICES: Array<[string, string, string]> = [
   ['v6host', 'Bot Service', 'fa-solid fa-gears'], ['discordbot', 'Discord Bot Service', 'fa-brands fa-discord'],
 ]
 const LIMITS: Array<[keyof Limits, string]> = [['shazam', 'Song ID requests'], ['exchangerate', 'Exchange rate requests'], ['weather', 'Weather requests']]
-const KEY = 'sp-beta-bot'
 const DEMO_NOTE = 'This is a demo account and has no operational control.'
 
-function readBot(): BotType {
-  try { const v = localStorage.getItem(KEY); if (v === 'stable' || v === 'beta' || v === 'v6') return v } catch { /* ignore */ }
-  return 'v6'
-}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const stripTags = (s: string) => s.replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '')
 
 type Toast = { kind: 'info' | 'ok' | 'err'; text: string } | null
 
 export default function Bot({ demo = false }: { demo?: boolean }) {
-  const [bot, setBotState] = useState<BotType>(readBot())
+  const [bot, setBotState] = useState<Platform>('v6')
   const [ov, setOv] = useState<Overview | null>(null)
   const [list, setList] = useState<ListStatus | null>(null)
   // The channel status check failed (so it doesn't look like it's still loading).
@@ -54,14 +46,12 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
   const [useCustom, setUseCustom] = useState(false)
   const [useSelf, setUseSelf] = useState(false)
   const [useModule, setUseModule] = useState(false)
-  // Whether version 6 holds the channel, which keeps the stable and beta bots from starting
-  const [v6Joined, setV6Joined] = useState(false)
   const alive = useRef(true)
   useEffect(() => () => { alive.current = false }, [])
 
-  const setBot = (b: BotType) => { if (hasConsent()) { try { localStorage.setItem(KEY, b) } catch { /* ignore */ } } setStatus(null); setBotState(b) }
+  const setBot = (b: Platform) => { setStatus(null); setBotState(b) }
 
-  const loadStatus = useCallback(async (b: BotType) => {
+  const loadStatus = useCallback(async (b: Platform) => {
     try { const s = await fetchBotStatus(b); if (alive.current) setStatus(s); return s } catch { if (alive.current) setStatus({ success: false } as BotStatus); return null }
   }, [])
 
@@ -76,10 +66,6 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
       .then((d) => setServices((p) => ({ ...p, [svc]: d })))
       .catch(() => setServices((p) => ({ ...p, [svc]: 'error' }))))
   }, [])
-
-  useEffect(() => {
-    if (!demo) fetchBotStatus('v6').then((s) => { if (alive.current) setV6Joined(!!s.v6Joined) }).catch(() => undefined)
-  }, [demo, busy])
 
   useEffect(() => {
     loadStatus(bot)
@@ -100,8 +86,6 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
     : isKick && ov && !ov.kick_connected ? 'Connect your Kick account to start the Kick bot.'
     : !isKick && list && list.success && list.bot_is_banned ? 'The bot is banned from your channel.'
     : !isKick && !isMod ? 'The bot is not a moderator on your channel. Make the bot a moderator to start it.'
-    : bot === 'beta' && list && !list.beta_access ? 'You need an active subscription to start the beta bot.'
-    : (bot === 'stable' || bot === 'beta') && v6Joined ? 'Version 6 is in your channel. Leave your channel with Version 6 before starting this bot.'
     : null
 
   // Restart works like the old dashboard's Stop then Run: bot_action.php "stop", wait until the
@@ -120,7 +104,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
         await sleep(i === 0 ? 1500 : 2500)
         const s = await loadStatus('v6')
         if (s && (joining ? s.running : !s.v6Joined)) {
-          return setToast({ kind: 'ok', text: joining ? 'Version 6 is now in your channel.' : 'Version 6 has left your channel.' })
+          return setToast({ kind: 'ok', text: joining ? 'SpecterSystems is now in your channel.' : 'SpecterSystems has left your channel.' })
         }
       }
       setToast({ kind: 'info', text: 'Request saved. The status will update shortly.' })
@@ -137,10 +121,9 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
     if (starts && blocker) return setToast({ kind: 'err', text: blocker })
     if (actingAs) return setToast({ kind: 'err', text: 'Bot controls are disabled while acting as another user.' })
     if (starts && !isKick && !isMod) return setToast({ kind: 'err', text: 'The bot is not a moderator on your channel. Please make the bot a moderator to start it.' })
-    if (starts && bot === 'beta' && list && !list.beta_access) return setToast({ kind: 'err', text: 'You need an active subscription to access this version of the bot.' })
     if (starts && isKick && ov && !ov.kick_connected) return setToast({ kind: 'err', text: 'Your Kick account is not connected.' })
     setBusy(action === 'stop' ? 'stop' : 'run')
-    const opts = { useCustom: (bot === 'stable' || bot === 'beta' || bot === 'v6') && useCustom, useSelf, loadModule: useModule }
+    const opts = { useCustom: !isKick && useCustom, useSelf, loadModule: useModule }
     const waitFor = async (want: boolean) => {
       for (let i = 0; i < 6 && alive.current; i++) {
         await sleep(i === 0 ? 1500 : 2500)
@@ -189,7 +172,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
     setUseModule(on)
     const r = await saveUseCustomModule(on).catch(() => null)
     if (!r?.success) { setUseModule(!on); setToast({ kind: 'err', text: 'Could not save the custom module setting.' }) }
-    else setToast({ kind: 'info', text: bot === 'v6' ? `Custom module ${on ? 'on' : 'off'}. The v6 bot applies it on its own within about 15 seconds.` : `Custom module ${on ? 'on' : 'off'}. Restart the bot to apply.` })
+    else setToast({ kind: 'info', text: bot === 'v6' ? `Custom module ${on ? 'on' : 'off'}. SpecterSystems applies it on its own within about 15 seconds.` : `Custom module ${on ? 'on' : 'off'}. Restart the bot to apply.` })
   }
 
   const running = status?.success ? status.running : null
@@ -217,11 +200,6 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
               <button className={!isKick ? 'on' : ''} disabled={demo} onClick={() => isKick && setBot('v6')}><i className="fa-brands fa-twitch" /> Twitch</button>
               <button className={isKick ? 'on' : ''} disabled title="Kick support is coming soon" onClick={() => !isKick && setBot('kick')}><i className="fa-solid fa-k" /> Kick <span className="pill pill-off">Coming soon</span></button>
             </div>
-            {!isKick && (
-              <div className="seg" role="tablist" aria-label="Bot version">
-                {BOTS.map(([v, l]) => <button key={v} className={bot === v ? 'on' : ''} disabled={demo} onClick={() => bot !== v && setBot(v)}>{l}</button>)}
-              </div>
-            )}
           </div>
         </div>
 
@@ -232,13 +210,9 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
         {isKick && ov && (ov.kick_connected
           ? <p className="muted">Kick channel: <b>{ov.kick_channel_name}</b></p>
           : <div className="notice notice-warn"><i className="fa-solid fa-plug-circle-xmark" /> <span>Your Kick account is not connected.</span> <a className="btn sm" href="https://dashboard.botofthespecter.com/kicklink.php"><i className="fa-solid fa-link" /> Connect Kick</a></div>)}
-        {bot === 'beta' && list && !list.beta_access && (
-          <div className="notice notice-warn"><i className="fa-solid fa-lock" /> <span>You need an active subscription to access this version of the bot. See <a href="/premium" onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); window.history.pushState({}, '', '/premium'); window.dispatchEvent(new PopStateEvent('popstate')); window.scrollTo(0, 0) }}>Premium</a>.</span></div>
-        )}
-
         {!isKick && (
           <div className="toggles">
-            {ov?.has_verified_custom_bot && (bot === 'stable' || bot === 'beta' || bot === 'v6') && (
+            {ov?.has_verified_custom_bot && (
               <label className="toggle"><input type="checkbox" checked={useCustom} disabled={demo} onChange={(e) => toggleCustom(e.target.checked)} />
                 <span><b>Custom bot name</b><small>{ov.custom_bot_username}</small></span></label>
             )}
@@ -250,7 +224,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
             )}
           </div>
         )}
-        {useCustom && (bot === 'stable' || bot === 'beta' || bot === 'v6') && <div className="notice notice-info"><i className="fa-solid fa-circle-info" /> <span>When using a custom bot name, BotOfTheSpecter must still remain a moderator in your channel.</span></div>}
+        {useCustom && !isKick && <div className="notice notice-info"><i className="fa-solid fa-circle-info" /> <span>When using a custom bot name, BotOfTheSpecter must still remain a moderator in your channel.</span></div>}
         {useSelf && !isKick && <div className="notice notice-info"><i className="fa-solid fa-circle-info" /> <span>When Use Self is enabled the bot will send messages using your connected Twitch account. The Specter account must still be a moderator for some features to work.</span></div>}
 
         <div className="bot-status">
@@ -290,7 +264,6 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
               <dt>Last run</dt><dd>{status.lastRun ?? '-'}</dd>
               <dt>Running version</dt><dd>{status.version || '-'}</dd>
               <dt>Latest version</dt><dd>{status.latestVersion || '-'}</dd>
-              {bot === 'stable' && <><dt>Update notes</dt><dd><a href="https://changelog.botofthespecter.com/" target="_blank" rel="noopener">View changelog</a></dd></>}
             </dl>
           )}
           {status?.success && (status.versionOutdated

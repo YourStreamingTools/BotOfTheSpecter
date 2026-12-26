@@ -198,7 +198,7 @@ $serviceMap = [
         'ssh_password' => $bots_ssh_password ?? ''
     ],
     'v6_host' => [
-        'service_name' => 'v6-host.service',
+        'service_name' => 'specterbot.service',
         'ssh_host' => $bots_ssh_host ?? '',
         'ssh_username' => $bots_ssh_username ?? '',
         'ssh_password' => $bots_ssh_password ?? ''
@@ -391,6 +391,13 @@ $result = getServiceStatus(
     $config['ssh_username'], 
     $config['ssh_password']
 );
+// v6-host is the bot service's name until the bot server next reboots
+if ($service === 'v6_host' && $result['status'] !== 'Running') {
+    $previous = getServiceStatus('v6-host.service', $config['ssh_host'], $config['ssh_username'], $config['ssh_password']);
+    if ($previous['status'] === 'Running') {
+        $result = $previous;
+    }
+}
 
 echo json_encode($result);
 // ---- beta admin tail (scripts/admin-tails) ----

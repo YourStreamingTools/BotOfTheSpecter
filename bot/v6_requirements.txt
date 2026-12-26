@@ -1,4 +1,4 @@
-# BotOfTheSpecter Twitch bot v6 (beta-v6.py) — TwitchIO 3.x
+# BotOfTheSpecter Twitch bot (specterbot.py) — TwitchIO 3.x
 # Install into (server): /home/botofthespecter/venvs/v6
 #   venvs/v6/bin/pip install -r v6_requirements.txt
 #

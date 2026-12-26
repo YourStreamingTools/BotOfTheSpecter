@@ -185,12 +185,7 @@ button { font: inherit; }
 .hero-main, .hero-main > div, .action div { min-width: 0; }
 .hero-title { white-space: normal; overflow-wrap: anywhere; }
 
-/* Version 6 notice bar (matches the old dashboard topbar tag style) */
-.v6-notice { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 7px 16px; font-size: 13px; font-weight: 600; text-align: center;
-  background: var(--accent-soft); color: var(--accent); border-bottom: 1px solid var(--line); }
-.v6-notice i { flex-shrink: 0; }
-
-/* Announcement bars: admin-written messages under the Version 6 notice */
+/* Announcement bars: admin-written messages at the top of the page */
 .ann-bar { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 7px 16px; font-size: 13px; font-weight: 600; text-align: center; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .ann-bar i { flex-shrink: 0; }
 .ann-info { background: var(--accent-soft); color: var(--accent); }
@@ -334,7 +329,6 @@ button { font: inherit; }
 
 /* Mobile pass: compact top bar, off-canvas drawer, compact notice */
 .hamburger, .brand-mobile { display: none; }
-.v6-notice { position: relative; }
 body.no-scroll { overflow: hidden; }
 .drawer-overlay { display: none; }
 @media (max-width: 760px) {
@@ -354,7 +348,6 @@ body.no-scroll { overflow: hidden; }
   .sidebar nav a, .nav-group-head, .side-foot a { min-height: 44px; }
   .drawer-overlay { display: block; position: fixed; inset: 0; z-index: 55; background: rgba(0, 0, 0, .5); }
   .ann-bar { font-size: 12px; font-weight: 500; padding: 5px 8px 5px 12px; text-align: left; justify-content: flex-start; line-height: 1.35; }
-  .v6-notice { font-size: 12px; font-weight: 500; padding: 5px 8px 5px 12px; text-align: left; justify-content: flex-start; line-height: 1.35; }
   .content { padding: 14px; padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); padding-bottom: max(14px, env(safe-area-inset-bottom)); }
   .hero { flex-direction: column; gap: 10px; }
   .hero h2 { font-size: 19px; white-space: normal; overflow-wrap: anywhere; }
@@ -721,7 +714,7 @@ span.vault-art { cursor: default; }
 .imp-res p { margin: 6px 0 0; }
 .print-only { display: none; }
 @media print {
-  .sidebar, .topbar, .v6-notice, .ann-bar, .print-hide, .cmd-side, .consent, footer { display: none !important; }
+  .sidebar, .topbar, .ann-bar, .print-hide, .cmd-side, .consent, footer { display: none !important; }
   .print-only { display: block; }
   .content, .main, body { background: #fff !important; color: #000 !important; }
   .card { box-shadow: none !important; border-color: #ccc !important; }

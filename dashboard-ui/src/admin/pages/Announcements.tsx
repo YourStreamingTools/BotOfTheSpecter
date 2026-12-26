@@ -77,7 +77,7 @@ export default function Announcements() {
           <h2 className="card-h"><i className="fa-solid fa-bullhorn" /> Announcements</h2>
           <button type="button" className="btn" onClick={() => setForm({ id: 0, message: '', level: 'info', expires: '' })}><i className="fa-solid fa-plus" /> New Announcement</button>
         </div>
-        <p className="muted adm-gap">Messages shown on the beta dashboard under the Version 6 notice, for everyone including signed-out visitors. Active ones appear newest first, and the five newest are shown. Changes go live within a minute.</p>
+        <p className="muted adm-gap">Messages shown at the top of the dashboard, for everyone including signed-out visitors. Active ones appear newest first, and the five newest are shown. Changes go live within a minute.</p>
         {err && <LoadErr err={err} retry={reload} />}
         {!data && !err && <Loading />}
         {data && !data.table_ready && <div className="notice notice-error"><i className="fas fa-triangle-exclamation" /> <span>The announcements table does not exist yet. Apply the <code>beta_announcements</code> migration first.</span></div>}

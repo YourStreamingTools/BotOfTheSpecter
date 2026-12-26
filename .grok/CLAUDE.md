@@ -10,7 +10,7 @@ This is a **multi-system streaming operations platform** with a Twitch bot, API 
 
 Short, enforceable rules live in `./rules/`. Check the relevant one before making changes:
 
-- **[bot-versions.md](./rules/bot-versions.md)** - Stable/beta/v6 policy, when to edit which file
+- **[bot-versions.md](./rules/bot-versions.md)** - One bot (specterbot.py); old files are retired
 - **[paths.md](./rules/paths.md)** - `./` for repo paths, server paths labeled separately
 - **[data-flow.md](./rules/data-flow.md)** - WebSocket vs API vs direct DB decision
 - **[database.md](./rules/database.md)** - `website` vs per-user DB scoping, async aiomysql
@@ -38,7 +38,7 @@ Detailed system documentation lives in `./memory/`:
 
 ```text
                         ┌─────────────────┐
-                        │  TWITCH BOT     │ (bot.py / beta.py / beta-v6.py)
+                        │  TWITCH BOT     │ (specterbot.py)              
                         │  - Chat commands│
                         │  - EventSub     │
                         │  - Integrations │
@@ -73,7 +73,7 @@ Detailed system documentation lives in `./memory/`:
 
 ### Bot System
 
-- **Three versions**: stable (never changes except critical bugs), beta (testing), v6 (rewrite with TwitchIO 3.2.2)
+- **One bot**: SpecterSystems, `./bot/specterbot.py` (v6.0.0, version frozen, TwitchIO 3.3.3). `bot.py` and `beta.py` are retired
 - **Commands**: 80+ builtin (incl. task list + personal timers), mod set, aliases, custom commands from DB
 - **Cooldowns**: Always from `builtin_commands` (rate/time/bucket); helpers `load_builtin_command_settings` / `check_cooldown`; social = per-user; clip/joke/ping = global; task/timer cmds forced 0 cooldown on ready
 - **Working & Study**: `!task`/`!mytasks`/`!timer` modes (general / focus / cycles); `start_user_pomo`; WS `TASK_*` + `USER_POMO_*`
@@ -190,7 +190,7 @@ Detailed system documentation lives in `./memory/`:
 
 ### Bot System
 
-- Main: `./bot/bot.py` (stable), `./bot/beta.py` (testing), `./bot/beta-v6.py` (v6 rewrite)
+- Main: `./bot/specterbot.py` (SpecterSystems). `./bot/retired/` holds the old bot.py and beta.py
 - Discord: `./bot/specterdiscord.py`
 - Kick.com: `./bot/kick.py`
 - Token refresh: `./bot/refresh_*.py` (custom bot, Spotify, Discord, StreamElements - Twitch refreshes in-process via bot.py background task)
@@ -274,7 +274,7 @@ Stream Server
 ## Tips for Working with This Codebase
 
 1. **Always check the memory files first** - They have complete context
-2. **Understand the version difference** - Stable never changes; beta is for testing; v6 is the future
+2. **One bot version** - All work goes in `./bot/specterbot.py`; never edit `./bot/retired/`
 3. **Real-time vs on-demand** - WebSocket for live events, API for data queries
 4. **Per-user isolation** - Each user has their own database; commands/settings don't leak
 5. **Multi-region aware** - Stream server runs in 4 regions; changes might need regional config

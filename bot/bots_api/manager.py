@@ -50,13 +50,26 @@ VERSIONS_URL = os.getenv("API_VERSIONS_URL", "https://api.botofthespecter.com/ve
 _snapshot_lock = threading.Lock()
 
 BOT_TYPES = ("stable", "beta", "v6")
+# bot.py and beta.py are retired. BOTS_ALLOW_OLD_BOTS=1 on this server lets them start again if a rollback is needed, once they are copied back out of retired/.
+RETIRED_TYPES = ("stable", "beta")
+RETIRED_MESSAGE = "This version of the bot has been retired. SpecterSystems has replaced it. Join your channel from the Bot page on the new dashboard: https://beta.dashboard.botofthespecter.com/bot"
+
+
+def retired_refusal(bot_type: str) -> dict[str, Any] | None:
+    if bot_type in RETIRED_TYPES and os.getenv("BOTS_ALLOW_OLD_BOTS", "0").strip() != "1":
+        return {"success": False, "state": "error", "message": RETIRED_MESSAGE}
+    return None
+
+
+# beta-v6.py is the name specterbot.py ran under before it was renamed
+SERVICE_SCRIPTS = ("specterbot.py", "beta-v6.py", "beta_v6.py")
 KICK_TYPE = "kick"
 CONTROL_TYPES = BOT_TYPES + (KICK_TYPE,)
 
 SCRIPT_BY_TYPE = {
     "stable": "bot.py",
     "beta": "beta.py",
-    "v6": "beta-v6.py",
+    "v6": "specterbot.py",
     "kick": "kick.py",
 }
 
@@ -213,7 +226,7 @@ def _matches_bot_type(cmdline: list[str], bot_type: str, channel: str) -> bool:
     if bot_type == "beta":
         return script == "beta.py"
     if bot_type == "v6":
-        return script in ("beta-v6.py", "beta_v6.py")
+        return script in SERVICE_SCRIPTS
     return False
 
 
@@ -643,7 +656,7 @@ def _scan_running_bots() -> dict[str, Any]:
             ch = _channel_from_cmdline(cmdline, kick=False)
             if not ch:
                 # the v6 host serves every joined channel from one process and has no -channel flag
-                if script in ("beta-v6.py", "beta_v6.py") and v6_host is None:
+                if script in SERVICE_SCRIPTS and v6_host is None:
                     v6_host = {"pid": pid, "uptime_seconds": uptime_seconds}
                 continue
 
@@ -651,7 +664,7 @@ def _scan_running_bots() -> dict[str, Any]:
                 btype = "stable"
             elif script == "beta.py":
                 btype = "beta"
-            elif script in ("beta-v6.py", "beta_v6.py"):
+            elif script in SERVICE_SCRIPTS:
                 btype = "v6"
             else:
                 continue
@@ -682,6 +695,45 @@ def _scan_running_bots() -> dict[str, Any]:
         "totals": totals,
         "total": sum(totals.values()),
         "v6_host": v6_host,
+    }
+
+
+def _process_memory_mb(pid: int) -> tuple[float, float]:
+    # Resident memory and swap for one process, in MB
+    values = {"VmRSS:": 0, "VmSwap:": 0}
+    try:
+        with open(f"/proc/{int(pid)}/status", "r", encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] in values:
+                    values[parts[0]] = int(parts[1])
+    except (OSError, ValueError):
+        pass
+    return values["VmRSS:"] / 1024, values["VmSwap:"] / 1024
+
+
+def memory_summary(live: dict[str, Any]) -> dict[str, Any]:
+    # Server memory next to what the shared bot service and the retired per-channel bots each hold, in MB
+    ram, swap = psutil.virtual_memory(), psutil.swap_memory()
+    mb = 1024 * 1024
+    host = live.get("v6_host")
+    host_ram, host_swap = _process_memory_mb(host["pid"]) if host else (0, 0)
+    buckets = live.get("bots") or {}
+    old_rows = [row for kind in ("stable", "beta", "custom") for row in buckets.get(kind, [])]
+    old = [_process_memory_mb(row["pid"]) for row in old_rows]
+    return {
+        "server": {
+            "ram_total": round(ram.total / mb),
+            "ram_used": round((ram.total - ram.available) / mb),
+            "swap_total": round(swap.total / mb),
+            "swap_used": round(swap.used / mb),
+        },
+        "service": {"ram": round(host_ram), "swap": round(host_swap)} if host else None,
+        "old_bots": {
+            "channels": len({row["channel"] for row in old_rows}),
+            "ram": round(sum(r for r, _ in old)),
+            "swap": round(sum(s for _, s in old)),
+        },
     }
 
 
@@ -731,9 +783,15 @@ def list_running_bots(*, update_snapshot: bool = True) -> dict[str, Any]:
             "path": str(SNAPSHOT_PATH),
             "error": str(e),
         }
+    try:
+        memory = memory_summary(live)
+    except Exception as e:
+        log.error("memory summary failed: %s", e)
+        memory = None
     return {
         **live,
         "snapshot": snap,
+        "memory": memory,
         "scanned_at": _utc_now_iso(),
     }
 
@@ -1014,8 +1072,11 @@ async def start_bot(
     channel = channel.lower()
     if bot_type not in CONTROL_TYPES:
         return {"success": False, "state": "error", "message": f"Invalid bot_type: {bot_type}"}
+    refusal = retired_refusal(bot_type)
+    if refusal:
+        return refusal
     if bot_type == "v6":
-        return {"success": False, "state": "error", "message": "v6 runs in the shared v6 host (v6-host.service). Join the channel from the dashboard instead."}
+        return {"success": False, "state": "error", "message": "SpecterSystems runs as one shared service (specterbot.service). Join the channel from the dashboard instead."}
     if custom and self_mode:
         return {"success": False, "state": "error", "message": "custom and self are mutually exclusive"}
     if self_mode and bot_type not in ("beta", "stable", "v6"):
@@ -1229,6 +1290,10 @@ async def start_bot(
 async def restart_bot(**kwargs: Any) -> dict[str, Any]:
     channel = kwargs.get("channel", "")
     bot_type = kwargs.get("bot_type", "stable")
+    # Refuse before stopping, so a restart never leaves the channel without a bot
+    refusal = retired_refusal(bot_type)
+    if refusal:
+        return refusal
     stop_res = await stop_bot(channel, bot_type)
     # Only start once the stop is confirmed - otherwise it just no-ops against the old process.
     if not stop_res.get("success"):

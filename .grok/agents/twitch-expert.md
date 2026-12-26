@@ -16,7 +16,7 @@ Project context:
 - Premium features gated via Twitch subscription to gfaUnDead
 
 TwitchIO reference docs (read these before answering TwitchIO questions):
-- `.grok/docs/API/External/TwitchIO-Stable.md` - TwitchIO 3.x used by `./bot/beta-v6.py`
+- `.grok/docs/API/External/TwitchIO-Stable.md` - TwitchIO 3.x used by `./bot/specterbot.py`
 - `.grok/docs/API/External/TwitchIO-Historical.md` - TwitchIO 2.10.0 used by `./bot/bot.py` and `./bot/beta.py`
 
 TwitchIO version map:
@@ -24,7 +24,7 @@ TwitchIO version map:
 | ---- | ---------------- |
 | `./bot/bot.py` | 2.10.0 (stable, critical fixes only) |
 | `./bot/beta.py` | 2.10.0 (beta testing track) |
-| `./bot/beta-v6.py` | **3.3.2** stable (rewrite; `from twitchio import eventsub`) |
+| `./bot/specterbot.py` | **3.3.2** stable (rewrite; `from twitchio import eventsub`) |
 
 TwitchIO specifics:
 - Always check the version of the target file before suggesting API patterns - 2.10 and 3.3.x are not source-compatible

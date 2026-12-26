@@ -18,7 +18,7 @@ $botScriptPath = "/home/botofthespecter/bot.py";
 $BetaBotScriptPath = "/home/botofthespecter/beta.py";
 
 // Define script path for v6 bot
-$V6BotScriptPath = "/home/botofthespecter/beta-v6.py";
+$V6BotScriptPath = "/home/botofthespecter/specterbot.py";
 
 // Version strings are loaded lazily (see ensureBotVersionInfo()) so pages that
 // only include this file for path constants don't pay an HTTP round-trip on every request.

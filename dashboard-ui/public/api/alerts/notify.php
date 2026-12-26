@@ -254,7 +254,7 @@ try {
                || ($event === "VIDEO_ALERT" && isset($_POST['video'], $_POST['channel_name']))) {
             // Single migration check shared by sound/video test playback. Reads the
             // global flag (website.users.new_media) so this stays consistent with
-            // the bot's own routing in beta.py / beta-v6.py.
+            // the bot's own routing in specterbot.py.
             $channelName = $_POST['channel_name'];
             $isMigrated = false;
             $mnConn = new mysqli($db_servername, $db_username, $db_password, 'website');
