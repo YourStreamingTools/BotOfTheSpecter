@@ -161,7 +161,7 @@ function Jobs({ p }: { p: Page }) {
   if (!yt.length && !s3.length && !pulls.length && !p.stats.failed_pulls.length) return null
   const bar = (key: string, label: string, v: number | null, extra = '') => <div key={key} className="st-job"><div className="st-job-h"><span>{label}</span><span>{v !== null ? `${Math.round(v * 10) / 10}%` : ''}{extra}</span></div><progress max={100} value={v ?? undefined} aria-label={label} /></div>
   return <div className="st-jobs">
-    {pulls.map((j, i) => { const ph = j.phase === 'saving' ? 'Saving to backend storage...' : j.phase === 'queued' ? (j.queue_position ? `Queued for download (#${j.queue_position} in line)` : 'Queued for download') : 'Downloading...'; return bar('p' + i, `${j.title || j.filename || j.vod_id || ''} - ${ph}`, barPct(j.bytes, j.bytes_total, j.percent, j.phase === 'queued'), j.phase === 'queued' ? '' : sizeOf(j.bytes, j.bytes_total) + speed(`${j.phase === 'saving' ? 'save' : 'pull'}:${j.vod_id || j.filename || i}`, j.bytes)) })}
+    {pulls.map((j, i) => { const ph = j.phase === 'saving' ? 'Saving to backend storage...' : j.phase === 'queued' ? (j.queue_position ? `Queued for download (#${j.queue_position} in line)` : 'Queued for download') : 'Downloading...'; return bar('p' + (j.vod_id || j.filename || i), `${j.title || j.filename || j.vod_id || ''} - ${ph}`, barPct(j.bytes, j.bytes_total, j.percent, j.phase === 'queued'), j.phase === 'queued' ? '' : sizeOf(j.bytes, j.bytes_total) + speed(`${j.phase === 'saving' ? 'save' : 'pull'}:${j.vod_id || j.filename || i}`, j.bytes)) })}
     {yt.map(([n, j]) => bar('y' + n, `${j.title || n} - ${YT_ST[j.status || '']}`, barPct(j.bytes_sent, j.bytes_total, j.percent, j.status !== 'uploading' && j.status !== 'pulling'), sizeOf(j.bytes_sent, j.bytes_total) + speed('yt:' + n, j.bytes_sent)))}
     {s3.map(([n, j]) => bar('s' + n, `${j.title || j.filename || n} - Uploading to S3`, barPct(j.bytes_sent, j.bytes_total, j.percent), sizeOf(j.bytes_sent, j.bytes_total) + speed('s3:' + n, j.bytes_sent)))}
     {p.stats.failed_pulls.map((t, i) => <div key={'f' + i} className="notice notice-err"><i className="fas fa-triangle-exclamation" /> <span>{t} - Download failed</span></div>)}
@@ -179,7 +179,8 @@ function Library({ p, busy, act, ask, toast, refresh }: Ctx & { refresh: () => v
       const t = p.twitch_videos.find((v) => v.id === id)?.title || p.pulls.find((j) => j.vod_id === id)?.title || ''
       return t ? { ...r, title: t } : r
     }
-    return [...p.rows].map(named).sort((a, b) => b.expires_unix - a.expires_unix)
+    // Files still being written keep a fixed place on top: their expiry moves with every write.
+    return [...p.rows].map(named).sort((a, b) => Number(b.in_progress) - Number(a.in_progress) || (a.in_progress ? a.name.localeCompare(b.name) : b.expires_unix - a.expires_unix))
   }, [p.rows, p.twitch_videos, p.pulls])
   const pickable = rows.filter((r) => r.actions)
   function copyLinks() {
