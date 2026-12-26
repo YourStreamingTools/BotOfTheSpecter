@@ -20,7 +20,7 @@ type Rerun = { id: number; status: string; when: string; game: string; length: s
 type Cand = { token: string; display: string; title: string; game_id: string; game_name: string; duration_seconds: number }
 type Page = {
   success: boolean; message: string; message_kind: string; act_as: boolean; rows: Row[]; stats: Stats; vod_states: Record<string, VodState>; pulls: Pull[]; remoteFileError: string
-  youtube_jobs: Record<string, Job>; s3_jobs: Record<string, Job>; twitch_videos: { id: string; title: string; duration: string }[]; twitch_capped: boolean; twitch_error: string
+  youtube_jobs: Record<string, Job>; s3_jobs: Record<string, Job>; twitch_videos: { id: string; title: string; duration: string; live?: boolean }[]; twitch_capped: boolean; twitch_error: string
   can_youtube: boolean; can_upload: boolean; can_s3: boolean; can_ingest: boolean
   youtube: { configured: boolean; linked: boolean; needs_reauth: boolean; channel_title: string; channel_thumbnail: string; channel_id: string }
   s3: { connected: boolean; endpoint?: string; region?: string; bucket?: string; prefix?: string; access_key?: string; secret_set?: boolean; secret_last4?: string; path_style?: boolean; auto_copy?: boolean; last_error?: string }
@@ -249,12 +249,14 @@ function Import({ p, busy, act }: Ctx) {
           <thead><tr><th>Title</th><th>Duration</th><th className="cm-c">Action</th></tr></thead>
           <tbody>{p.twitch_videos.map((v) => { const s = p.vod_states[v.id] ?? def(v.duration); return (
             <tr key={v.id}>
-              <td data-l="Title" className="st-title">{v.title}<div className="st-badges st-sub">{s.store.state === 'pulling' ? <Pill k="pill-warn">{s.store.phase === 'queued' && s.store.pos ? `Queued for download (#${s.store.pos} in line)` : s.store.phase === 'saving' ? 'Saving to backend storage...' : s.store.phase === 'queued' ? 'Queued for download' : 'Downloading...'}</Pill> : s.store.state === 'stored' && <Pill k="pill-ok">Stored</Pill>}<YtCell a={s.yt} k={'yt' + v.id} busy={busy} onSend={() => act('yt' + v.id, { action: 'send_twitch_youtube', vod_id: v.id, vod_title: v.title, vod_duration: v.duration })} badge /><S3Cell a={s.s3} k={'s3' + v.id} busy={busy} onSend={() => act('s3' + v.id, { action: 'send_twitch_s3', vod_id: v.id, vod_title: v.title })} badge /></div></td>
+              <td data-l="Title" className="st-title">{v.title}<div className="st-badges st-sub">{v.live && <Pill k="pill-ok">Live now</Pill>}{s.store.state === 'pulling' ? <Pill k="pill-warn">{s.store.phase === 'queued' && s.store.pos ? `Queued for download (#${s.store.pos} in line)` : s.store.phase === 'saving' ? 'Saving to backend storage...' : s.store.phase === 'queued' ? 'Queued for download' : 'Downloading...'}</Pill> : s.store.state === 'stored' && <Pill k="pill-ok">Stored</Pill>}<YtCell a={s.yt} k={'yt' + v.id} busy={busy} onSend={() => act('yt' + v.id, { action: 'send_twitch_youtube', vod_id: v.id, vod_title: v.title, vod_duration: v.duration })} badge /><S3Cell a={s.s3} k={'s3' + v.id} busy={busy} onSend={() => act('s3' + v.id, { action: 'send_twitch_s3', vod_id: v.id, vod_title: v.title })} badge /></div></td>
               <td data-l="Duration" className="st-num">{v.duration}</td>
               <td className="cm-c st-acts-td"><div className="st-acts">
+                {v.live ? <span className="muted small">Available after the stream ends</span> : <>
                 {s.store.state === 'store' && <Btn k={'st' + v.id} busy={busy} cls="btn cm-btn" onClick={() => act('st' + v.id, { action: 'store_twitch_vod', vod_id: v.id, vod_title: v.title })}>Store VOD</Btn>}
                 <YtCell a={s.yt} k={'yt' + v.id} busy={busy} onSend={() => act('yt' + v.id, { action: 'send_twitch_youtube', vod_id: v.id, vod_title: v.title, vod_duration: v.duration })} />
                 <S3Cell a={s.s3} k={'s3' + v.id} busy={busy} onSend={() => act('s3' + v.id, { action: 'send_twitch_s3', vod_id: v.id, vod_title: v.title })} />
+                </>}
               </div></td>
             </tr>) })}</tbody>
         </table></div>}

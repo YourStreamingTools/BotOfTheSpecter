@@ -308,6 +308,29 @@ if (!function_exists('stream_hub_fetch_helix_videos')) {
     }
 }
 
+// The VOD of a broadcast that is still going is only part of it, so it can't be stored or sent.
+function beta_live_stream_id(): string
+{
+    global $clientID;
+    static $id = null;
+    if ($id !== null) return $id;
+    $id = '';
+    $token = (string) ($_SESSION['access_token'] ?? '');
+    $channel = trim((string) ($_SESSION['twitchUserId'] ?? ''));
+    if ($token === '' || $channel === '' || empty($clientID)) return $id;
+    $res = youtube_http('GET', 'https://api.twitch.tv/helix/streams?user_id=' . rawurlencode($channel), ['Authorization: Bearer ' . $token, 'Client-Id: ' . $clientID, 'Accept: application/json']);
+    if ((int) ($res['code'] ?? 0) === 200) $id = (string) ($res['json']['data'][0]['id'] ?? '');
+    return $id;
+}
+function beta_refuse_live_vod(string $vodId): void
+{
+    global $clientID;
+    $stream = beta_live_stream_id();
+    if ($stream === '') return;
+    $video = youtube_helix_video((string) ($_SESSION['access_token'] ?? ''), (string) $clientID, $vodId);
+    if (is_array($video) && (string) ($video['stream_id'] ?? '') === $stream) stream_hub_json(['ok' => false, 'vod_id' => $vodId, 'message' => 'That stream is still live. You can do this once it has ended.'], 409);
+}
+
 function stream_hub_wants_json(): bool
 {
     return true;
@@ -671,6 +694,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $vodId = trim((string) ($_POST['vod_id'] ?? ''));
         $vodTitle = trim((string) ($_POST['vod_title'] ?? ''));
+        beta_refuse_live_vod($vodId);
         $queued = user_s3_enqueue_twitch_vod($conn, $userId, $vodId, $vodTitle !== '' ? $vodTitle : null);
         $ok = !empty($queued['ok']);
         $msg = $ok ? t('s3_vod_twitch_queued') : user_s3_error_message((string) ($queued['error'] ?? 'db'));
@@ -710,6 +734,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $vodId = trim((string) ($_POST['vod_id'] ?? ''));
         $vodTitle = trim((string) ($_POST['vod_title'] ?? ''));
+        beta_refuse_live_vod($vodId);
         $pull = streamApiRequest(
             $streamApiBase,
             $streamUserApiKey,
@@ -754,6 +779,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         $vodId = trim((string) ($_POST['vod_id'] ?? ''));
         $vodTitle = trim((string) ($_POST['vod_title'] ?? ''));
+        beta_refuse_live_vod($vodId);
         $durationSeconds = youtube_parse_duration_seconds($_POST['vod_duration'] ?? '');
         $accessToken = (string) ($_SESSION['access_token'] ?? '');
         $helixVideo = youtube_helix_video($accessToken, (string) ($clientID ?? ''), $vodId);

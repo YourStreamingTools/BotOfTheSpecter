@@ -111,7 +111,7 @@ beta_cm_out([
     'storage' => ['used_bytes' => $storageUsedBytes, 'quota_bytes' => $storageQuotaBytes, 'unlimited' => $storageUnlimited],
     'youtube_jobs' => (object) $betaYt, 's3_jobs' => (object) $betaS3, 's3_list_ok' => $s3ListOk,
     'helix_titles' => (object) $helixTitles, 'helix_durations' => (object) $helixDurations,
-    'twitch_videos' => array_map(fn($v) => ['id' => (string) ($v['id'] ?? ''), 'title' => (string) ($v['title'] ?? ''), 'duration' => (string) ($v['duration'] ?? '')], $twitchVideos),
+    'twitch_videos' => array_map(fn($v) => ['id' => (string) ($v['id'] ?? ''), 'title' => (string) ($v['title'] ?? ''), 'duration' => (string) ($v['duration'] ?? ''), 'live' => beta_live_stream_id() !== '' && (string) ($v['stream_id'] ?? '') === beta_live_stream_id()], $twitchVideos),
     'twitch_capped' => (bool) $twitchVideosCapped, 'twitch_error' => (string) $twitchVideosError,
     'can_youtube' => (bool) $canYoutube, 'can_upload' => $canUpload && !$isActAsUser, 'can_s3' => (bool) $canS3, 'can_ingest' => (bool) $canIngest,
     'youtube' => ['configured' => youtube_configured(), 'linked' => (bool) $linked, 'needs_reauth' => (bool) $needsReauth, 'channel_title' => (string) ($linkRow['channel_title'] ?? ''), 'channel_thumbnail' => (string) ($linkRow['channel_thumbnail'] ?? ''), 'channel_id' => (string) ($linkRow['channel_id'] ?? '')],
