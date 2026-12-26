@@ -293,7 +293,7 @@ async def pulls_for_user(conn, user_id, recent_seconds=6 * 3600):
             FROM twitch_vod_pulls
             WHERE user_id = %s AND status IN ('queued', 'pulling', 'failed')
               AND updated_at >= NOW() - INTERVAL %s SECOND
-            ORDER BY updated_at DESC
+            ORDER BY created_at, id
             """,
             (PULL_LIVE_SECONDS, int(user_id), int(recent_seconds)),
         )
