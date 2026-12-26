@@ -1495,7 +1495,7 @@ async def dispatch_module_event(event: str, **kwargs):
                 CH.bot_logger.error(f"Module dispatch {event} -> {type(module).__name__}: {e}")
     return any_handled
 
-async def dispatch_module_command(message: str, username: str, broadcaster_id: str) -> None:
+async def dispatch_module_command(message: str, username: str, broadcaster_id: str, chatter=None) -> None:
     for module in CH._channel_modules:
         try:
             for is_name, handle_name in (
@@ -1510,7 +1510,17 @@ async def dispatch_module_command(message: str, username: str, broadcaster_id: s
                         if bot_name is not None:
                             kwargs['bot_name'] = bot_name
                         await _mod.send_module_message(**kwargs)
-                    await handle_fn(command=message, username=username, send_message=_send)
+                    # Viewer details only go to handlers that take **kwargs, so older modules are called as before
+                    viewer = {}
+                    if chatter is not None and any(p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(handle_fn).parameters.values()):
+                        viewer = {
+                            'user_id': str(chatter.id),
+                            'display_name': chatter.display_name or username,
+                            'is_mod': bool(chatter.moderator),
+                            'is_subscriber': bool(chatter.subscriber) or any(badge.set_id == "founder" for badge in chatter.badges),
+                            'is_follower': lambda: is_user_follower(str(chatter.id)),
+                        }
+                    await handle_fn(command=message, username=username, send_message=_send, **viewer)
                     break
         except Exception as e:
             CH.bot_logger.error(f"Module dispatch command -> {type(module).__name__}: {e}")
@@ -2320,7 +2330,7 @@ async def process_tipping_message(data, source):
     except Exception as e:
         CH.event_logger.error(f"Error processing tipping message: {e}")
 
-async def record_watch_streak(display_name, streak_value, source="eventsub"):
+async def record_watch_streak(display_name, streak_value, source="eventsub", user_id="", user_login="", event_id="", source_broadcaster_id=""):
     pass
     display_name = (display_name or "").strip()
     try:
@@ -2336,6 +2346,7 @@ async def record_watch_streak(display_name, streak_value, source="eventsub"):
                 ws_streak_lost = False
                 ws_old_streak = 0
                 ws_new_total = streak_value
+                ws_new_highest = streak_value
                 if not CH._streak_schema_ready:
                     await cursor.execute(
                         "SELECT COUNT(*) AS cnt FROM information_schema.COLUMNS "
@@ -2376,6 +2387,21 @@ async def record_watch_streak(display_name, streak_value, source="eventsub"):
                         "INSERT INTO analytic_stream_watch_streak (user_name, streak_value, highest_streak, total_streams_watched) VALUES (%s, %s, %s, %s)",
                         (display_name, streak_value, streak_value, streak_value)
                     )
+                # Custom channel modules get every streak, including a dropped one, straight from here (WATCH_STREAK skips drops)
+                if CH._channel_modules and str(source_broadcaster_id or CH.CHANNEL_ID) == str(CH.CHANNEL_ID):
+                    safe_create_task(dispatch_module_event(
+                        "viewer_streak",
+                        broadcaster_id=CH.CHANNEL_ID,
+                        user_id=user_id,
+                        username=user_login or display_name,
+                        display_name=display_name,
+                        streak=streak_value,
+                        previous_streak=ws_old_streak,
+                        highest_streak=ws_new_highest,
+                        total_streams=ws_new_total,
+                        streak_lost=ws_streak_lost,
+                        event_id=event_id,
+                    ))
                 await cursor.execute(
                     'INSERT INTO stream_credits (username, event, data) VALUES (%s, %s, %s)',
                     (display_name, "watch_streak", f"{streak_value} streams")
@@ -2601,7 +2627,13 @@ async def process_twitch_eventsub_message(message):
                         ws_data = event_data.get("watch_streak", {}) or {}
                         ws_value = int(ws_data.get("streak_count", 0) or 0)
                         ws_display = event_data.get("chatter_user_name", "")
-                        await record_watch_streak(ws_display, ws_value, source="eventsub")
+                        await record_watch_streak(
+                            ws_display, ws_value, source="eventsub",
+                            user_id=event_data.get("chatter_user_id") or "",
+                            user_login=event_data.get("chatter_user_login") or "",
+                            event_id=event_data.get("message_id") or "",
+                            source_broadcaster_id=event_data.get("source_broadcaster_user_id") or "",
+                        )
                 # Cheer Event
                 elif event_type == "channel.bits.use":
                     create_task(process_cheer_event(
@@ -4507,6 +4539,7 @@ class TwitchBot(commands.AutoBot):
                 "ready",
                 broadcaster_id=CH.CHANNEL_ID,
                 get_stream_started_at=lambda: CH.stream_session_started_at,
+                sends_viewer_streak=True,
             ))
         # Optional module-level ready helpers on the opt-in loaded package only.
         try:
@@ -4767,7 +4800,7 @@ class TwitchBot(commands.AutoBot):
                         else:
                             CH.chat_logger.info(f"Custom command '{command}' not found.")
                 # Custom channel module commands (Jester / bureau / etc.)
-                await dispatch_module_command(message=AuthorMessage, username=messageAuthor, broadcaster_id=CH.CHANNEL_ID)
+                await dispatch_module_command(message=AuthorMessage, username=messageAuthor, broadcaster_id=CH.CHANNEL_ID, chatter=message.chatter)
                 # Optional package-level bureau helpers when opt-in package exposes them
                 _mod_pkg = CH._loaded_custom_module
                 _hh_is = getattr(_mod_pkg, 'is_hedgehogobrien_channel', None) if _mod_pkg is not None else None
