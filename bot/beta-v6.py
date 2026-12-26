@@ -4539,7 +4539,6 @@ class TwitchBot(commands.AutoBot):
                 "ready",
                 broadcaster_id=CH.CHANNEL_ID,
                 get_stream_started_at=lambda: CH.stream_session_started_at,
-                sends_viewer_streak=True,
             ))
         # Optional module-level ready helpers on the opt-in loaded package only.
         try:
