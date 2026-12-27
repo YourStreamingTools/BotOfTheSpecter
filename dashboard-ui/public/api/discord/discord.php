@@ -212,7 +212,11 @@ if ($isActAsUser && (isset($_GET['auth_data']) || isset($_GET['code']))) {
 // Handle StreamersConnect auth_data callback
 if ((isset($_GET['auth_data_sig']) || isset($_GET['server_token'])) && !$isActAsUser) {
   require_once '/var/www/lib/connect_flow.php';
-  $decoded = connect_discord_payload();
+  // Only finish a link this session started, so nobody can be sent one that adds someone else's Discord
+  $linkState = (string) ($_SESSION['discord_sc_auth_state'] ?? '');
+  unset($_SESSION['discord_sc_auth_state']);
+  $linkOk = $linkState !== '' && is_string($_GET['link_state'] ?? null) && hash_equals($linkState, $_GET['link_state']);
+  $decoded = $linkOk ? connect_discord_payload() : null;
   if (!is_array($decoded) || empty($decoded['success'])) {
     $linkingMessage = t('discordbot_msg_auth_failed');
     $linkingMessageType = "is-danger";
@@ -1471,7 +1475,7 @@ if ((!$is_linked || $needs_relink) && !$isActAsUser) {
     'service' => 'discord',
     'login' => $originDomain,
     'scopes' => $oauth_scopes,
-    'return_url' => $returnUrl
+    'return_url' => $returnUrl . '?link_state=' . $state
   ]);
 }
 

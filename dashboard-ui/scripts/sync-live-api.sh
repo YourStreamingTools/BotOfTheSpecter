@@ -3592,7 +3592,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
 // Handle user denial (error=access_denied in query string)"""
 b = once('discordbot', b, "// Handle user denial (error=access_denied in query string)", gate)
 # The link button returns to the live page, which handles the callback.
-b = once('discordbot', b, "  $returnUrl = $scheme . '://' . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];", "  $returnUrl = 'https://dashboard.botofthespecter.com/discordbot.php';")
+b = once('discordbot', b, "  $returnUrl = $scheme . '://' . $_SERVER['HTTP_HOST'] . strtok($_SERVER['REQUEST_URI'], '?');", "  $returnUrl = 'https://dashboard.botofthespecter.com/discordbot.php';")
 b = once('discordbot', b, "  $originDomain = $_SERVER['HTTP_HOST'];", "  $originDomain = 'dashboard.botofthespecter.com';")
 b = re.sub(r'(\. |, )\$(stmt|deleteStmt|insertStmt|updateStmt|checkStmt|conn|discord_conn|db)->error\b', r"\1'database error'", b)
 names = sorted(set(re.findall(r'\$existing[A-Za-z]+', open(f'{SRC}/discordbot.php').read())))

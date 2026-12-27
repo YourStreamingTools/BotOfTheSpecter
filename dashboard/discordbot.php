@@ -179,7 +179,11 @@ if ($isActAsUser && (isset($_GET['auth_data']) || isset($_GET['code']))) {
 // Handle StreamersConnect auth_data callback
 if ((isset($_GET['auth_data_sig']) || isset($_GET['server_token'])) && !$isActAsUser) {
   require_once '/var/www/lib/connect_flow.php';
-  $decoded = connect_discord_payload();
+  // Only finish a link this session started, so nobody can be sent one that adds someone else's Discord
+  $linkState = (string) ($_SESSION['discord_sc_auth_state'] ?? '');
+  unset($_SESSION['discord_sc_auth_state']);
+  $linkOk = $linkState !== '' && is_string($_GET['link_state'] ?? null) && hash_equals($linkState, $_GET['link_state']);
+  $decoded = $linkOk ? connect_discord_payload() : null;
   if (!is_array($decoded) || empty($decoded['success'])) {
     $linkingMessage = t('discordbot_msg_auth_failed');
     $linkingMessageType = "is-danger";
@@ -1432,13 +1436,13 @@ if ((!$is_linked || $needs_relink) && !$isActAsUser) {
   // Build StreamersConnect authorization URL
   $scheme = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || (!empty($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') ? 'https' : 'http';
   $originDomain = $_SERVER['HTTP_HOST'];
-  $returnUrl = $scheme . '://' . $_SERVER['HTTP_HOST'] . $_SERVER['REQUEST_URI'];
+  $returnUrl = $scheme . '://' . $_SERVER['HTTP_HOST'] . strtok($_SERVER['REQUEST_URI'], '?');
   $streamersconnectBase = 'https://streamersconnect.com/';
   $authURL = $streamersconnectBase . '?' . http_build_query([
     'service' => 'discord',
     'login' => $originDomain,
     'scopes' => $oauth_scopes,
-    'return_url' => $returnUrl
+    'return_url' => $returnUrl . '?link_state=' . $state
   ]);
 }
 
