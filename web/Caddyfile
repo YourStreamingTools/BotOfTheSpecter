@@ -152,16 +152,172 @@ botofthespecter.com, www.botofthespecter.com {
     }
 }
 
-dashboard.botofthespecter.com {
-    # Old /admin bookmarks → admin host (strip /admin). Do not execute PHP here.
-    redir /admin https://admin.botofthespecter.com/ 308
-    handle_path /admin/* {
-        redir https://admin.botofthespecter.com{uri} 308
+# Old dashboard/api endpoints, kept for tabs still open on an old page and for the site calling itself.
+# Listed by name so they never shadow the React API, which shares /api/. stop_act_as.php exists in both: the React one wins.
+(old_dashboard_api) {
+    @old_api {
+        path /api/api_limits.php /api/api_status.php /api/bingo_players.php /api/bingo_winners.php /api/bot_action.php /api/channel_rewards_stream.php
+        path /api/check_blocked_term.php /api/check_bot_status.php /api/check_channel_status.php /api/check_spam_pattern.php /api/check_subscription.php
+        path /api/check_url_conflict.php /api/create_reward.php /api/dev_stream_status.php /api/edit_counters.php /api/edit_reward.php
+        path /api/embed_builder_backend_handlers.php /api/fetch_banned_status.php /api/generate_handoff.php /api/get_custom_embed.php
+        path /api/get_custom_embeds.php /api/get_redemptions.php /api/get_shoutout_cooldowns.php /api/manage_redemption.php /api/manage_reward.php
+        path /api/migrate_media.php /api/module_data.php /api/module_data_post.php /api/notifications_api.php /api/notify_event.php /api/regen_api_key.php
+        path /api/save_discord_channel_config.php /api/save_discord_server_management_settings.php /api/send_welcome_message.php /api/serve_user_music.php
+        path /api/server_metrics.php /api/spotify_player.php /api/ssh_file_status.php /api/switch_channel.php /api/twitch_beta_access.php
+        path /api/twitch_bot_status.php /api/twitch_stream_status.php /api/twitch_token_validate.php /api/update_banned_users_cache.php
+        path /api/update_use_custom.php /api/update_use_custom_module.php /api/usr_schema.php /api/yourlinks_create.php
+    }
+    handle @old_api {
+        root * /var/www/dashboard
+        php_fastcgi unix//run/php/php8.5-fpm.sock
+    }
+    @old_static path /css/* /js/*
+    handle @old_static {
+        root * /var/www/dashboard
+        file_server
+    }
+}
+
+# React build: its own PHP API under /api, everything else falls back to index.html.
+(react_app) {
+    @api_private path /api/_*
+    handle @api_private {
+        respond 403
+    }
+    handle /api/* {
+        header Cache-Control "no-store"
+        route {
+            php_fastcgi unix//run/php/php8.5-fpm.sock
+            respond 404
+        }
+    }
+    # Never answer an unknown .php path with the React page
+    @other_php path *.php
+    handle @other_php {
+        respond 404
     }
     handle {
-        root * /var/www/dashboard
-        redir /favicon.ico https://cdn.botofthespecter.com/favicon.ico permanent
-        import php_app
+        @assets path /assets/*
+        header @assets Cache-Control "public, max-age=31536000, immutable"
+        @html not path /assets/*
+        header @html Cache-Control "no-cache"
+        try_files {path} /index.html
+        file_server
+    }
+}
+
+dashboard.botofthespecter.com {
+    # React dashboard (dashboard-ui/ builds into beta-dashboard/, the folder name is kept).
+    root * /var/www/beta-dashboard
+    encode zstd gzip
+    import security
+    redir /favicon.ico https://cdn.botofthespecter.com/favicon.ico permanent
+    # Old /admin bookmarks → admin host (strip /admin). Do not execute PHP here.
+    redir /admin https://admin.botofthespecter.com/ 308
+    # Old page → React route
+    map {path} {new_page} {
+        ~^/todolist/ /todolist
+        /index.php /
+        /dashboard.php /
+        /login.php /
+        /relink.php /
+        /account_deletion.php /profile
+        /alerts.php /alerts
+        /avatar.php /avatar
+        /bingo.php /bingo
+        /birthdays.php /birthdays
+        /bot.php /bot
+        /bot_points.php /bot-points
+        /builtin.php /builtin
+        /channel_rewards.php /channel-rewards
+        /closed-captions.php /closed-captions
+        /controllerapp.php /controllerapp
+        /counters.php /counters
+        /custom_commands.php /custom-commands
+        /discordbot.php /discordbot
+        /emote-vault.php /emote-vault
+        /followers.php /followers
+        /integrations.php /integrations
+        /kicklink.php /profile
+        /known_users.php /known-users
+        /logs.php /logs
+        /makers.php /makers
+        /manage_custom_user_commands.php /manage-custom-user-commands
+        /media.php /media
+        /media_player.php /media-player
+        /mod_channels.php /mod-channels
+        /moderation.php /moderation
+        /mods.php /mods
+        /modules.php /modules
+        /music.php /music
+        /notifications.php /notifications
+        /overlays.php /overlays
+        /pet.php /pet
+        /point_store.php /point-store
+        /polls.php /polls
+        /premium.php /premium
+        /profile.php /profile
+        /raffles.php /raffles
+        /raids.php /raids
+        /recording.php /streaming
+        /schedule.php /schedule
+        /socials.php /socials
+        /sound-alerts.php /media
+        /spotifylink.php /media-player
+        /stream_streak.php /stream-streak
+        /streamelements.php /streamelements
+        /streaming.php /streaming
+        /streamlabs.php /streamlabs
+        /subathon.php /subathon
+        /subscribers.php /subscribers
+        /tanggle.php /tanggle
+        /timed_messages.php /timed-messages
+        /tracked-games.php /tracked-games
+        /video-alerts.php /media
+        /videos.php /videos
+        /vips.php /vips
+        /walkons.php /media
+        /working-or-study.php /working-or-study
+        /youtubelink.php /streaming
+        default ""
+    }
+
+    route {
+        handle_path /admin/* {
+            redir https://admin.botofthespecter.com{uri} 308
+        }
+        # Polled by the uptime monitors
+        handle /status.php {
+            root * /var/www/dashboard
+            php_fastcgi unix//run/php/php8.5-fpm.sock
+        }
+        # Twitch, Spotify, Discord, Kick, YouTube, StreamElements and Streamlabs return to these registered addresses
+        @auth_return {
+            path /login.php /spotifylink.php /discordbot.php /kicklink.php /youtubelink.php /streamelements.php /streamlabs.php
+            expression `{query.code} != "" || {query.state} != "" || {query.error} != "" || {query.auth_data} != "" || {query.auth_data_sig} != "" || {query.server_token} != ""`
+        }
+        handle @auth_return {
+            root * /var/www/dashboard
+            php_fastcgi unix//run/php/php8.5-fpm.sock
+        }
+        # Someone opening an old page goes to the new one. 302 and no-store so nothing sticks if this is rolled back.
+        @old_page {
+            method GET HEAD
+            header Accept *text/html*
+            expression `{new_page} != ""`
+        }
+        handle @old_page {
+            header Cache-Control "no-store"
+            redir {new_page} 302
+        }
+        # What is left on those paths is background requests and form posts from tabs opened before the switch
+        @old_php expression `{new_page} != ""`
+        handle @old_php {
+            root * /var/www/dashboard
+            php_fastcgi unix//run/php/php8.5-fpm.sock
+        }
+        import old_dashboard_api
+        import react_app
     }
     log {
         output file /var/log/caddy/dashboard.log
@@ -169,32 +325,95 @@ dashboard.botofthespecter.com {
     }
 }
 
-beta.dashboard.botofthespecter.com {
-    # Beta ReactJS dashboard (dashboard-ui/ builds into beta-dashboard/).
-    root * /var/www/beta-dashboard
+admin.botofthespecter.com {
+    # React admin panel (dashboard-ui admin entry builds into beta-admin/, the folder name is kept).
+    # Admin access is enforced by api/_admin.php on every API request.
+    root * /var/www/beta-admin
     encode zstd gzip
     import security
     redir /favicon.ico https://cdn.botofthespecter.com/favicon.ico permanent
-    # Session API (StreamersConnect callback, me, logout). Only *.php under /api runs.
-    @api_private path /api/_*
-    handle @api_private {
-        respond 403
+    # Old page → React route
+    map {path} {new_page} {
+        /index.php /
+        /login.php /
+        /users.php /users
+        /act_as_user.php /users
+        /stop_act_as.php /users
+        /start_bots.php /start-bots
+        /event_sub.php /eventsub
+        /logs.php /logs
+        /feedback.php /feedback
+        /beta_programs.php /beta-programs
+        /twitch_tokens.php /twitch-tokens
+        /discordbot_overview.php /discord
+        /websocket_clients.php /websocket-clients
+        /api_keys.php /api-keys
+        /webhooks.php /webhooks
+        /spam_patterns.php /spam-patterns
+        /migrations.php /migrations
+        /user_schema.php /user-schema
+        /known_bots.php /known-bots
+        /caddy.php /caddy
+        /cdn_files.php /cdn-files
+        /service_status.php /
+        /export_user_data.php /users
+        default ""
     }
-    handle /api/* {
-        header Cache-Control "no-store"
-        route {
-            php_fastcgi unix//run/php/php8.5-fpm.sock
-            respond 404
+
+    route {
+        # Terminal, Start Bots console and token-refresh streams (SSE): flush every chunk.
+        @badm_sse path /api/terminal_stream.php /api/stream_command.php
+        handle @badm_sse {
+            header Cache-Control "no-store"
+            php_fastcgi unix//run/php/php8.5-fpm.sock {
+                flush_interval -1
+            }
         }
+        @old_sse path /terminal_stream.php /stream_command.php
+        handle @old_sse {
+            root * /var/www/dashboard/admin
+            php_fastcgi unix//run/php/php8.5-fpm.sock {
+                flush_interval -1
+            }
+        }
+        # Sign-in handoff to the old panel, and the two pages with no React version yet
+        @old_only {
+            path /login.php /media_migrate.php /terminal.php
+            expression `{path} != "/login.php" || {query.handoff} != ""`
+        }
+        handle @old_only {
+            root * /var/www/dashboard/admin
+            php_fastcgi unix//run/php/php8.5-fpm.sock
+        }
+        @old_page {
+            method GET HEAD
+            header Accept *text/html*
+            expression `{new_page} != ""`
+        }
+        handle @old_page {
+            header Cache-Control "no-store"
+            redir {new_page} 302
+        }
+        # Background requests and form posts from old admin tabs opened before the switch
+        @old_php expression `{new_page} != ""`
+        handle @old_php {
+            root * /var/www/dashboard/admin
+            php_fastcgi unix//run/php/php8.5-fpm.sock
+        }
+        import old_dashboard_api
+        import react_app
     }
-    handle {
-        @assets path /assets/*
-        header @assets Cache-Control "public, max-age=31536000, immutable"
-        @html not path /assets/*
-        header @html Cache-Control "no-cache"
-        try_files {path} /index.html
-        file_server
+    log {
+        output file /var/log/caddy/admin.log
+        import log_redact
     }
+}
+
+# Retired beta addresses. 308 keeps the method, path and query. no-store so browsers do not keep the redirect if this is rolled back.
+beta.dashboard.botofthespecter.com {
+    import security
+    header Cache-Control "no-store"
+    redir https://dashboard.botofthespecter.com{uri} 308
     log {
         output file /var/log/caddy/beta-dashboard.log
         import log_redact
@@ -202,75 +421,11 @@ beta.dashboard.botofthespecter.com {
 }
 
 beta.admin.botofthespecter.com {
-    # Beta ReactJS admin panel (dashboard-ui admin entry builds into beta-admin/).
-    # Admin access is enforced by api/_admin.php on every API request.
-    root * /var/www/beta-admin
-    encode zstd gzip
     import security
-    redir /favicon.ico https://cdn.botofthespecter.com/favicon.ico permanent
-    # Session API (SSO handoff login, me, logout). Only *.php under /api runs.
-    @api_private path /api/_*
-    handle @api_private {
-        respond 403
-    }
-    # Terminal, Start Bots console and token-refresh streams (SSE): flush every chunk, no compression.
-    # Prepared for the Terminal port; needs a Caddy reload to take effect.
-    @badm_sse path /api/terminal_stream.php /api/stream_command.php
-    handle @badm_sse {
-        header Cache-Control "no-store"
-        php_fastcgi unix//run/php/php8.5-fpm.sock {
-            flush_interval -1
-        }
-    }
-    handle /api/* {
-        header Cache-Control "no-store"
-        route {
-            php_fastcgi unix//run/php/php8.5-fpm.sock
-            respond 404
-        }
-    }
-    handle {
-        @assets path /assets/*
-        header @assets Cache-Control "public, max-age=31536000, immutable"
-        @html not path /assets/*
-        header @html Cache-Control "no-cache"
-        try_files {path} /index.html
-        file_server
-    }
+    header Cache-Control "no-store"
+    redir https://admin.botofthespecter.com{uri} 308
     log {
         output file /var/log/caddy/beta-admin.log
-        import log_redact
-    }
-}
-
-admin.botofthespecter.com {
-    # Operator panel. PHP files stay on disk under dashboard/admin/ so
-    # ../includes and admin_access.php still resolve. Browser /css /js /api
-    # are the dashboard copies on this host (no cross-subdomain stylesheets).
-    handle /css/* {
-        root * /var/www/dashboard
-        file_server
-        encode zstd gzip
-        import security
-    }
-    handle /js/* {
-        root * /var/www/dashboard
-        file_server
-        encode zstd gzip
-        import security
-    }
-    handle /api/* {
-        root * /var/www/dashboard
-        php_fastcgi unix//run/php/php8.5-fpm.sock
-        encode zstd gzip
-        import security
-    }
-    handle {
-        root * /var/www/dashboard/admin
-        import php_app
-    }
-    log {
-        output file /var/log/caddy/admin.log
         import log_redact
     }
 }
