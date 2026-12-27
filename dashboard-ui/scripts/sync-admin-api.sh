@@ -44,6 +44,13 @@ CUT = {
 }
 # Per-page source edits applied after the cut (old, new); each must match once.
 REPL = {
+    'index': [
+        ('if (strlen($message) > 255) {', 'if (mb_strlen($message) > 500) {'),
+        ("t('admin_index_msg_too_long', [strlen($message)])", "t('admin_index_msg_too_long', [mb_strlen($message)])"),
+        # The old page only knew about one process per channel.
+        ("    $cached = ['ok' => true, 'channels' => $channels, 'error' => null];\n    return $cached;\n",
+         '    // One service runs every joined channel, so those have no process of their own to list\n    global $conn;\n    if (!empty($resp[\'data\'][\'v6_host\']) && $conn) {\n        $joined = $conn->query("SELECT username FROM users WHERE v6_joined = 1 AND v6_status = \'joined\'");\n        while ($joined && ($row = $joined->fetch_assoc())) {\n            $ch = strtolower(trim((string)$row[\'username\']));\n            if ($ch !== \'\' && !isset($channels[$ch])) {\n                $channels[$ch] = \'\';\n            }\n        }\n    }\n    $cached = [\'ok\' => true, \'channels\' => $channels, \'error\' => null];\n    return $cached;\n'),
+    ],
     'terminal': [
         ("    admin_access_deny(t('admin_terminal_super_admin_only'));",
          "    http_response_code(403);\n    header('Content-Type: application/json');\n    echo json_encode(['success' => false, 'error' => t('admin_terminal_super_admin_only')]);\n    exit;"),

@@ -740,8 +740,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['send_message'])) {
     $message = trim($_POST['message']);
     $channel_id = $_POST['channel_id'];
     if (!empty($message) && !empty($channel_id) && !empty($chatClientId) && !empty($chatOAuth)) {
-        if (strlen($message) > 255) {
-            $error_message = t('admin_index_msg_too_long', [strlen($message)]);
+        if (mb_strlen($message) > 500) {
+            $error_message = t('admin_index_msg_too_long', [mb_strlen($message)]);
         } else {
             $runningCheck = assertChannelHasRunningTwitchBot($conn, (string)$channel_id);
             if (!$runningCheck['ok']) {
@@ -984,6 +984,17 @@ function getRunningTwitchBotInventory(): array {
                 continue;
             }
             $channels[$ch] = (string)($entry['bot_type'] ?? $botType);
+        }
+    }
+    // One service runs every joined channel, so those have no process of their own to list
+    global $conn;
+    if (!empty($resp['data']['v6_host']) && $conn) {
+        $joined = $conn->query("SELECT username FROM users WHERE v6_joined = 1 AND v6_status = 'joined'");
+        while ($joined && ($row = $joined->fetch_assoc())) {
+            $ch = strtolower(trim((string)$row['username']));
+            if ($ch !== '' && !isset($channels[$ch])) {
+                $channels[$ch] = '';
+            }
         }
     }
     $cached = ['ok' => true, 'channels' => $channels, 'error' => null];

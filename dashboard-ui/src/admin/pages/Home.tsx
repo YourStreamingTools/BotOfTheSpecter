@@ -131,7 +131,7 @@ export default function Home() {
   const chName = channels?.find((c) => c.twitch_user_id === channel)
   const send = () => setAsk({ title: l('confirm_title'), ok: l('send_message_btn'), text: <>Send this message to <strong>{chName?.twitch_display_name || channel}</strong>'s Twitch chat as the bot?<br /><em>{message}</em></>, run: async () => {
     setSending(true)
-    try { const r = await post(API, { send_message: 1, channel_id: channel, message }); setToast({ kind: r.success ? 'ok' : 'err', text: r.message || (r.success ? '' : l('unknown_error')) }); if (r.success) { setMessage(''); setTpl('') } }
+    try { const r = await post(API, { send_message: 1, channel_id: channel, message }); setToast({ kind: r.success ? 'ok' : 'err', text: r.message || (r.success ? '' : l('unknown_error')) }); if (r.success && !tpl) setMessage('') }
     catch (e) { setToast({ kind: 'err', text: `${l('net_error_prefix')} ${(e as Error).message}` }) } finally { setSending(false) }
   } })
   const validateSo = (v: string) => {
@@ -239,7 +239,7 @@ export default function Home() {
                 <option value="">{l('choose_template')}</option>{Object.keys(data.templates).map((k) => <option key={k} value={k}>{k}</option>)}
               </select></label>
             <label className="fld"><span className="fld-label">{l('message_label')}</span>
-              <textarea className="input" rows={4} maxLength={255} value={message} placeholder={l('message_placeholder')} onChange={(e) => setMessage(e.target.value)} />
+              <textarea className="input" rows={4} maxLength={500} value={message} placeholder={l('message_placeholder')} onChange={(e) => setMessage(e.target.value)} />
               <span className="muted" aria-live="polite">{l('char_count', message.length)}</span></label>
             <button type="submit" className="btn" disabled={!channel || !message.trim() || sending}>{sending ? l('sending') : l('send_message_btn')}</button>
           </form>
