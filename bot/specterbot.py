@@ -187,6 +187,8 @@ HOST_SPECTER_LOGIN = "botofthespecter"
 HOST_WS_URL = os.getenv("V6_HOST_WS_URL", "https://eventsub.wss.twitch.tv/ws")
 HOST_RATE_LIMIT_WAIT = int(os.getenv("V6_HOST_RATE_LIMIT_WAIT", "300"))
 HOST_JOIN_PACE_SECONDS = float(os.getenv("V6_HOST_JOIN_PACE_SECONDS", "2"))
+# Must stay below TimeoutStopSec in specterbot.service, or the service is killed before it finishes
+HOST_STOP_SECONDS = 40
 HOST_CUSTOM_MODULES_DIR = os.path.join(os.path.dirname(HOST_FILE), "custom_channel_modules")
 host_logger = getLogger("v6host")
 if not host_logger.handlers:
@@ -791,6 +793,9 @@ class V6Host:
                 self.reported.pop(tid, None)
             await self.write_status(tid, "reauth_needed")
         for position, tid in enumerate(to_join):
+            # Asked to stop part way through joining: the rest join on the next start
+            if self.stopping.is_set():
+                return
             if position and HOST_JOIN_PACE_SECONDS > 0:
                 # A restart joins every channel at once; spacing them out keeps the burst of new Twitch connections small
                 await asyncio.sleep(HOST_JOIN_PACE_SECONDS)
@@ -835,8 +840,13 @@ class V6Host:
                 pass
 
     async def shutdown(self):
-        for tid in list(self.channels):
-            await self.leave(tid, "host_stopped")
+        # Mark every channel first: that is what gives it the restarted message next time, even if something is slow to close
+        tids = list(self.channels)
+        await asyncio.gather(*(self.write_status(tid, "host_stopped") for tid in tids), return_exceptions=True)
+        if tids:
+            _, slow = await asyncio.wait([asyncio.create_task(self.leave(tid, "host_stopped")) for tid in tids], timeout=HOST_STOP_SECONDS)
+            if slow:
+                host_logger.warning(f"{len(slow)} channel(s) were still closing after {HOST_STOP_SECONDS}s, stopping anyway")
         if self.bot is not None:
             try:
                 await self.bot.close()
@@ -1772,7 +1782,8 @@ EVENTSUB_WS_URL = "wss://eventsub.wss.twitch.tv/ws?keepalive_timeout_seconds=30"
 
 # Open an EventSub socket and return it with its session once Twitch has welcomed us
 async def open_eventsub_socket(uri):
-    twitch_websocket = await WebSocketConnect(uri)
+    # Twitch answers a close at once but keeps the line open 5 seconds, which would hold up every channel that stops
+    twitch_websocket = await WebSocketConnect(uri, close_timeout=1)
     try:
         welcome = json.loads(await asyncio_wait_for(twitch_websocket.recv(), timeout=15))
         if welcome.get('metadata', {}).get('message_type') != 'session_welcome':
