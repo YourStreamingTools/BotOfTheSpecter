@@ -138,8 +138,8 @@ if (isset($_GET['ajax'])) {
 
     // Fetch version data
     $versionData = fetchData('https://api.botofthespecter.com/versions');
-    $betaVersion = $versionData['beta_version'] ?? null;
-    $stableVersion = $versionData['stable_version'] ?? null;
+    // v6_version is the older name for the same field
+    $specterVersion = $versionData['specter_systems'] ?? $versionData['v6_version'] ?? null;
     $discordVersion = $versionData['discord_bot'] ?? null;
 
     // Fetch public API request limits
@@ -205,11 +205,15 @@ if (isset($_GET['ajax'])) {
     // Fetch chat message counts by bot system.
     // Cast to int so JSON emits numbers (mysqli returns numeric columns as strings;
     // string += in JS concatenates and produces absurd messages/min rates).
+    // Every Twitch counter is one SpecterSystems total, so messages sent before the single bot still count.
     $botMessageCounts = [];
-    $result = $conn->query("SELECT bot_system, messages_sent FROM bot_messages WHERE bot_system IN ('discordbot', 'twitch_stable', 'twitch_beta', 'twitch_custom')");
+    $result = $conn->query("SELECT bot_system, messages_sent FROM bot_messages");
     if ($result) {
         while ($row = $result->fetch_assoc()) {
-            $botMessageCounts[$row['bot_system']] = (int) $row['messages_sent'];
+            $system = strpos($row['bot_system'], 'twitch_') === 0 ? 'specter' : $row['bot_system'];
+            if ($system === 'specter' || $system === 'discordbot') {
+                $botMessageCounts[$system] = ($botMessageCounts[$system] ?? 0) + (int) $row['messages_sent'];
+            }
         }
     }
 
@@ -238,9 +242,9 @@ if (isset($_GET['ajax'])) {
         }
     }
 
-    // Live running-bot count from bots control API (totals only — never
-    // channel names / PIDs on this public status page).
-    $runningBots = null;
+    // Whether the shared bot service is up, from the bots control API. Only the joined channel
+    // count goes out, never channel names or PIDs on this public status page.
+    $joinedChannels = null;
     $botsInventory = null;
     foreach ([
         '/var/www/dashboard/includes/bots_api_client.php',
@@ -307,17 +311,11 @@ if (isset($_GET['ajax'])) {
         }
     }
     if (is_array($botsInventory)) {
-        $totalsIn = is_array($botsInventory['totals'] ?? null) ? $botsInventory['totals'] : [];
-        $runningBots = [
-            'total' => (int) ($botsInventory['total'] ?? 0),
-            'totals' => [
-                'stable' => (int) ($totalsIn['stable'] ?? 0),
-                'beta'   => (int) ($totalsIn['beta'] ?? 0),
-                'v6'     => (int) ($totalsIn['v6'] ?? 0),
-                'custom' => (int) ($totalsIn['custom'] ?? 0),
-                'kick'   => (int) ($totalsIn['kick'] ?? 0),
-            ],
-        ];
+        $joinedChannels = 0;
+        if (!empty($botsInventory['v6_host'])) {
+            $result = $conn->query("SELECT COUNT(*) AS count FROM users WHERE v6_joined = 1 AND v6_status = 'joined'");
+            $joinedChannels = $result ? (int) $result->fetch_assoc()['count'] : null;
+        }
     }
 
     $data = [
@@ -332,8 +330,7 @@ if (isset($_GET['ajax'])) {
         'notificationServiceStatus' => $notificationServiceStatus,
         'botServerStatus' => $botServerStatus,
         'web1Status' => $web1Status,
-        'betaVersion' => $betaVersion,
-        'stableVersion' => $stableVersion,
+        'specterVersion' => $specterVersion,
         'discordVersion' => $discordVersion,
         'songRequestsRemaining' => $songRequestsRemaining,
         'exchangeRateRequestsRemaining' => $exchangeRateRequestsRemaining,
@@ -344,7 +341,7 @@ if (isset($_GET['ajax'])) {
         // cache so clients can tell a cache hit from a fresh sample and avoid
         // treating identical snapshots as a zero-rate interval.
         'generatedAt' => time(),
-        'runningBots' => $runningBots,
+        'joinedChannels' => $joinedChannels,
         'totalUsers' => $totalUsers,
         'usersByYear' => $usersByYear,
         'betaUsers' => $betaUsers
@@ -367,572 +364,323 @@ if (isset($_GET['ajax'])) {
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
     <title>BotOfTheSpecter Status</title>
-    <link rel="stylesheet" href="style.css">
     <link rel="icon" href="https://cdn.botofthespecter.com/logo.png">
     <link rel="apple-touch-icon" href="https://cdn.botofthespecter.com/logo.png">
     <script>
-        // Pick the layout: ?res=720 or ?res=1080 forces one, otherwise a
-        // viewport up to 1400x800 (e.g. a 1280x720 Cloud Studio canvas) gets 720p.
+        // The board scales to fit its browser source. ?res=720 or ?res=1080 forces one size.
         (function () {
             var res = new URLSearchParams(window.location.search).get('res');
-            var w = window.innerWidth, h = window.innerHeight;
-            var is720 = res === '720' || (res !== '1080' && w > 768 && w <= 1400 && h <= 800);
-            if (is720) document.documentElement.classList.add('res-720');
+            if (res === '720' || res === '1080') document.documentElement.classList.add('fixed', 'res-' + res);
         })();
     </script>
     <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        html, body { width: 100%; }
-        body { display: block; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; background: var(--bg-base); color: var(--text-primary); min-height: 100vh; padding: 8px; padding-bottom: 28px; font-size: 16px; line-height: 1.45; }
-        .container { width: 100%; max-width: 100%; margin: 0; }
-        .title-row { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
-        .maintenance-banner { display: flex; align-items: center; gap: 8px; background: var(--bg-card); border: 1px solid var(--amber); color: var(--amber); border-radius: 10px; padding: 8px 14px; margin-bottom: 8px; font-size: 0.95em; }
-        .maintenance-banner[hidden] { display: none; }
-        .maintenance-banner .icon { font-size: 1.1em; }
-        .columns { margin-bottom: 0; }
-        h1 { text-align: left; margin-bottom: 0; font-size: 1.6em; letter-spacing: -0.01em; }
-        .section { background: var(--bg-surface); border: 1px solid var(--border); border-radius: 14px; padding: 10px 14px; margin: 0; }
-        .section h2 { margin-bottom: 6px; font-size: 1.15em; border-bottom: 2px solid var(--accent); padding-bottom: 4px; }
-        .status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; }
-        .status-item { background: var(--bg-2); border: 1px solid var(--border); padding: 8px 12px; border-radius: 10px; display: flex; justify-content: space-between; align-items: center; }
-        .status-item strong { font-size: 1.05em; }
-        .heartbeat { color: var(--red); transition: transform 0.2s ease; font-size: 1.25em; }
-        .heartbeat.beating { color: var(--green); animation: beat 1s infinite; }
-        @keyframes beat { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.1); } }
-        .info-item { display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid var(--border); }
-        .info-item:last-child { border-bottom: none; }
-        .last-updated { text-align: center; font-size: 0.92em; opacity: 0.8; white-space: nowrap; }
-        #system-metrics { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 16px; }
-        #system-metrics .status-item { background: transparent; border: 0; align-items: flex-start; flex-direction: column; position: relative; padding: 4px 6px; gap: 2px; font-size: 0.95em; }
-        #system-metrics .status-item > .metric-body { text-align: left; line-height: 1.4; }
-        #system-metrics .metric-line { display: block; }
-        #system-metrics .status-item small { position: absolute; top: 0; right: 0; }
-        .metric-header { display: flex; justify-content: space-between; align-items: center; font-size: 1.03em; margin-bottom: 2px; }
-        .user-list {
-            /* column-width sets a target per-column width; browser fits as many
-               columns as the container allows. At ~620px (half-page on a 1280px
-               viewport) that's 3 columns; at ~940px (half-page on 1920px) it's 4.
-               When names overflow vertically the container scrolls. */
-            column-width: 200px;
-            column-gap: 1.25rem;
-            column-fill: balance;
-            max-height: calc(100vh - 360px);
-            min-height: 280px;
-            overflow-y: auto;
-            /* Keep last names clear of the fixed bottom-right brand logo */
-            padding-bottom: 96px;
+        /* Always dark, with the same colours as the dashboard (dashboard-ui/src/index.css) */
+        :root {
+            color-scheme: dark;
+            --bg: #0d0f14; --panel: #161a23; --panel-2: #1c2130; --line: #262c3b; --text: #e8eaf0; --muted: #9ba4b5;
+            --accent: #9b6bff; --accent-dim: #4b3a78; --green: #3ccf8e; --red: #ff5d6c; --amber: #f5c518;
+            --ok-bg: #12281f; --ok-line: #2f9e6d; --ok-ink: #9ff0c9; --err-bg: #331a22; --err-line: #d0485a; --err-ink: #ffc2c8;
+            --warn-bg: #2b2611; --warn-line: #b8930f; --warn-ink: #ffe28a;
         }
-        .user-list .info-item {
-            padding: 3px 0;
-            font-size: 0.97em;
-            break-inside: avoid;
-            -webkit-column-break-inside: avoid;
-            page-break-inside: avoid;
+        /* One rem is 1/80 of the width and 1/45 of the height: 16px at 1280x720, 24px at 1920x1080 */
+        html { font-size: clamp(14px, min(1.25vw, 2.2222vh), 64px); background: var(--bg); }
+        html.res-720 { font-size: 16px; }
+        html.res-1080 { font-size: 24px; }
+        * { box-sizing: border-box; min-width: 0; }
+        body { margin: 0; background: var(--bg); color: var(--text); font: 400 .875rem/1.4 'Segoe UI', Roboto, 'Noto Sans', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif; font-variant-numeric: tabular-nums; }
+        h1, h2, p { margin: 0; }
+        [hidden] { display: none !important; }
+        main { min-height: max(100vh, 45rem); padding: 1.125rem 1.25rem; display: flex; flex-direction: column; gap: .75rem; }
+        html.fixed main { width: 80rem; min-height: 45rem; }
+        .card { background: var(--panel); border: 1px solid var(--line); border-radius: .875rem; }
+        h2 { font-size: .9375rem; font-weight: 700; line-height: 1.3; }
+        .muted { color: var(--muted); }
+        header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+        .brand { display: flex; align-items: center; gap: .625rem; }
+        .brand img { width: 3.75rem; height: 3.75rem; margin: -.75rem -.375rem -.75rem -.5rem; }
+        h1 { font-size: 1.25rem; font-weight: 700; line-height: 1.2; }
+        .clock { display: flex; gap: 1.125rem; color: var(--muted); }
+        .clock strong { color: var(--text); }
+        .maintenance { display: flex; align-items: baseline; gap: .625rem; padding: .625rem .875rem; border-radius: .625rem; background: var(--warn-bg); border: 1px solid var(--warn-line); color: var(--warn-ink); font-weight: 500; }
+        .hero { display: flex; align-items: center; justify-content: space-between; gap: 1.5rem; padding: .875rem 1.25rem; background: linear-gradient(135deg, #211c33, var(--panel) 60%); }
+        .hero.down { background: linear-gradient(135deg, var(--err-bg), var(--panel) 60%); border-color: var(--err-line); }
+        .verdict { display: flex; align-items: center; gap: 1rem; }
+        .verdict svg { width: 3.125rem; height: 3.125rem; flex: none; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+        .verdict circle { fill: var(--panel-2); stroke: var(--line); stroke-width: 2; }
+        .verdict path { stroke-width: 4; display: none; }
+        .hero.up circle { fill: var(--ok-bg); stroke: var(--ok-line); }
+        .hero.up .tick { display: block; stroke: var(--green); }
+        .hero.down circle { fill: var(--err-bg); stroke: var(--err-line); }
+        .hero.down .alert { display: block; stroke: var(--red); }
+        .headline { font-size: 1.6875rem; font-weight: 700; line-height: 1.15; }
+        .verdict .muted { margin-top: .1875rem; font-size: .9375rem; }
+        .figures { display: flex; gap: 2.125rem; flex: none; }
+        .fig { display: flex; flex-direction: column; gap: .0625rem; }
+        .fig b { font-size: 1.625rem; line-height: 1.1; min-height: 1.1em; }
+        .fig span { color: var(--muted); }
+        .middle { flex: 1 0 auto; display: grid; grid-template-columns: minmax(0, 1fr) 24.375rem; gap: .75rem; }
+        .servers { padding: .875rem .375rem .25rem; display: flex; flex-direction: column; gap: .5rem; }
+        .servers h2 { padding: 0 .625rem; }
+        table { width: 100%; flex: 1; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+        th, td { padding: 0 .625rem; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--line); }
+        thead th { padding-bottom: .375rem; font-size: .8125rem; font-weight: 500; color: var(--muted); }
+        tbody th { font-size: .9375rem; font-weight: 600; }
+        tbody th, tbody td { height: 2.625rem; }
+        tbody tr:last-child > * { border-bottom: 0; }
+        tr.down > * { background: var(--err-bg); }
+        .state { display: flex; align-items: center; gap: .5rem; white-space: nowrap; color: var(--muted); }
+        .pill { flex: none; padding: .125rem .625rem; border-radius: 999px; font-size: .8125rem; font-weight: 700; background: var(--ok-bg); border: 1px solid var(--ok-line); color: var(--ok-ink); }
+        tr.down .pill { background: var(--err-bg); border-color: var(--err-line); color: var(--err-ink); }
+        .meter-top { display: flex; justify-content: space-between; align-items: baseline; gap: .375rem; white-space: nowrap; margin-bottom: .3125rem; }
+        .meter-top b { font-size: .9375rem; }
+        .meter-top span, .net { font-size: .8125rem; color: var(--muted); }
+        .net span { display: block; white-space: nowrap; }
+        .bar { height: .3125rem; border-radius: 999px; background: var(--line); overflow: hidden; }
+        .bar i { display: block; height: 100%; border-radius: 999px; background: var(--accent); }
+        .bar i.high { background: var(--amber); }
+        .bar i.full { background: var(--red); }
+        .side { display: grid; grid-template-rows: minmax(0, 1.15fr) minmax(0, 1fr); gap: .75rem; }
+        .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; }
+        .side .card { padding: .875rem; display: flex; flex-direction: column; justify-content: space-between; gap: .5rem; }
+        .card-top { display: flex; justify-content: space-between; align-items: baseline; }
+        .card-top b, .side .fig b { font-size: 1.375rem; line-height: 1.1; }
+        .years { flex: 1; min-height: 5.5rem; display: flex; gap: .5rem; }
+        .year { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: .1875rem; font-size: .8125rem; line-height: 1.2; color: var(--muted); }
+        .year b { color: var(--text); }
+        .year div { width: 100%; flex: 0 1 auto; min-height: 3px; border-radius: .25rem .25rem 0 0; background: var(--accent-dim); }
+        .year:last-child div { background: var(--accent); }
+        .limits { padding-block: .75rem !important; }
+        .limits div { display: flex; justify-content: space-between; align-items: baseline; padding-top: .375rem; border-top: 1px solid var(--line); color: var(--muted); }
+        .limits b { font-size: 1rem; color: var(--text); }
+        .friends { padding: .75rem .875rem; display: flex; align-items: center; gap: 1rem; min-height: 6.75rem; }
+        .friends h2 { width: 9.375rem; flex: none; }
+        .friends ul { flex: 1; margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: .375rem; }
+        .friends li { padding: .1875rem .625rem; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); font-size: .8125rem; font-weight: 500; }
+        .wait { color: var(--muted); }
+        /* Phones and narrow windows: one column, servers become blocks */
+        @media (max-width: 1119px) {
+            html:not(.fixed) { font-size: 16px; }
+            html:not(.fixed) main { min-height: 0; max-width: 44rem; margin: 0 auto; padding: 1rem; }
+            html:not(.fixed) header, html:not(.fixed) .hero, html:not(.fixed) .maintenance { flex-direction: column; align-items: stretch; }
+            html:not(.fixed) header { gap: .5rem; }
+            html:not(.fixed) .maintenance { gap: .125rem; }
+            html:not(.fixed) .hero { padding: 1.125rem; gap: 1.125rem; }
+            html:not(.fixed) .headline { font-size: 1.3125rem; }
+            html:not(.fixed) .figures { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+            html:not(.fixed) .fig b { font-size: 1.5rem; }
+            html:not(.fixed) .middle, html:not(.fixed) .side { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; }
+            html:not(.fixed) .servers { padding: 1rem 1rem .125rem; }
+            html:not(.fixed) .servers h2 { padding: 0; }
+            html:not(.fixed) table, html:not(.fixed) tbody { display: block; }
+            html:not(.fixed) thead, html:not(.fixed) td.net, html:not(.fixed) .meter-top span { display: none; }
+            html:not(.fixed) tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem .875rem; padding: .875rem 0; border-top: 1px solid var(--line); align-items: center; }
+            html:not(.fixed) tbody tr > * { height: auto; padding: 0; border: 0; background: none; }
+            html:not(.fixed) tbody th { grid-column: span 2; }
+            html:not(.fixed) .state { flex-direction: row-reverse; }
+            html:not(.fixed) td[data-label]::before { content: attr(data-label); display: block; font-size: .8125rem; color: var(--muted); }
+            html:not(.fixed) .friends { flex-direction: column; align-items: stretch; padding: 1rem; gap: .75rem; }
+            html:not(.fixed) .friends h2 { width: auto; }
         }
-        #signups-section h2 { margin-bottom: 2px; font-size: 1em; }
-        #signups-section h3 { margin: 4px 0 2px; font-size: 0.95em; }
-        #signups-section .info-item { padding: 2px 0; }
-        #signups-section .columns { margin-bottom: 0; }
-        .bottom-row .section { padding-top: 8px; }
-        /* OBS-friendly brand mark — bottom-right watermark (matches typical overlay placement) */
-        .status-brand-logo {
-            position: fixed;
-            right: 14px;
-            bottom: 12px;
-            width: min(160px, 18vw);
-            height: auto;
-            max-height: 22vh;
-            object-fit: contain;
-            opacity: 0.92;
-            pointer-events: none;
-            z-index: 20;
-            filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.55));
-            user-select: none;
-        }
-        @media (max-width: 768px) {
-            body { font-size: 14px; }
-            .status-grid { grid-template-columns: repeat(2, 1fr); }
-            #system-metrics { grid-template-columns: 1fr; }
-            h1 { text-align: center; }
-            .title-row { flex-direction: column; gap: 4px; }
-            .last-updated { white-space: normal; }
-            .status-brand-logo { width: 96px; right: 10px; bottom: 8px; }
-            /* style.css only resets is-two-thirds/is-one-third at this width;
-               the child combinator keeps the is-mobile year pairs side by side */
-            .columns:not(.is-mobile) > .column.is-one-quarter,
-            .columns:not(.is-mobile) > .column.is-half { flex: 1 1 100%; max-width: 100%; }
-        }
-        /* Dedicated 720p layout (1280x720 browser sources): 2/3 of the 1080p sizes */
-        html.res-720 { font-size: 11px; }
-        html.res-720 body { font-size: 11px; padding: 5px; padding-bottom: 18px; }
-        html.res-720 .maintenance-banner { padding: 5px 9px; margin-bottom: 5px; gap: 5px; }
-        html.res-720 .user-list { column-width: 135px; column-gap: 0.85rem; max-height: calc(100vh - 240px); min-height: 180px; padding-bottom: 64px; }
-        html.res-720 .bottom-row .section { padding-top: 5px; }
-        html.res-720 .status-brand-logo { width: 107px; right: 9px; bottom: 8px; }
     </style>
 </head>
 <body>
-<img class="status-brand-logo"
-     src="https://cdn.botofthespecter.com/logo.png"
-     alt="BotOfTheSpecter"
-     width="160"
-     height="160"
-     decoding="async">
-<div class="container">
-    <div class="maintenance-banner" id="maintenance-banner" <?php echo $maintenanceMode ? '' : 'hidden'; ?>>
-        <span class="icon" aria-hidden="true">🛠️</span>
-        <span id="maintenance-banner-text"><?php echo $maintenanceMessage; ?></span>
-    </div>
-    <div class="title-row">
-        <h1>BotOfTheSpecter System Status</h1>
-        <div class="last-updated" id="last-updated">Time right now: <span id="current-time">--:--:--</span> &nbsp;|&nbsp; Last updated: <span id="update-time"><span class="sp-skeleton-line w-40" style="display:inline-block;width:4.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-    </div>
-    <!-- Service Statuses -->
-    <div class="section">
-            <div class="status-grid" id="service-status" aria-busy="true">
-                <div class="status-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-60"></span><span class="sp-skeleton sp-skeleton-line w-25"></span></div>
-                <div class="status-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-55"></span><span class="sp-skeleton sp-skeleton-line w-25"></span></div>
-                <div class="status-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-50"></span><span class="sp-skeleton sp-skeleton-line w-20"></span></div>
-                <div class="status-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-70"></span><span class="sp-skeleton sp-skeleton-line w-25"></span></div>
-                <div class="status-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-45"></span><span class="sp-skeleton sp-skeleton-line w-20"></span></div>
-            </div>
-    </div>
-    <div class="columns">
-        <div class="column is-one-quarter">
-            <!-- System Versions -->
-            <div class="section">
-                <h2>System Versions</h2>
-                <div id="version-info" aria-busy="true">
-                    <div class="info-item"><span class="has-text-weight-bold">Chat Bot Stable:</span> <span id="stable-version"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Chat Bot Beta:</span> <span id="beta-version"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Discord Bot:</span> <span id="discord-version"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Running Bots:</span> <span id="running-bots-total"><span class="sp-skeleton-line w-25" style="display:inline-block;width:2.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item" id="running-bots-breakdown" hidden></div>
-                </div>
-            </div>
+<main>
+    <header>
+        <div class="brand"><img src="https://cdn.botofthespecter.com/logo.png" alt="" decoding="async"><h1>BotOfTheSpecter status</h1></div>
+        <div class="clock"><span>Updated <span id="update-time">...</span></span><span>Now <strong id="current-time"></strong></span></div>
+    </header>
+    <div class="maintenance" id="maintenance-banner" <?php echo $maintenanceMode ? '' : 'hidden'; ?>><strong>Maintenance</strong><span id="maintenance-banner-text"><?php echo $maintenanceMessage; ?></span></div>
+    <section class="card hero" id="hero">
+        <div class="verdict" role="status">
+            <svg viewBox="0 0 48 48" aria-hidden="true"><circle cx="24" cy="24" r="23"/><path class="tick" d="M14.5 24.5l6.5 6.5 13-14"/><path class="alert" d="M24 13v13M24 33.5v.5"/></svg>
+            <div><p class="headline" id="headline">Checking the systems</p><p class="muted" id="subline">This takes a few seconds</p></div>
         </div>
-        <div class="column is-one-quarter">
-            <!-- Public API Requests -->
-            <div class="section">
-                <h2>Public API Requests</h2>
-                <div id="api-limits" aria-busy="true">
-                    <div class="info-item"><span class="has-text-weight-bold">Song Identification Remaining:</span> <span id="song-requests"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Exchange Rate Remaining:</span> <span id="exchange-requests"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Weather Remaining:</span> <span id="weather-requests"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                </div>
-            </div>
+        <div class="figures">
+            <div class="fig"><b id="joined-channels" class="wait">...</b><span>Channels joined</span></div>
+            <div class="fig"><b id="specter-version" class="wait">...</b><span>SpecterSystems version</span></div>
+            <div class="fig"><b id="discord-version" class="wait">...</b><span>Discord bot version</span></div>
+            <div class="fig"><b id="overall-msg-rate" class="wait">...</b><span>Messages a minute</span></div>
         </div>
-        <div class="column is-one-quarter" id="signups-column">
-            <!-- Extra Column 1 -->
-            <div class="section" id="signups-section">
-                <h2>Number of Signups</h2>
-                <div id="signups-body" aria-busy="true">
-                    <div class="info-item"><span class="has-text-weight-bold">Total:</span> <span id="total-users"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <h3>Signups by Year</h3>
-                    <div class="columns is-mobile">
-                        <div class="column is-half">
-                            <div class="info-item" id="year-item-0" hidden><span class="has-text-weight-bold"><span id="year-0"></span>:</span> <span id="count-0"></span></div>
-                        </div>
-                        <div class="column is-half">
-                            <div class="info-item" id="year-item-1" hidden><span class="has-text-weight-bold"><span id="year-1"></span>:</span> <span id="count-1"></span></div>
-                        </div>
-                    </div>
-                    <div class="columns is-mobile">
-                        <div class="column is-half">
-                            <div class="info-item" id="year-item-2" hidden><span class="has-text-weight-bold"><span id="year-2"></span>:</span> <span id="count-2"></span></div>
-                        </div>
-                        <div class="column is-half">
-                            <div class="info-item" id="year-item-3" hidden><span class="has-text-weight-bold"><span id="year-3"></span>:</span> <span id="count-3"></span></div>
-                        </div>
-                    </div>
-                </div>
+    </section>
+    <div class="middle">
+        <section class="card servers">
+            <h2>Servers</h2>
+            <table>
+                <thead><tr><th scope="col" style="width:25%">Name</th><th scope="col" style="width:16%">Status</th><th scope="col" style="width:12%">CPU</th><th scope="col" style="width:18%">Memory</th><th scope="col" style="width:17%">Disk</th><th scope="col" style="width:12%">Network</th></tr></thead>
+                <tbody id="servers"></tbody>
+            </table>
+        </section>
+        <div class="side">
+            <div class="pair">
+                <section class="card">
+                    <div class="card-top"><h2>Signups</h2><b id="total-users" class="wait">...</b></div>
+                    <div class="years" id="years"></div>
+                </section>
+                <section class="card">
+                    <h2>Messages sent</h2>
+                    <div class="fig"><b id="specter-messages" class="wait">...</b><span>SpecterSystems</span></div>
+                    <div class="fig"><b id="discord-messages" class="wait">...</b><span>Discord bot</span></div>
+                </section>
             </div>
-        </div>
-        <div class="column is-one-quarter">
-            <!-- Messages Sent Section -->
-            <div class="section">
-                <h2>Messages Sent</h2>
-                <div id="message-counts" aria-busy="true">
-                    <div class="info-item"><span class="has-text-weight-bold">Discord Bot:</span> <span id="discord-messages"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Chat Bot Stable:</span> <span id="stable-messages"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Chat Bot Beta:</span> <span id="beta-messages"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Chat Bot Custom:</span> <span id="custom-messages"><span class="sp-skeleton-line w-40" style="display:inline-block;width:3.5rem;vertical-align:middle;" aria-hidden="true"></span></span></div>
-                    <div class="info-item"><span class="has-text-weight-bold">Messages/min:</span> <span id="overall-msg-rate">—</span></div>
-                </div>
-            </div>
+            <section class="card limits">
+                <h2>API requests left</h2>
+                <div><span>Song identification</span><b id="song-requests" class="wait">...</b></div>
+                <div><span>Exchange rates</span><b id="exchange-requests" class="wait">...</b></div>
+                <div><span>Weather</span><b id="weather-requests" class="wait">...</b></div>
+            </section>
         </div>
     </div>
-    <div class="columns bottom-row">
-        <div class="column is-half">
-            <!-- System Metrics -->
-            <div class="section">
-                <h2>System Metrics</h2>
-                <div id="system-metrics" aria-busy="true">
-                    <div class="status-item" aria-hidden="true">
-                        <div class="metric-header"><span class="sp-skeleton sp-skeleton-line w-50"></span></div>
-                        <div class="metric-body sp-skeleton-stack">
-                            <span class="sp-skeleton sp-skeleton-line w-70"></span>
-                            <span class="sp-skeleton sp-skeleton-line w-80"></span>
-                            <span class="sp-skeleton sp-skeleton-line w-60"></span>
-                            <span class="sp-skeleton sp-skeleton-line w-90"></span>
-                        </div>
-                    </div>
-                    <div class="status-item" aria-hidden="true">
-                        <div class="metric-header"><span class="sp-skeleton sp-skeleton-line w-45"></span></div>
-                        <div class="metric-body sp-skeleton-stack">
-                            <span class="sp-skeleton sp-skeleton-line w-70"></span>
-                            <span class="sp-skeleton sp-skeleton-line w-80"></span>
-                            <span class="sp-skeleton sp-skeleton-line w-55"></span>
-                            <span class="sp-skeleton sp-skeleton-line w-90"></span>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <div class="column is-half">
-            <!-- Beta Users -->
-            <div class="section">
-                <h2>Friends that use BotOfTheSpecter</h2>
-                <div class="beta-users user-list" id="beta-users" aria-busy="true">
-                    <div class="info-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-60"></span></div>
-                    <div class="info-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-50"></span></div>
-                    <div class="info-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-70"></span></div>
-                    <div class="info-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-45"></span></div>
-                    <div class="info-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-55"></span></div>
-                    <div class="info-item" aria-hidden="true"><span class="sp-skeleton sp-skeleton-line w-40"></span></div>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
+    <section class="card friends">
+        <h2>Friends using BotOfTheSpecter</h2>
+        <ul id="friends"></ul>
+    </section>
+</main>
 
 <script>
-// Helper function to format speed (metrics net_* are MB/s)
-function formatSpeed(mbPerSec) {
-    const n = Number(mbPerSec);
-    if (!Number.isFinite(n) || n < 0) {
-        return '—';
-    }
-    const bytesPerSec = n * 1000000; // Convert MB/s to bytes/s
-    if (bytesPerSec >= 1000000) {
-        return n.toFixed(2) + ' MB/s';
-    } else if (bytesPerSec >= 1000) {
-        return (bytesPerSec / 1000).toFixed(2) + ' KB/s';
-    } else {
-        return bytesPerSec.toFixed(2) + ' B/s';
-    }
-}
+const $ = id => document.getElementById(id);
+const DEFAULT_NAMES = { web1: 'Web Server 1', web2: 'Web Server 2', sql: 'Database Service', api: 'API Service', websocket: 'WebSocket Service', bots: 'Bot Server' };
 
-// Format numbers with thousands separators for display (handles null/undefined)
-function formatNumber(n) {
-    if (n === null || n === undefined) return 'N/A';
-    if (typeof n === 'number' || !isNaN(n)) return Number(n).toLocaleString();
-    return String(n);
-}
-
-// Escape strings before injecting them into innerHTML templates
 function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+    return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-// Fallback labels if AJAX omits serverDisplayNames (old cache)
-const defaultServerDisplayNames = {
-    'web1': 'Web Server 1',
-    'web2': 'Web Server 2',
-    'sql': 'Database Service',
-    'api': 'API Service',
-    'websocket': 'WebSocket Service',
-    'bots': 'Bot Server'
-};
-let serverDisplayNames = { ...defaultServerDisplayNames };
-function renderServiceStatus(name, statusData) {
-    if (statusData.status === 'OK') {
-        const ping = statusData.ping + 'ms';
-        return `<div class='status-item'><span class="has-text-weight-bold">${name}:</span> ${ping} <span class='heartbeat beating' role='img' aria-label='Online'>❤️</span></div>`;
-    } else if (statusData.status === 'DISABLED') {
-        // Reserved for a future maintenance state; the endpoint only emits OK/OFF today
-        return `<div class='status-item'><span class="has-text-weight-bold">${name}:</span> Disabled <span aria-hidden='true'>⏸️</span></div>`;
-    } else {
-        return `<div class='status-item'><span class="has-text-weight-bold">${name}:</span> Down <span aria-hidden='true'>💀</span></div>`;
-    }
+function formatNumber(n) {
+    return n === null || n === undefined || n === '' || isNaN(n) ? 'N/A' : Number(n).toLocaleString();
 }
 
-// Messages/min uses a rolling window of unique server samples (not raw
-// poll-to-poll deltas). A single quiet minute or a shared-cache duplicate
-// used to flash "0.0/min" between real rates.
+// Metrics net_* are MB/s
+function formatSpeed(mb) {
+    const n = Number(mb);
+    if (mb === null || mb === undefined || !Number.isFinite(n) || n < 0) return 'N/A';
+    return n >= 1 ? n.toFixed(1) + ' MB/s' : Math.round(n * 1000) + ' KB/s';
+}
+
+function setFigure(id, value) {
+    const el = $(id);
+    el.textContent = value;
+    el.classList.remove('wait');
+}
+
+function meter(percent, used, total, digits) {
+    const p = Number(percent);
+    if (percent === null || percent === undefined || !Number.isFinite(p)) return '<span class="muted">No data</span>';
+    const sizes = used !== null && used !== undefined && total ? `<span>${Number(used).toFixed(digits)} of ${Number(total).toFixed(digits)} GB</span>` : '';
+    return `<div class="meter-top"><b>${Math.round(p)}%</b>${sizes}</div><div class="bar"><i class="${p >= 90 ? 'full' : p >= 80 ? 'high' : ''}" style="width:${Math.min(100, Math.max(0, p))}%"></i></div>`;
+}
+
+function renderServers(hosts, metrics) {
+    $('servers').innerHTML = hosts.map(h => {
+        const up = h.status === 'OK';
+        const m = (up && metrics.find(x => x.server_name === h.id)) || {};
+        const net = up && m.net_sent !== undefined && m.net_sent !== null
+            ? `<span>${formatSpeed(m.net_sent)} up</span><span>${formatSpeed(m.net_recv)} down</span>`
+            : '<span>No data</span>';
+        return `<tr class="${up ? '' : 'down'}"><th scope="row">${escapeHtml(h.label)}</th>
+            <td><div class="state"><span class="pill">${up ? 'Online' : 'Down'}</span>${up ? Number(h.ping) + ' ms' : ''}</div></td>
+            <td data-label="CPU">${meter(m.cpu_percent)}</td>
+            <td data-label="Memory">${meter(m.ram_percent, m.ram_used, m.ram_total, 1)}</td>
+            <td data-label="Disk">${meter(m.disk_percent, m.disk_used, m.disk_total, 0)}</td>
+            <td class="net">${net}</td></tr>`;
+    }).join('');
+}
+
+function renderVerdict(hosts, joinedChannels) {
+    const online = hosts.filter(h => h.status === 'OK').length;
+    const down = hosts.filter(h => h.status !== 'OK').map(h => h.label);
+    // The bot server can be up while the bot service itself is not
+    if (!down.length && joinedChannels === 0) down.push('SpecterSystems');
+    let text = 'All systems are running';
+    if (!hosts.length) text = 'Server status is not available';
+    else if (down.length === 1) text = down[0] + ' is down';
+    else if (down.length === 2) text = down.join(' and ') + ' are down';
+    else if (down.length > 2) text = down.length + ' servers are down';
+    $('headline').textContent = text;
+    $('subline').textContent = hosts.length ? `${online} of ${hosts.length} servers online` : 'Trying again in a minute';
+    $('hero').className = 'card hero' + (!hosts.length ? '' : down.length ? ' down' : ' up');
+}
+
+function renderYears(rows) {
+    const years = rows.map(r => ({ year: r.year, count: Number(r.count) || 0 })).sort((a, b) => a.year - b.year);
+    const max = Math.max(1, ...years.map(y => y.count));
+    $('years').innerHTML = years.map(y => `<div class="year"><b>${formatNumber(y.count)}</b><div style="height:${(y.count / max * 100).toFixed(1)}%"></div><span>${escapeHtml(y.year)}</span></div>`).join('');
+}
+
+// Messages a minute uses a rolling window of unique server samples, so a shared cache hit
+// or one quiet minute does not flash zero between real rates.
 const MSG_RATE_WINDOW_MS = 5 * 60 * 1000;
-let msgRateSamples = []; // { tMs, total, generatedAt }
-let lastMsgRateText = '—';
-let statusFirstLoadDone = false;
+let msgRateSamples = [];
+let lastMsgRate = '...';
 
-function setBusy(el, busy) {
-    if (!el) return;
-    if (busy) el.setAttribute('aria-busy', 'true');
-    else el.removeAttribute('aria-busy');
+function updateMessageRate(total, generatedAt) {
+    const sampleMs = generatedAt > 0 ? generatedAt * 1000 : Date.now();
+    let last = msgRateSamples[msgRateSamples.length - 1];
+    if (last && total < last.total) {
+        msgRateSamples = [];
+        last = null;
+        lastMsgRate = '...';
+    }
+    if (!last || (generatedAt > 0 ? last.generatedAt !== generatedAt : total !== last.total)) {
+        msgRateSamples.push({ tMs: sampleMs, total, generatedAt });
+    }
+    msgRateSamples = msgRateSamples.filter((s, i, arr) => s.tMs >= sampleMs - MSG_RATE_WINDOW_MS || i === arr.length - 1);
+    const oldest = msgRateSamples[0], newest = msgRateSamples[msgRateSamples.length - 1];
+    const minutes = (newest.tMs - oldest.tMs) / 60000;
+    if (minutes >= 0.05) lastMsgRate = ((newest.total - oldest.total) / minutes).toFixed(1);
+    setFigure('overall-msg-rate', lastMsgRate);
 }
 
-function clearStatusBusy() {
-    ['service-status', 'version-info', 'api-limits', 'signups-body', 'message-counts', 'system-metrics', 'beta-users']
-        .forEach(id => setBusy(document.getElementById(id), false));
+function render(data) {
+    $('maintenance-banner').hidden = !data.maintenanceMode;
+    if (data.maintenanceMode) $('maintenance-banner-text').innerHTML = data.maintenanceMessage || '';
+    const names = { ...DEFAULT_NAMES, ...(data.serverDisplayNames || {}) };
+    const hosts = (data.hostStatuses || []).map(h => ({ ...h, label: h.label || names[h.id] || h.id }));
+    renderVerdict(hosts, data.joinedChannels);
+    renderServers(hosts, data.metrics || []);
+    setFigure('joined-channels', formatNumber(data.joinedChannels));
+    setFigure('specter-version', data.specterVersion ?? 'N/A');
+    setFigure('discord-version', data.discordVersion ?? 'N/A');
+    setFigure('total-users', formatNumber(data.totalUsers));
+    renderYears(data.usersByYear || []);
+    const counts = data.botMessageCounts || {};
+    setFigure('specter-messages', formatNumber(counts.specter));
+    setFigure('discord-messages', formatNumber(counts.discordbot));
+    const total = (Number(counts.specter) || 0) + (Number(counts.discordbot) || 0);
+    if (total > 0) updateMessageRate(total, Number(data.generatedAt) || 0);
+    else setFigure('overall-msg-rate', 'N/A');
+    setFigure('song-requests', formatNumber(data.songRequestsRemaining));
+    setFigure('exchange-requests', formatNumber(data.exchangeRateRequestsRemaining));
+    setFigure('weather-requests', formatNumber(data.weatherRequestsRemaining));
+    $('friends').innerHTML = (data.betaUsers || []).map(u => `<li>${escapeHtml(u)}</li>`).join('');
 }
 
-// Fetch and update data every 60 seconds
+let lastUpdated = '';
 function fetchAndUpdateStatus() {
-    // Add a cache-busting timestamp so each fetch returns fresh data
-    let url = window.location.pathname + '?ajax=1&_=' + Date.now();
-    fetch(url, { cache: 'no-store' })
+    fetch(window.location.pathname + '?ajax=1&_=' + Date.now(), { cache: 'no-store' })
         .then(res => {
             if (!res.ok) throw new Error('HTTP ' + res.status);
             return res.json();
         })
         .then(data => {
-            // Update maintenance banner
-            const banner = document.getElementById('maintenance-banner');
-            if (banner) {
-                banner.hidden = !data.maintenanceMode;
-                if (data.maintenanceMode) {
-                    document.getElementById('maintenance-banner-text').innerHTML = data.maintenanceMessage || '';
-                }
-            }
-            // Labels from config (includes web2+ when added)
-            if (data.serverDisplayNames && typeof data.serverDisplayNames === 'object') {
-                serverDisplayNames = { ...defaultServerDisplayNames, ...data.serverDisplayNames };
-            }
-            // Update service statuses — prefer hostStatuses (N web hosts + services)
-            let statusHtml = '';
-            if (Array.isArray(data.hostStatuses) && data.hostStatuses.length) {
-                data.hostStatuses.forEach(host => {
-                    statusHtml += renderServiceStatus(
-                        host.label || serverDisplayNames[host.id] || host.id,
-                        { status: host.status, ping: host.ping }
-                    );
-                });
-            } else {
-                // Back-compat if an old cached payload is still in play
-                const serviceOrder = [
-                    { key: 'web1Status', label: 'Web Server 1' },
-                    { key: 'databaseServiceStatus', label: 'Database Service' },
-                    { key: 'apiServiceStatus', label: 'API Service' },
-                    { key: 'notificationServiceStatus', label: 'WebSocket Service' },
-                    { key: 'botServerStatus', label: 'Bot Server' }
-                ];
-                serviceOrder.forEach(svc => {
-                    const statusData = data[svc.key];
-                    if (statusData) {
-                        statusHtml += renderServiceStatus(svc.label, statusData);
-                    }
-                });
-            }
-            document.getElementById('service-status').innerHTML = statusHtml;
-            setBusy(document.getElementById('service-status'), false);
-            // Update versions
-            document.getElementById('stable-version').textContent = data.stableVersion ?? 'N/A';
-            document.getElementById('beta-version').textContent = data.betaVersion ?? 'N/A';
-            document.getElementById('discord-version').textContent = data.discordVersion ?? 'N/A';
-            // Running bots (live inventory totals from bots API — counts only)
-            const runningTotalEl = document.getElementById('running-bots-total');
-            const runningBreakEl = document.getElementById('running-bots-breakdown');
-            if (data.runningBots && typeof data.runningBots.total === 'number') {
-                runningTotalEl.textContent = formatNumber(data.runningBots.total);
-                const t = data.runningBots.totals || {};
-                const parts = [
-                    ['Stable', t.stable],
-                    ['Beta', t.beta],
-                    ['V6', t.v6],
-                    ['Custom', t.custom],
-                    ['Kick', t.kick]
-                ]
-                    .filter(([, n]) => Number(n) > 0)
-                    .map(([label, n]) => label + ': ' + formatNumber(n));
-                if (parts.length && runningBreakEl) {
-                    runningBreakEl.textContent = parts.join(' · ');
-                    runningBreakEl.hidden = false;
-                } else if (runningBreakEl) {
-                    runningBreakEl.textContent = '';
-                    runningBreakEl.hidden = true;
-                }
-            } else {
-                runningTotalEl.textContent = 'N/A';
-                if (runningBreakEl) {
-                    runningBreakEl.textContent = '';
-                    runningBreakEl.hidden = true;
-                }
-            }
-            setBusy(document.getElementById('version-info'), false);
-            // Update song info
-            document.getElementById('song-requests').textContent = formatNumber(data.songRequestsRemaining);
-            // Update exchange info
-            document.getElementById('exchange-requests').textContent = formatNumber(data.exchangeRateRequestsRemaining);
-            // Update weather info
-            document.getElementById('weather-requests').textContent = formatNumber(data.weatherRequestsRemaining);
-            setBusy(document.getElementById('api-limits'), false);
-            // Update message counts if present
-            if (data.botMessageCounts) {
-                const nowMs = Date.now();
-                // Prefer server sample time so rate spans real data age, not just
-                // client poll spacing (shared cache can be up to ~45s old).
-                const generatedAt = Number(data.generatedAt) || 0;
-                const sampleMs = generatedAt > 0 ? generatedAt * 1000 : nowMs;
-                const msgSystems = [
-                    { key: 'discordbot',    elMsg: 'discord-messages' },
-                    { key: 'twitch_stable', elMsg: 'stable-messages'  },
-                    { key: 'twitch_beta',   elMsg: 'beta-messages'    },
-                    { key: 'twitch_custom', elMsg: 'custom-messages'  }
-                ];
-                let totalNow = 0;
-                msgSystems.forEach(({ key, elMsg }) => {
-                    // Always numeric: JSON/mysqli can still deliver strings from cache or older payloads
-                    const count = Math.max(0, Number(data.botMessageCounts[key]) || 0);
-                    document.getElementById(elMsg).textContent = count === 0 ? 'Not Counting Yet' : formatNumber(count);
-                    totalNow += count;
-                });
-
-                const rateEl = document.getElementById('overall-msg-rate');
-                if (totalNow <= 0) {
-                    msgRateSamples = [];
-                    lastMsgRateText = 'N/A';
-                    rateEl.textContent = lastMsgRateText;
-                } else {
-                    let last = msgRateSamples[msgRateSamples.length - 1];
-                    // Counter reset (manual or schema re-seed) — drop history
-                    if (last && totalNow < last.total) {
-                        msgRateSamples = [];
-                        last = null;
-                        lastMsgRateText = '—';
-                    }
-                    // Only record a new sample when the server built a new payload.
-                    // Cache hits share generatedAt; counting them as 0-delta intervals
-                    // was the main cause of number → 0.0 → number flicker.
-                    const isNewSample = !last
-                        || (generatedAt > 0 && last.generatedAt !== generatedAt)
-                        || (generatedAt <= 0 && totalNow !== last.total);
-                    if (isNewSample) {
-                        msgRateSamples.push({
-                            tMs: sampleMs,
-                            total: totalNow,
-                            generatedAt: generatedAt || sampleMs
-                        });
-                    }
-                    // Keep ~5 minutes of unique samples (and never drop the newest)
-                    const cutoff = sampleMs - MSG_RATE_WINDOW_MS;
-                    msgRateSamples = msgRateSamples.filter((s, i, arr) =>
-                        s.tMs >= cutoff || i === arr.length - 1
-                    );
-
-                    if (msgRateSamples.length >= 2) {
-                        const oldest = msgRateSamples[0];
-                        const newest = msgRateSamples[msgRateSamples.length - 1];
-                        const elapsedMin = (newest.tMs - oldest.tMs) / 60000;
-                        const delta = newest.total - oldest.total;
-                        // Need a meaningful span so a near-zero window can't spike
-                        if (elapsedMin >= 0.05 && delta >= 0) {
-                            lastMsgRateText = (delta / elapsedMin).toFixed(1) + '/min';
-                        }
-                        // else keep lastMsgRateText (hold through bad/short windows)
-                    } else {
-                        // Warm-up: first unique sample only
-                        lastMsgRateText = '—';
-                    }
-                    rateEl.textContent = lastMsgRateText;
-                }
-                setBusy(document.getElementById('message-counts'), false);
-            }
-            // Update signup data if present
-            if (data.totalUsers !== undefined) {
-                document.getElementById('total-users').textContent = formatNumber(data.totalUsers);
-            }
-            if (data.usersByYear) {
-                data.usersByYear.forEach((yearData, index) => {
-                    const yearElement = document.getElementById('year-' + index);
-                    const countElement = document.getElementById('count-' + index);
-                    const itemElement = document.getElementById('year-item-' + index);
-                    if (yearElement && countElement) {
-                        yearElement.textContent = yearData.year;
-                        countElement.textContent = formatNumber(yearData.count);
-                        if (itemElement) itemElement.hidden = false;
-                    }
-                });
-            }
-            if (data.totalUsers !== undefined || data.usersByYear) {
-                setBusy(document.getElementById('signups-body'), false);
-            }
-            // Update metrics if present (live /health/metrics from each API host)
-            if (data.metrics) {
-                let metricsHtml = '';
-                if (!data.metrics.length) {
-                    metricsHtml = '<div class="status-item">Metrics unavailable — services may still be deploying /health/metrics</div>';
-                } else {
-                    data.metrics.forEach(metric => {
-                        const cpu = Number(metric.cpu_percent);
-                        const ramPct = Number(metric.ram_percent);
-                        const ramUsed = Number(metric.ram_used);
-                        const ramTotal = Number(metric.ram_total);
-                        const diskPct = Number(metric.disk_percent);
-                        const diskUsed = Number(metric.disk_used);
-                        const diskTotal = Number(metric.disk_total);
-                        const cpuTxt = Number.isFinite(cpu) ? cpu.toFixed(1) + '%' : '—';
-                        const ramTxt = Number.isFinite(ramPct)
-                            ? ramPct.toFixed(1) + '% (' + (Number.isFinite(ramUsed) ? ramUsed.toFixed(1) : '—') + 'GB / ' + (Number.isFinite(ramTotal) ? ramTotal.toFixed(1) : '—') + 'GB)'
-                            : '—';
-                        const diskTxt = Number.isFinite(diskPct)
-                            ? diskPct.toFixed(1) + '% (' + (Number.isFinite(diskUsed) ? diskUsed.toFixed(1) : '—') + 'GB / ' + (Number.isFinite(diskTotal) ? diskTotal.toFixed(1) : '—') + 'GB)'
-                            : '—';
-                        metricsHtml += `<div class="status-item">
-                            <div class="metric-header">
-                                <span class="has-text-weight-bold">Server: ${escapeHtml(serverDisplayNames[metric.server_name] || metric.server_name)}</span>
-                            </div>
-                            <div class="metric-body">
-                                <span class="metric-line">CPU: ${cpuTxt}</span>
-                                <span class="metric-line">RAM: ${ramTxt}</span>
-                                <span class="metric-line">DISK: ${diskTxt}</span>
-                                <span class="metric-line">NETWORK: ↑ ${formatSpeed(metric.net_sent)} ↓ ${formatSpeed(metric.net_recv)}</span>
-                            </div>
-                        </div>`;
-                    });
-                }
-                const metricsEl = document.getElementById('system-metrics');
-                metricsEl.innerHTML = metricsHtml;
-                setBusy(metricsEl, false);
-            }
-            // Update beta users if the AJAX response includes them.
-            // Use strict undefined check so empty arrays (no users) still replace the DOM.
-            if (data.betaUsers !== undefined) {
-                let usersHtml = '';
-                data.betaUsers.forEach(user => {
-                    usersHtml += `<div class="info-item"><span>${escapeHtml(user)}</span></div>`;
-                });
-                const betaEl = document.getElementById('beta-users') || document.querySelector('.beta-users');
-                if (betaEl) {
-                    betaEl.innerHTML = usersHtml;
-                    setBusy(betaEl, false);
-                }
-            }
-            // Update last updated time
-            document.getElementById('update-time').textContent = new Date().toLocaleTimeString();
-            statusFirstLoadDone = true;
-            clearStatusBusy();
+            render(data);
+            lastUpdated = new Date().toLocaleTimeString();
+            $('update-time').textContent = lastUpdated;
         })
         .catch(err => {
             console.error('Status update failed:', err);
-            document.getElementById('update-time').textContent = 'update failed - retrying';
-            // Keep skeletons only until first success; on later poll errors leave last good UI
-            if (statusFirstLoadDone) clearStatusBusy();
+            $('update-time').textContent = lastUpdated ? lastUpdated + ' (retrying)' : 'failed, retrying';
+            if (!lastUpdated) renderVerdict([]);
         });
 }
 
-// Live local-time clock so visitors can compare "now" against "Last updated"
 function updateClock() {
-    document.getElementById('current-time').textContent = new Date().toLocaleTimeString();
+    $('current-time').textContent = new Date().toLocaleTimeString();
 }
 setInterval(updateClock, 1000);
 updateClock();
-
-// Poll every 60 seconds
 setInterval(fetchAndUpdateStatus, 60000);
-// Also fetch immediately on load
 fetchAndUpdateStatus();
 </script>
 </body>
 </html>
-

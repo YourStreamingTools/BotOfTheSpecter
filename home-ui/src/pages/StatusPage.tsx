@@ -109,7 +109,7 @@ export default function StatusPage() {
           const nowMs = Date.now()
           const generatedAt = Number(payload.generatedAt) || 0
           const sampleMs = generatedAt > 0 ? generatedAt * 1000 : nowMs
-          const keys = ['discordbot', 'twitch_stable', 'twitch_beta', 'twitch_custom']
+          const keys = ['discordbot', 'specter']
           let totalNow = 0
           keys.forEach((key) => {
             totalNow += Math.max(0, Number(counts[key]) || 0)
@@ -183,20 +183,6 @@ export default function StatusPage() {
   }
   const hosts: HostStatus[] =
     Array.isArray(data?.hostStatuses) && data.hostStatuses.length ? data.hostStatuses : fallbackHosts
-
-  const running = data?.runningBots
-  const totals = running?.totals || {}
-  const breakdown = (
-    [
-      ['Stable', totals.stable],
-      ['Beta', totals.beta],
-      ['V6', totals.v6],
-      ['Custom', totals.custom],
-      ['Kick', totals.kick],
-    ] as const
-  )
-    .filter(([, n]) => Number(n) > 0)
-    .map(([label, n]) => label + ': ' + formatNumber(n))
 
   const years = data?.usersByYear || []
   const metrics: StatusMetric[] = data?.metrics || []
@@ -276,28 +262,17 @@ export default function StatusPage() {
               <h2>System Versions</h2>
               <div id="version-info" aria-busy={!data}>
                 <div className="info-item">
-                  <span className="has-text-weight-bold">Chat Bot Stable:</span>{' '}
-                  <span>{data ? (data.stableVersion ?? 'N/A') : <SkeletonLine width="w-40" />}</span>
-                </div>
-                <div className="info-item">
-                  <span className="has-text-weight-bold">Chat Bot Beta:</span>{' '}
-                  <span>{data ? (data.betaVersion ?? 'N/A') : <SkeletonLine width="w-40" />}</span>
+                  <span className="has-text-weight-bold">SpecterSystems:</span>{' '}
+                  <span>{data ? (data.specterVersion ?? 'N/A') : <SkeletonLine width="w-40" />}</span>
                 </div>
                 <div className="info-item">
                   <span className="has-text-weight-bold">Discord Bot:</span>{' '}
                   <span>{data ? (data.discordVersion ?? 'N/A') : <SkeletonLine width="w-40" />}</span>
                 </div>
                 <div className="info-item">
-                  <span className="has-text-weight-bold">Running Bots:</span>{' '}
-                  <span>
-                    {data ? (running && typeof running.total === 'number' ? formatNumber(running.total) : 'N/A') : <SkeletonLine width="w-25" />}
-                  </span>
+                  <span className="has-text-weight-bold">Channels Joined:</span>{' '}
+                  <span>{data ? formatNumber(data.joinedChannels) : <SkeletonLine width="w-40" />}</span>
                 </div>
-                {breakdown.length > 0 && (
-                  <div className="info-item" id="running-bots-breakdown">
-                    {breakdown.join(' · ')}
-                  </div>
-                )}
               </div>
             </div>
           </div>
@@ -373,16 +348,8 @@ export default function StatusPage() {
                   <span>{data ? msgText('discordbot') : <SkeletonLine width="w-40" />}</span>
                 </div>
                 <div className="info-item">
-                  <span className="has-text-weight-bold">Chat Bot Stable:</span>{' '}
-                  <span>{data ? msgText('twitch_stable') : <SkeletonLine width="w-40" />}</span>
-                </div>
-                <div className="info-item">
-                  <span className="has-text-weight-bold">Chat Bot Beta:</span>{' '}
-                  <span>{data ? msgText('twitch_beta') : <SkeletonLine width="w-40" />}</span>
-                </div>
-                <div className="info-item">
-                  <span className="has-text-weight-bold">Chat Bot Custom:</span>{' '}
-                  <span>{data ? msgText('twitch_custom') : <SkeletonLine width="w-40" />}</span>
+                  <span className="has-text-weight-bold">SpecterSystems:</span>{' '}
+                  <span>{data ? msgText('specter') : <SkeletonLine width="w-40" />}</span>
                 </div>
                 <div className="info-item">
                   <span className="has-text-weight-bold">Messages/min:</span> <span>{data ? msgRate : '—'}</span>

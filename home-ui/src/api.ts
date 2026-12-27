@@ -41,17 +41,6 @@ export type StatusMetric = {
   net_recv: number | string | null
 }
 
-export type RunningBots = {
-  total: number
-  totals?: {
-    stable?: number
-    beta?: number
-    v6?: number
-    custom?: number
-    kick?: number
-  }
-}
-
 export type YearCount = { year: number | string; count: number | string }
 
 export type StatusPayload = {
@@ -64,8 +53,7 @@ export type StatusPayload = {
   notificationServiceStatus?: { status: string; ping: number }
   botServerStatus?: { status: string; ping: number }
   web1Status?: { status: string; ping: number }
-  betaVersion?: string | null
-  stableVersion?: string | null
+  specterVersion?: string | null
   discordVersion?: string | null
   songRequestsRemaining?: number | null
   exchangeRateRequestsRemaining?: number | null
@@ -73,7 +61,7 @@ export type StatusPayload = {
   metrics?: StatusMetric[]
   botMessageCounts?: Record<string, number>
   generatedAt?: number
-  runningBots?: RunningBots | null
+  joinedChannels?: number | null
   totalUsers?: number | string | null
   usersByYear?: YearCount[]
   betaUsers?: string[]
