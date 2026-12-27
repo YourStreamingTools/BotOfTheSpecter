@@ -334,7 +334,7 @@ try {
             CREATE TABLE IF NOT EXISTS seen_users (
                 id INT PRIMARY KEY AUTO_INCREMENT,
                 username VARCHAR(255),
-                welcome_message VARCHAR(255) DEFAULT NULL,
+                welcome_message VARCHAR(500) DEFAULT NULL,
                 status VARCHAR(255),
                 source VARCHAR(50) DEFAULT 'Twitch',
                 first_seen DATETIME DEFAULT NULL,
@@ -2073,6 +2073,16 @@ try {
     $update_raid_msg_sql = "UPDATE ad_notice_settings SET raid_ad_snooze_message = 'Snoozed the next ad for the raid from (user).' WHERE raid_ad_snooze_message IS NULL OR raid_ad_snooze_message = ''";
     if ($usrDBconn->query($update_raid_msg_sql) === TRUE && $usrDBconn->affected_rows > 0) {
         async_log('Updated raid_ad_snooze_message to use the default message.');
+    }
+    // Migration: personal welcome messages hold up to 500 characters to match the bot's chat limit
+    $welcomeRes = $usrDBconn->query("SHOW COLUMNS FROM seen_users LIKE 'welcome_message'");
+    $welcomeRow = $welcomeRes ? $welcomeRes->fetch_assoc() : null;
+    if ($welcomeRow && preg_match('/^varchar\((\d+)\)$/i', (string) $welcomeRow['Type'], $welcomeLen) && (int) $welcomeLen[1] < 500) {
+        if ($usrDBconn->query("ALTER TABLE seen_users MODIFY welcome_message VARCHAR(500) DEFAULT NULL") === TRUE) {
+            async_log('seen_users: widened welcome_message to VARCHAR(500).');
+        } else {
+            async_log('Error widening seen_users.welcome_message: ' . $usrDBconn->error);
+        }
     }
     // Migration: ad notice messages hold up to 500 characters to match the bot's chat limit
     foreach (['ad_start_message', 'ad_end_message', 'ad_upcoming_message', 'ad_snoozed_message', 'ad_1min_message', 'raid_ad_snooze_message'] as $adMsgCol) {

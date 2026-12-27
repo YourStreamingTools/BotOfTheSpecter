@@ -424,7 +424,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 echo json_encode(['success' => true]);
 exit();
 """
-open(f'{OUT}/user.php', 'w').write((pre + head('manage_custom_user_commands.php', 255) + body + tail).replace('\u2014', '-'))
+open(f'{OUT}/user.php', 'w').write((pre + head('manage_custom_user_commands.php', 500) + body + tail).replace('\u2014', '-'))
 
 # built-in commands
 pre, body = cut('builtin.php', '// Start output buffering for layout')
@@ -572,7 +572,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (isset($_POST['status']) && !in_array($_POST['status'], ['True', 'False'], true)) beta_ku_fail('Status must be True or False.');
     if (isset($_POST['username']) && !preg_match('/^[A-Za-z0-9_]{1,25}$/', (string) $_POST['username'])) beta_ku_fail('Unknown user.');
     foreach (['userId', 'deleteUserId'] as $k) { if (isset($_POST[$k]) && !ctype_digit((string) $_POST[$k])) beta_ku_fail('Unknown user.'); }
-    if (isset($_POST['newWelcomeMessage']) && mb_strlen(trim((string) $_POST['newWelcomeMessage'])) > 255) beta_ku_fail('Welcome message is longer than 255 characters.');
+    if (isset($_POST['newWelcomeMessage']) && mb_strlen(trim((string) $_POST['newWelcomeMessage'])) > 500) beta_ku_fail('Welcome message is longer than 500 characters.');
 }
 """
 pre = src[:a]
@@ -589,6 +589,9 @@ try {
 echo json_encode(['success' => true, 'defaults' => $bDef, 'total' => $totalUsers, 'banned' => is_array($bannedUsersCache) ? (object) $bannedUsersCache : new stdClass(), 'cache_warning' => $cacheWarningMessage]);
 exit();
 """
+CUT = "$_POST['newWelcomeMessage']), 0, 255)"
+if body.count(CUT) != 1: sys.exit('welcome sync: message length line changed')
+body = body.replace(CUT, CUT.replace('255', '500'))
 open(f'{OUT}/known.php', 'w').write(fix(pre + head + body + tail))
 for name, out in [('send_welcome_message.php', 'send.php'), ('fetch_banned_status.php', 'banned.php'), ('update_banned_users_cache.php', 'ban_cache.php')]:
     s = open(f'{SRC}/api/{name}').read()

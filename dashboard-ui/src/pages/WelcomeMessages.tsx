@@ -7,7 +7,7 @@ import { Switch, ToastBar, VarsHelp, send, type Toast } from './commands/shared'
 
 // Port of dashboard/known_users.php via public/api/welcome/{known,send,banned,ban_cache}.php.
 const API = '/api/welcome/known.php'
-const MAX = 255
+const MAX = 500
 const PAGE = 50
 type User = { id: number | string; username: string; first_seen: string; last_seen: string; welcome_message: string | null; status: string }
 type StatusF = 'all' | 'on' | 'off'
@@ -203,7 +203,7 @@ function EditForm({ u, onSave }: { u: User; onSave: (m: string) => Promise<strin
       <div className="fld fld-wide">
         <label htmlFor="ku-m">Welcome message</label>
         <textarea id="ku-m" className="input" rows={3} maxLength={MAX} placeholder="Leave empty to use your default welcome message" value={m} onChange={(e) => setM(e.target.value)} />
-        <small className={`counter${n >= 240 ? ' over' : n >= 200 ? ' warn' : ''}`}>{n}/{MAX} characters</small>
+        <small className={`counter${n >= 480 ? ' over' : n >= 400 ? ' warn' : ''}`}>{n}/{MAX} characters</small>
         {emoji && <small className="counter over">Emoji aren't supported in welcome messages.</small>}
       </div>
       {msg && <p className="counter over fld-wide" role="status">{msg}</p>}

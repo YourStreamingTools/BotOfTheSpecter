@@ -277,6 +277,20 @@ function usr_schema_collect_diff(mysqli $conn, $dbname, array $tables, array $co
         }
     }
 
+    if (isset($existingTables['seen_users'])) {
+        $welcomeCol = $conn->query("SHOW COLUMNS FROM seen_users LIKE 'welcome_message'");
+        $welcomeRow = $welcomeCol ? $welcomeCol->fetch_assoc() : null;
+        if ($welcomeRow && preg_match('/^varchar\((\d+)\)$/i', (string) $welcomeRow['Type'], $welcomeLen) && (int) $welcomeLen[1] < 500) {
+            $pending[] = usr_schema_change(
+                'modify_column',
+                'seen_users.welcome_message holds ' . $welcomeLen[1] . ' characters, it should hold 500',
+                'ALTER TABLE seen_users MODIFY welcome_message VARCHAR(500) DEFAULT NULL',
+                'seen_users',
+                'welcome_message'
+            );
+        }
+    }
+
     if (isset($existingTables['streamer_tasks'])) {
         $stStatus = $conn->query("SHOW COLUMNS FROM streamer_tasks LIKE 'status'");
         if ($stStatus && $stStatus->num_rows > 0) {

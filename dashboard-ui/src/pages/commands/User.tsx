@@ -6,7 +6,7 @@ import TwitchUserPicker, { cleanLogin } from '../../components/TwitchUserPicker'
 
 // Port of dashboard/manage_custom_user_commands.php via public/api/commands/user.php.
 const API = '/api/commands/user.php'
-const MAX = 255
+const MAX = 500, NAME_MAX = 255
 type Cmd = { command: string; response: string; status: string; cooldown: number | string; user_id: string }
 
 function readSearch() { try { return localStorage.getItem('searchTerm') ?? '' } catch { return '' } }
@@ -111,7 +111,7 @@ function UserForm({ edit, existing, onSave }: { edit?: Cmd; existing: Cmd[]; onS
   const id = edit ? 'ue' : 'ua'
   return (
     <form className="cmd-form" onSubmit={submit}>
-      <div className="fld"><label htmlFor={`${id}-n`}>Command</label><div className="bang"><span aria-hidden="true">!</span><input id={`${id}-n`} className="input" required maxLength={MAX} placeholder="e.g. hello" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" /></div>{clash && <small className="counter over">{clash}</small>}</div>
+      <div className="fld"><label htmlFor={`${id}-n`}>Command</label><div className="bang"><span aria-hidden="true">!</span><input id={`${id}-n`} className="input" required maxLength={NAME_MAX} placeholder="e.g. hello" value={name} onChange={(e) => setName(e.target.value)} autoComplete="off" /></div>{clash && <small className="counter over">{clash}</small>}</div>
       <div className="fld"><label htmlFor={`${id}-u`}>Twitch user</label><TwitchUserPicker id={`${id}-u`} label="Twitch user" required value={user} onChange={setUser} placeholder="Search Twitch users" /><small className="muted small">Only this user can run the command.</small></div>
       <div className="fld fld-wide"><label htmlFor={`${id}-r`}>Response</label><textarea id={`${id}-r`} className="input" rows={2} required placeholder="Bot reply when the command is used" value={resp} onChange={(e) => setResp(e.target.value)} /><Counter n={resp.length} max={MAX} /></div>
       <div className="fld"><label htmlFor={`${id}-c`}>Cooldown (seconds)</label><input id={`${id}-c`} className="input" type="number" min={1} max={86400} required value={cd} onChange={(e) => setCd(e.target.value)} /></div>

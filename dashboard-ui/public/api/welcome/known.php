@@ -18,7 +18,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (isset($_POST['status']) && !in_array($_POST['status'], ['True', 'False'], true)) beta_ku_fail('Status must be True or False.');
     if (isset($_POST['username']) && !preg_match('/^[A-Za-z0-9_]{1,25}$/', (string) $_POST['username'])) beta_ku_fail('Unknown user.');
     foreach (['userId', 'deleteUserId'] as $k) { if (isset($_POST[$k]) && !ctype_digit((string) $_POST[$k])) beta_ku_fail('Unknown user.'); }
-    if (isset($_POST['newWelcomeMessage']) && mb_strlen(trim((string) $_POST['newWelcomeMessage'])) > 255) beta_ku_fail('Welcome message is longer than 255 characters.');
+    if (isset($_POST['newWelcomeMessage']) && mb_strlen(trim((string) $_POST['newWelcomeMessage'])) > 500) beta_ku_fail('Welcome message is longer than 500 characters.');
 }
 
 
@@ -111,7 +111,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
   } elseif (isset($_POST['userId']) && isset($_POST['newWelcomeMessage'])) {
     $handled = true;
     $userId = (int) $_POST['userId'];
-    $newWelcomeMessage = mb_substr(trim((string) $_POST['newWelcomeMessage']), 0, 255);
+    $newWelcomeMessage = mb_substr(trim((string) $_POST['newWelcomeMessage']), 0, 500);
     if (preg_match('/[\x{10000}-\x{10FFFF}]/u', $newWelcomeMessage)) {
       $ok = false;
       $errorDetail = "Emoji aren't supported in welcome messages.";
