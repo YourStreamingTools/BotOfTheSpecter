@@ -16,7 +16,11 @@
     # specterbot.app, yourstreamingtools.com) are on Cloudflare, so use DNS-01
     # globally. Works for
     # wildcards AND apex domains, and survives Cloudflare proxy being on.
-    acme_dns cloudflare {env.CF_API_TOKEN}
+    # Only the Cloudflare wildcards use DNS-01 (per-site tls dns below); every other site uses HTTP-01/TLS-ALPN.
+    # User subdomains on yourlinks.click and specter.click get on-demand certs, checked by the local ask endpoint.
+    on_demand_tls {
+        ask http://127.0.0.1:8099/api/domain_ok.php
+    }
 }
 
 # ===== Reusable snippets =====
@@ -197,6 +201,48 @@ beta.dashboard.botofthespecter.com {
     }
 }
 
+beta.admin.botofthespecter.com {
+    # Beta ReactJS admin panel (dashboard-ui admin entry builds into beta-admin/).
+    # Admin access is enforced by api/_admin.php on every API request.
+    root * /var/www/beta-admin
+    encode zstd gzip
+    import security
+    redir /favicon.ico https://cdn.botofthespecter.com/favicon.ico permanent
+    # Session API (SSO handoff login, me, logout). Only *.php under /api runs.
+    @api_private path /api/_*
+    handle @api_private {
+        respond 403
+    }
+    # Terminal, Start Bots console and token-refresh streams (SSE): flush every chunk, no compression.
+    # Prepared for the Terminal port; needs a Caddy reload to take effect.
+    @badm_sse path /api/terminal_stream.php /api/stream_command.php
+    handle @badm_sse {
+        header Cache-Control "no-store"
+        php_fastcgi unix//run/php/php8.5-fpm.sock {
+            flush_interval -1
+        }
+    }
+    handle /api/* {
+        header Cache-Control "no-store"
+        route {
+            php_fastcgi unix//run/php/php8.5-fpm.sock
+            respond 404
+        }
+    }
+    handle {
+        @assets path /assets/*
+        header @assets Cache-Control "public, max-age=31536000, immutable"
+        @html not path /assets/*
+        header @html Cache-Control "no-cache"
+        try_files {path} /index.html
+        file_server
+    }
+    log {
+        output file /var/log/caddy/beta-admin.log
+        import log_redact
+    }
+}
+
 admin.botofthespecter.com {
     # Operator panel. PHP files stay on disk under dashboard/admin/ so
     # ../includes and admin_access.php still resolve. Browser /css /js /api
@@ -315,6 +361,9 @@ specterbot.app {
 # If the user dir doesn't exist (or any path under it 404s), handle_errors
 # bounces the visitor to the apex.
 *.specterbot.app {
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
     root * /var/www/specterbotapp/{labels.2}
 
     handle_errors {
@@ -329,14 +378,14 @@ specterbot.app {
     }
 }
 
-specterbot.systems, www.specterbot.systems, specterbotsystems.com, www.specterbotsystems.com {
+specterbotsystems.com, www.specterbotsystems.com {
     root * /var/www/specterbotsystems
 
-    # Redirect /mybot/* to mybot.specterbot.systems subdomain
+    # Redirect /mybot/* to mybot.specterbotsystems.com subdomain
     @mybot path /mybot /mybot/*
     handle @mybot {
         uri strip_prefix /mybot
-        redir https://mybot.specterbot.systems{uri} 301
+        redir https://mybot.specterbotsystems.com{uri} 301
     }
 
     import php_app
@@ -346,7 +395,7 @@ specterbot.systems, www.specterbot.systems, specterbotsystems.com, www.specterbo
     }
 }
 
-mybot.specterbot.systems, mybot.specterbotsystems.com {
+mybot.specterbotsystems.com {
     root * /var/www/specterbotsystems/mybot
     import php_app
     log {
@@ -385,6 +434,9 @@ www.yourlinks.click {
 }
 
 *.yourlinks.click {
+    tls {
+        on_demand
+    }
     root * /var/www/yourlinks.click
 
     # "/" on a subdomain is the linktree / Twitch-redirect landing page.
@@ -405,6 +457,47 @@ www.yourlinks.click {
         output file /var/log/caddy/yourlinks.log
         import log_redact
     }
+}
+
+
+# specter.click is the short alias for YourLinks (zone on AtlasDNS, so no Cloudflare DNS-01).
+specter.click, www.specter.click {
+    # on_demand: www is covered by the *.specter.click name, which can not get a wildcard cert here.
+    tls {
+        on_demand
+    }
+    redir https://yourlinks.click{uri} permanent
+}
+
+*.specter.click {
+    tls {
+        on_demand
+    }
+    root * /var/www/yourlinks.click
+
+    @root path /
+    rewrite @root /redirect.php
+
+    @shortlink {
+        not path /redirect.php*
+        not file
+    }
+    rewrite @shortlink /redirect.php
+
+    import php_app
+    log {
+        output file /var/log/caddy/yourlinks.log
+        import log_redact
+    }
+}
+
+# Local-only ask endpoint for on_demand_tls (only domain_ok.php is served).
+http://127.0.0.1:8099 {
+    bind 127.0.0.1
+    root * /var/www/yourlinks.click
+    @notask not path /api/domain_ok.php
+    respond @notask 404
+    php_fastcgi unix//run/php/php8.5-fpm.sock
 }
 
 yourstreamingtools.com, www.yourstreamingtools.com {
@@ -545,6 +638,9 @@ videoalerts.botofthespecter.com {
 # clients verify this origin cert. Same placeholder site as other unmatched hosts.
 # The only stream host is syd1.stream.botofthespecter.com, on the storage server.
 *.webhook.botofthespecter.com {
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
     root * /var/www/html
     import php_app
     log {
@@ -558,6 +654,9 @@ videoalerts.botofthespecter.com {
 # always win; only unmatched subdomains land here. The wildcard cert is issued
 # via the global Cloudflare DNS-01 config (wildcards require DNS-01).
 *.botofthespecter.com {
+    tls {
+        dns cloudflare {env.CF_API_TOKEN}
+    }
     root * /var/www/html
     import php_app
     log {
@@ -568,6 +667,8 @@ videoalerts.botofthespecter.com {
 
 # Fallback for unrouted subdomains and direct IP access
 * {
+    # Catch-all has no public name: self-signed internal cert only, no ACME attempts.
+    tls internal
     root * /var/www/html
     import php_app
     log {
