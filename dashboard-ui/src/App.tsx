@@ -1,3 +1,4 @@
+import { connectResult } from './connect'
 import { useEffect, useState } from 'react'
 import { applyTheme, onOsChange, readSaved, saveTheme, osTheme, type ThemeName } from './theme'
 import { fetchMe, loginUrl, logout, type Me } from './auth'
@@ -129,6 +130,7 @@ export default function App() {
           </div>
         </header>
         <ActAsNote />
+        <ConnectNote />
         {lapsed && <div className="notice notice-warn sess-note" role="alert"><i className="fas fa-clock-rotate-left" /> <span>Your session expired, please sign in again.{stuck ? ' Signing in did not stick, so try once more.' : ' Taking you to sign in.'}</span> <button type="button" className="btn" onClick={signInNow}><i className="fa-brands fa-twitch" /> Sign in</button></div>}
         <Landing />
       </div>
@@ -195,6 +197,7 @@ export default function App() {
         </header>
         {me.acting_as && <div className="notice notice-warn act-as-bar" role="status"><i className="fas fa-user-secret" /> <span>Viewing as <strong>{me.acting_as.display_name || me.acting_as.username || 'the selected user'}</strong></span> <a className="btn" href="/api/stop_act_as.php"><i className="fas fa-arrow-right-from-bracket" /> Stop Acting As</a></div>}
         <ActAsNote />
+        <ConnectNote />
         <main className="content">{me.is_demo ? (
           <>
             <div className="card notice notice-info demo-note"><i className="fa-solid fa-circle-info" /> <span>This is a demo account and has no operational control.</span></div>
@@ -228,6 +231,15 @@ function Group({ g, path, go }: { g: NavGroup; path: string; go: (p: string) => 
       )}
     </div>
   )
+}
+
+// Result of an account connect (?connect=service&result=...), shown once.
+function ConnectNote() {
+  const [r] = useState(() => connectResult(window.location.search))
+  const [open, setOpen] = useState(true)
+  useEffect(() => { if (r) window.history.replaceState({}, '', window.location.pathname) }, [r])
+  if (!r || !open) return null
+  return <div className={`notice notice-${r.kind} act-as-bar`} role={r.kind === 'ok' ? 'status' : 'alert'}><i className={`fas ${r.kind === 'ok' ? 'fa-check' : 'fa-triangle-exclamation'}`} /> <span>{r.text}</span> <button type="button" className="btn btn-ghost sm" onClick={() => setOpen(false)}>Dismiss</button></div>
 }
 
 // Result of an Act As hand-off from beta.admin (?act_as=...), shown once.

@@ -1,3 +1,4 @@
+import { connectUrl } from '../connect'
 import { useEffect, useMemo, useState } from 'react'
 import Combobox, { timezoneOptions } from '../components/Combobox'
 import { get, plainError, post } from '../bot'
@@ -6,7 +7,6 @@ import { getConsent, onConsentChange, setConsent } from '../consent'
 const API = '/api/profile/profile.php'
 const DELETION_API = '/api/profile/deletion.php'
 type Deletion = { success: boolean; error?: string; message?: string; allowed?: boolean; pending: boolean; requested_at?: string | null; delete_after?: string | null }
-const OLD = 'https://dashboard.botofthespecter.com'
 
 type Page = {
   success: boolean; user_id: number; username: string; display_name: string; email: string; profile_image: string
@@ -26,12 +26,12 @@ type Result = { success: boolean; message?: string; kind?: string; logged_out?: 
 
 type Svc = { key: keyof ListData['links']; name: string; icon: string; href: string; action: string }
 const SERVICES: Svc[] = [
-  { key: 'discord', name: 'Discord', icon: 'fa-brands fa-discord', href: `${OLD}/discordbot.php`, action: 'disconnect_discord' },
-  { key: 'spotify', name: 'Spotify', icon: 'fa-brands fa-spotify', href: `${OLD}/spotifylink.php`, action: 'disconnect_spotify' },
-  { key: 'streamelements', name: 'StreamElements', icon: 'fa-solid fa-globe', href: `${OLD}/streamelements.php`, action: 'disconnect_streamelements' },
-  { key: 'streamlabs', name: 'StreamLabs', icon: 'fa-solid fa-gift', href: `${OLD}/streamlabs.php`, action: 'disconnect_streamlabs' },
-  { key: 'kick', name: 'Kick', icon: 'fa-solid fa-k', href: `${OLD}/kicklink.php`, action: 'disconnect_kick' },
-  { key: 'youtube', name: 'YouTube', icon: 'fa-brands fa-youtube', href: `${OLD}/streaming.php#youtube`, action: 'disconnect_youtube' },
+  { key: 'discord', name: 'Discord', icon: 'fa-brands fa-discord', href: connectUrl('discord', 'profile'), action: 'disconnect_discord' },
+  { key: 'spotify', name: 'Spotify', icon: 'fa-brands fa-spotify', href: connectUrl('spotify', 'profile'), action: 'disconnect_spotify' },
+  { key: 'streamelements', name: 'StreamElements', icon: 'fa-solid fa-globe', href: connectUrl('streamelements', 'profile'), action: 'disconnect_streamelements' },
+  { key: 'streamlabs', name: 'StreamLabs', icon: 'fa-solid fa-gift', href: connectUrl('streamlabs', 'profile'), action: 'disconnect_streamlabs' },
+  { key: 'kick', name: 'Kick', icon: 'fa-solid fa-k', href: connectUrl('kick', 'profile'), action: 'disconnect_kick' },
+  { key: 'youtube', name: 'YouTube', icon: 'fa-brands fa-youtube', href: connectUrl('youtube', 'profile'), action: 'disconnect_youtube' },
 ]
 
 export default function Profile() {

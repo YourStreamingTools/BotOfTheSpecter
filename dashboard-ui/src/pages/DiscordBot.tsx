@@ -1,3 +1,4 @@
+import { connectUrl } from '../connect'
 import { Children, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { plainError, get } from '../bot'
 import Modal from '../components/Modal'
@@ -9,7 +10,7 @@ import { Confirm } from './insights/shared'
 // alert, stream monitoring, audit log channels, the server management
 // toggles and every feature card, plus the custom embed builder.
 // Endpoints: public/api/discord/ (scripts/sync-live-api.sh). Linking still
-// runs through StreamersConnect and returns to the live discordbot.php.
+// runs through StreamersConnect and returns to discordbot.php (lib/connect_flow.php).
 const API = '/api/discord/discord.php'
 const CFG = '/api/discord/channel-config.php'
 const SET = '/api/discord/server-settings.php'
@@ -130,7 +131,7 @@ export default function DiscordBot() {
           <h4>{p.needs_relink ? (p.needs_reauth ? 'New Permissions Required' : 'Reconnection Required') : 'Link Your Discord Account'}</h4>
           <p className="muted">{p.needs_relink ? (p.needs_reauth ? "We've added new features that need more Discord permissions. Re-authorize your account to use server management and server selection." : 'Your Discord account was linked using our previous system. Reconnect it to use the latest features.') : "Link your Discord account to get Specter alerts in your Discord server, and a voice channel that updates when you go live."}</p>
           {p.act_as ? <div className="notice notice-warn"><i className="fas fa-circle-exclamation" /> <span>{p.act_as_edit ? 'Act As mode is active. You can change these settings for this user; Discord linking and disconnecting stay disabled.' : 'Act As mode is active. Discord linking is disabled for acting users.'}</span></div>
-            : p.auth_url && <div className="row-btns"><a className={`btn${p.needs_relink ? ' btn-warn' : ''}`} href={p.auth_url}><i className={p.needs_relink ? 'fas fa-sync-alt' : 'fab fa-discord'} /> {p.needs_relink ? (p.needs_reauth ? 'Grant New Permissions' : 'Reconnect Discord Account') : 'Link Discord'}</a></div>}
+            : p.auth_url && <div className="row-btns"><a className={`btn${p.needs_relink ? ' btn-warn' : ''}`} href={connectUrl('discord')}><i className={p.needs_relink ? 'fas fa-sync-alt' : 'fab fa-discord'} /> {p.needs_relink ? (p.needs_reauth ? 'Grant New Permissions' : 'Reconnect Discord Account') : 'Link Discord'}</a></div>}
         </div> : <div className="dc-link">
           <h4><i className="fas fa-check-circle mp-green" /> Your Discord account is linked!</h4>
           {p.expires_str && <p className="muted"><b>Token Status:</b> Valid for {p.expires_str}</p>}

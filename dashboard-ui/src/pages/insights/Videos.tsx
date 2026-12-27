@@ -8,7 +8,6 @@ import { Confirm, notOk } from './shared'
 // Load 20 More / Load All, Delete and Send to YouTube.
 // Endpoint: public/api/videos/videos.php.
 const API = '/api/videos/videos.php'
-const OLD = 'https://dashboard.botofthespecter.com'
 type Tab = 'videos' | 'highlights' | 'uploads' | 'clips'
 type YT = { state: 'none' | 'coming_soon' | 'connect' | 'done' | 'busy' | 'limit' | 'upload'; label?: string; title?: string }
 type Card = { id: string; title: string; description: string; thumbnail: string; url: string; views: number; type: string; duration: string; date: string; creator: string; broadcaster: string; featured: boolean; vod_offset: number | null; landscape: string; portrait: string; youtube: YT }
@@ -37,7 +36,7 @@ function MediaCard({ c, clips, busy, onDelete, onYt }: { c: Card; clips: boolean
         {!clips && c.id && <>
           <button type="button" className="btn btn-danger cm-btn" disabled={busy} onClick={() => onDelete(c)}><i className="fas fa-trash" /> Delete</button>
           {y.state === 'coming_soon' ? <button type="button" className="btn btn-warn cm-btn" disabled><i className="fas fa-clock" /> {y.label}</button>
-            : y.state === 'connect' ? <a className="btn btn-ghost cm-btn" href={`${OLD}/streaming.php#youtube`}><i className="fab fa-youtube" /> {y.label}</a>
+            : y.state === 'connect' ? <a className="btn btn-ghost cm-btn" href="/streaming#youtube"><i className="fab fa-youtube" /> {y.label}</a>
             : y.state === 'done' ? <span className="pill pill-ok">{y.label}</span>
             : y.state === 'busy' ? <span className="pill pill-warn">{y.label}</span>
             : y.state === 'limit' ? <span title={y.title}><button type="button" className="btn btn-ghost cm-btn" disabled><i className="fab fa-youtube" /> {y.label}</button></span>

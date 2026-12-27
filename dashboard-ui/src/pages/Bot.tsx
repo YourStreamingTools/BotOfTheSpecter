@@ -1,3 +1,4 @@
+import { connectUrl } from '../connect'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   botAction, fetchBotStatus, fetchLimits, fetchList, fetchOverview, fetchService, saveUseCustom, saveUseCustomModule,
@@ -209,7 +210,7 @@ export default function Bot({ demo = false }: { demo?: boolean }) {
         )}
         {isKick && ov && (ov.kick_connected
           ? <p className="muted">Kick channel: <b>{ov.kick_channel_name}</b></p>
-          : <div className="notice notice-warn"><i className="fa-solid fa-plug-circle-xmark" /> <span>Your Kick account is not connected.</span> <a className="btn sm" href="https://dashboard.botofthespecter.com/kicklink.php"><i className="fa-solid fa-link" /> Connect Kick</a></div>)}
+          : <div className="notice notice-warn"><i className="fa-solid fa-plug-circle-xmark" /> <span>Your Kick account is not connected.</span> <a className="btn sm" href={connectUrl('kick', 'bot')}><i className="fa-solid fa-link" /> Connect Kick</a></div>)}
         {!isKick && (
           <div className="toggles">
             {ov?.has_verified_custom_bot && (

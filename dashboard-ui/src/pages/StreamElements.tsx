@@ -1,10 +1,11 @@
+import { connectUrl } from '../connect'
 import { useEffect, useState } from 'react'
 import { get } from '../bot'
 import { ToastBar, type Toast } from './commands/shared'
 import { TokenField, Pill } from './tokenField'
 
 // Port of dashboard/streamelements.php. Endpoint: public/api/streamelements/
-// streamelements.php (scripts/sync-live-api.sh). The OAuth callback is the live
+// streamelements.php (scripts/sync-live-api.sh). The OAuth return address is the PHP
 // page (its registered redirect URI), so linking happens there.
 const API = '/api/streamelements/streamelements.php'
 type Tip = { username: string; amount: string; message: string; provider: string; date: string }
@@ -31,14 +32,13 @@ export default function StreamElements() {
         {p.linked ? <>
           <div className="notice notice-ok"><i className="fas fa-check" /> <span>Your StreamElements account is successfully linked to your profile.</span></div>
           {p.expires_text && <div className="notice notice-info"><i className="fas fa-clock" /> <span>{p.expires_text}</span></div>}
-          {!p.act_as && <div className="row-btns"><a className="btn btn-ghost" href={p.link_url}><i className="fas fa-link" /> Relink on the classic dashboard</a></div>}
+          {!p.act_as && <div className="row-btns"><a className="btn btn-ghost" href={connectUrl('streamelements')}><i className="fas fa-link" /> Relink StreamElements Account</a></div>}
         </> : <>
           <p>Connect your StreamElements account to enable tip tracking and integration features.</p>
           <p className="muted"><b>Available Features:</b></p>
           <ul className="tk-list"><li>Access to your recent tips and donation data</li><li>Integration with bot commands for tip information</li><li>Enhanced stream engagement through tip-based features</li></ul>
           {p.act_as ? <div className="notice notice-warn"><i className="fas fa-user-secret" /> <span>Act As mode is active. Linking StreamElements is disabled for acting users.</span></div>
-            : <><div className="row-btns"><a className="btn" href={p.link_url}><i className="fas fa-link" /> Link StreamElements Account</a></div>
-              <p className="muted small">Linking opens the classic dashboard, which handles the StreamElements sign-in. Come back here when it is done.</p></>}
+            : <><div className="row-btns"><a className="btn" href={connectUrl('streamelements')}><i className="fas fa-link" /> Link StreamElements Account</a></div></>}
         </>}
       </section>
       {p.linked && <>

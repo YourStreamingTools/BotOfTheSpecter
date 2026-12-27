@@ -1,10 +1,11 @@
+import { connectUrl } from '../connect'
 import { useEffect, useState } from 'react'
 import { get } from '../bot'
 import { Switch, send, type Toast } from './commands/shared'
 
 // Spotify Account card for the Media Player's Spotify tab: the status, Link /
 // Relink and own-app settings from dashboard/spotifylink.php. The OAuth
-// callback stays on the live spotifylink.php. Endpoint: public/api/media-player/spotify-account.php.
+// return address is spotifylink.php (lib/connect_flow.php). Endpoint: public/api/media-player/spotify-account.php.
 const API = '/api/media-player/spotify-account.php'
 type Acc = { success: boolean; connection_status: 'connected' | 'pending' | 'error' | 'not-connected'; own_client: boolean; client_id: string; has_secret: boolean; auth_url: string; linked_accounts_count: number; max_accounts: number; is_act_as: boolean; message: string; message_kind: '' | 'err' | 'warn'; error?: string }
 const BADGE = { connected: ['pill-ok', 'Spotify Connected!'], pending: ['pill-warn', 'Pending Link'], error: ['pill-err', 'Not Connected'], 'not-connected': ['pill-off', 'Not Connected'] } as const
@@ -37,7 +38,7 @@ export default function SpotifyAccount({ toast }: { toast: (t: Toast) => void })
           : <div className="notice notice-warn"><i className="fas fa-triangle-exclamation" /> <span><b>Important: Spotify Integration Changes (Effective March 9, 2026)</b><br />Due to Spotify's updated Developer Policy, our platform Spotify client is no longer able to accept new users (Development Mode apps are capped at 5 authorized users). If you were previously linked via our platform account, your slot is still reserved. New users need to create their own Spotify app, which takes only a few minutes. Your Spotify developer account must have Spotify Premium to use Development Mode.</span></div>}
         <p className="muted">Currently, {a.linked_accounts_count} out of {a.max_accounts} accounts are linked.</p>
         {full && !a.own_client && a.connection_status !== 'connected' && <div className="notice notice-err"><i className="fas fa-triangle-exclamation" /> <span><b>Platform Spotify account is at capacity ({a.linked_accounts_count}/{a.max_accounts} slots used).</b> No new accounts can be linked via the BotOfTheSpecter platform client. Turn on Use Your Own Spotify Client below and enter your own Spotify app credentials.</span></div>}
-        {a.auth_url && !a.is_act_as && <div className="row-btns"><a className="btn" href={a.auth_url}><i className="fab fa-spotify" /> {a.connection_status === 'connected' ? 'Relink Spotify Account' : 'Link Spotify Account'}</a></div>}
+        {a.auth_url && !a.is_act_as && <div className="row-btns"><a className="btn" href={connectUrl('spotify')}><i className="fab fa-spotify" /> {a.connection_status === 'connected' ? 'Relink Spotify Account' : 'Link Spotify Account'}</a></div>}
         <div className="mp-rows">
           <div className="mp-row"><div className="mp-row-l"><span className="mp-lbl">Use Your Own Spotify Client</span><span className="muted">Create your own Spotify app and enter the credentials below. It is used only for your channel.</span></div>
             <div className="mp-row-r"><Switch on={a.own_client} label="Enable Own Client" busy={a.is_act_as || busy === 'own'} onChange={(v) => act('own', { action: 'own_client', enabled: v ? '1' : '0' })} /></div></div>

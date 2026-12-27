@@ -1,3 +1,4 @@
+import { connectUrl } from '../connect'
 import { useEffect, useState } from 'react'
 import { get } from '../bot'
 import { ToastBar, send, type Toast } from './commands/shared'
@@ -5,7 +6,7 @@ import { Confirm } from './insights/shared'
 import { TokenField, Pill } from './tokenField'
 
 // Port of dashboard/streamlabs.php. Endpoint: public/api/streamlabs/streamlabs.php
-// (scripts/sync-live-api.sh). The OAuth callback is the live page (its registered
+// (scripts/sync-live-api.sh). The OAuth return address is the PHP page (its registered
 // redirect URI), so linking happens there. Unlink is a POST here.
 const API = '/api/streamlabs/streamlabs.php'
 type Don = { name: string | null; currency: string; amount: number | string; message: string | null; created_at: number | null; created_at_formatted: string }
@@ -38,8 +39,7 @@ export default function StreamLabs() {
           <p>Connect your StreamLabs account to enable donation tracking and integration features.</p>
           <p className="muted">Link your StreamLabs account to automatically track and display donations on your dashboard.</p>
           {p.act_as ? <div className="notice notice-warn"><i className="fas fa-user-secret" /> <span>Act As mode is active. Linking StreamLabs is disabled for acting users.</span></div>
-            : <><div className="row-btns"><a className="btn" href={p.link_url}><i className="fas fa-link" /> Link StreamLabs Account</a></div>
-              <p className="muted small">Linking opens the classic dashboard, which handles the StreamLabs sign-in. Come back here when it is done.</p></>}
+            : <><div className="row-btns"><a className="btn" href={connectUrl('streamlabs')}><i className="fas fa-link" /> Link StreamLabs Account</a></div></>}
         </>}
       </section>
       {p.linked && <>

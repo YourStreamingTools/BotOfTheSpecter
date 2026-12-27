@@ -1,3 +1,4 @@
+import { connectUrl } from '../connect'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { get, skipIfBusy } from '../bot'
 import Modal from '../components/Modal'
@@ -7,9 +8,9 @@ import { Confirm } from './insights/shared'
 // Port of dashboard/streaming.php (the stream hub): Library, Twitch VODs,
 // Reruns and Setup (Recording, YouTube, S3, Ingest, Forwarding).
 // Endpoint: public/api/streaming/streaming.php (scripts/sync-live-api.sh).
-// YouTube linking still runs on the live youtubelink.php.
+// YouTube linking starts at api/connect/start.php and returns through youtubelink.php.
 const API = '/api/streaming/streaming.php'
-const YT_LINK = 'https://dashboard.botofthespecter.com/youtubelink.php?connect=1'
+const YT_LINK = connectUrl('youtube')
 type Act = { state: 'none' | 'done' | 'busy' | 'limit' | 'send' | 'retry'; status?: string; percent?: number; reason?: string }
 type Row = { name: string; title: string; kind: string; on_s3: boolean; extended: boolean; size: number; length: string; in_progress: boolean; upload_hold: boolean; expires_unix: number; rerun_hold: boolean; actions: boolean; url: string; tid: string; duration_raw: string; restore: 'none' | 'copying' | 'retry' | 'store'; restore_percent: number; s3_key: string; can_extend: boolean; can_delete: boolean; yt: Act; s3: Act }
 type Stats = { files: number; pulling: number; yt_uploading: number; yt_queued: number; s3_uploading: number; s3_queued: number; failed_pulls: string[]; used_bytes: number; quota_bytes: number; unlimited: boolean }
