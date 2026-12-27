@@ -23,7 +23,7 @@ const STEPS: Step[] = [
   {
     title: 'Join the bot to your channel', icon: 'fa-right-to-bracket',
     intro: 'Nothing works until the bot has joined your channel.',
-    how: [<>Open <L to="/bot">Bot Control</L>.</>, <>Press <b>Join my channel</b> on the bot card.</>, <>Type <code>!ping</code> in chat. If it replies, you are set.</>],
+    how: [<>Open <L to="/bot">Bot Control</L>.</>, <>Press <b>Join my channel</b> on the bot card.</>, <>Watch your chat for <b>SpecterSystems joined your channel, connected and ready!</b> Once you see it, you are set.</>],
   },
   {
     title: 'Make a command', icon: 'fa-terminal',
@@ -38,12 +38,12 @@ const STEPS: Step[] = [
   {
     title: 'Set up your alerts', icon: 'fa-bell',
     intro: 'Alerts pop up on stream when someone follows, subscribes, cheers or raids.',
-    how: [<>Open <L to="/alerts">Alerts</L> and pick the event you want, such as Follow.</>, <>Choose an image and a sound. Upload one, or pick from your library.</>, <>Save it, then add the overlay to OBS (next step).</>],
+    how: [<>Open <L to="/alerts">Alerts</L> and pick the event you want, such as Follow.</>, <>Choose an image and a sound. Upload one, or pick from your library.</>, <>Save it, then add your alerts to OBS (next step).</>],
   },
   {
-    title: 'Add the overlay to OBS', icon: 'fa-layer-group',
-    intro: 'This is what actually shows your alerts on screen.',
-    how: [<>Open <L to="/overlays">Overlays</L> and copy the Specter Alerts link.</>, <>In OBS, add a <b>Browser</b> source and paste the link.</>, <>Keep the link private. It contains your channel key.</>],
+    title: 'Add your overlays to OBS', icon: 'fa-layer-group',
+    intro: 'Overlays are what put your alerts and extras on screen.',
+    how: [<>For your alerts, open <L to="/alerts">Alerts</L> and copy the link under <b>OBS browser source</b>.</>, <>For anything else, open <L to="/overlays">Overlays</L> and copy its link. You will find Media Player, VOD Music, Chat, Stream ending credits and more there.</>, <>In OBS, add a <b>Browser</b> source for each overlay and paste its link.</>, <>Keep the links private. They contain your channel key.</>],
   },
 ]
 
