@@ -143,7 +143,8 @@ function members_fetch_all(mysqli $db, string $table, string $sql): array
     return $r ? $r->fetch_all(MYSQLI_ASSOC) : [];
 }
 
-$commands = members_fetch_all($db, 'custom_commands', 'SELECT command, response, status, cooldown, permission FROM custom_commands');
+$commands = members_fetch_all($db, 'custom_commands', "SELECT command, response, status, cooldown, permission FROM custom_commands WHERE status = 'Enabled'");
+$disabledCount = (int) (members_fetch_all($db, 'custom_commands', "SELECT COUNT(*) AS n FROM custom_commands WHERE status <> 'Enabled'")[0]['n'] ?? 0);
 foreach ($commands as &$cmd) {
     $cmd['response'] = members_sanitize_custom_vars($cmd['response'] ?? '');
 }
@@ -228,6 +229,7 @@ $payload = [
     'display_name' => $displayName,
     'profile_image' => $profileImage,
     'commands' => $commands,
+    'disabled_commands' => $disabledCount,
     'builtin_commands' => $builtinCommands,
     'lurkers' => $lurkers,
     'typos' => members_fetch_all($db, 'user_typos', 'SELECT username, typo_count FROM user_typos ORDER BY typo_count DESC'),

@@ -116,15 +116,30 @@ if (!function_exists('members_store_csrf')) {
 if (!function_exists('members_sanitize_custom_vars')) {
     function members_sanitize_custom_vars($response): string
     {
+        // Finds the closing bracket the same way the bot does, as an address can have brackets in it
         $response = (string) $response;
-        $switches = ['(customapi.'];
-        foreach ($switches as $switch) {
-            $pattern = '/' . preg_quote($switch, '/') . '[^)]*\)/';
-            $replacement = rtrim($switch, '.') . ')';
-            $response = preg_replace($pattern, $replacement, $response) ?? $response;
+        $token = '(customapi.';
+        $out = '';
+        $from = 0;
+        while (($start = strpos($response, $token, $from)) !== false) {
+            $out .= substr($response, $from, $start - $from) . '(customapi)';
+            $depth = 0;
+            $end = null;
+            for ($i = $start, $len = strlen($response); $i < $len; $i++) {
+                if ($response[$i] === '(') {
+                    $depth++;
+                } elseif ($response[$i] === ')' && --$depth === 0) {
+                    $end = $i;
+                    break;
+                }
+            }
+            // Never closed, so nothing after it is safe to show
+            if ($end === null) {
+                return $out;
+            }
+            $from = $end + 1;
         }
-        $response = preg_replace('/\)\)+/', ')', $response) ?? $response;
-        return $response;
+        return $out . substr($response, $from);
     }
 }
 

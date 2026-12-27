@@ -62,7 +62,7 @@ function ranked(items: Score[]): Row[] {
 }
 
 function sections(d: ChannelData, reward: string): Array<{ group: string; items: Section[] }> {
-  const all = d.commands || [], on = all.filter((c) => c.status === 'Enabled'), off = all.length - on.length
+  const on = d.commands || [], off = d.disabled_commands || 0
   const builtin = d.builtin_commands || [], rewards = d.reward_counts || []
   const cats = new Map((d.todo_categories || []).map((c) => [String(c.id), c.category]))
   const people = (id: string, label: string, thing: string, items: Score[]): Section =>
@@ -144,7 +144,7 @@ export default function ChannelPage({ username, builtin }: { username: string; b
 
   const size = (s: Section) => s.id === 'notes' ? (data.notes || []).length : s.id === 'rewardCounts' ? (data.reward_counts || []).length : s.rows.length
   const rewardNames = [...new Set((data.reward_counts || []).map((r) => r.reward_title).filter(Boolean))].sort()
-  const commands = (data.builtin_commands || []).length + (data.commands || []).filter((c) => c.status === 'Enabled').length
+  const commands = (data.builtin_commands || []).length + (data.commands || []).length
   const deaths = (data.game_deaths || []).length, lurking = (data.lurkers || []).length
   const facts = [count(commands, 'command'), deaths > 0 && `${count(deaths, 'game')} with deaths`, lurking > 0 && `${count(lurking, 'person', 'people')} lurking`].filter(Boolean).join(', ')
 

@@ -71,6 +71,7 @@ export type ChannelData = {
   profile_image: string | null
   memorial?: MemorialData
   commands?: ChannelCommand[]
+  disabled_commands?: number
   builtin_commands?: BuiltinCommand[]
   lurkers?: ChannelLurker[]
   typos?: Array<{ username: string; typo_count: number }>
