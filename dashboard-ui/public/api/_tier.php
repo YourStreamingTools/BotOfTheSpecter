@@ -14,7 +14,7 @@ function beta_ensure_tier(mysqli $conn): void {
     // $clientID and $oauth unset (media walk-on lookup: "Bot credentials
     // unavailable"). Declaring global after the include also blanked the
     // Client-ID here, so this check always failed and never cached.
-    global $clientID, $clientSecret, $oauth, $redirectURI, $betaRedirectURI, $use_backup;
+    global $clientID, $clientSecret, $oauth, $redirectURI, $use_backup;
     require_once '/var/www/config/twitch.php';
     $broadcasterId = '140296994';
     $token = null;

@@ -8,7 +8,6 @@ if ($use_backup) {
     $clientSecret = "";
 }
 $redirectURI = 'https://dashboard.botofthespecter.com/login.php';
-$betaRedirectURI = 'https://beta.dashboard.botofthespecter.com/login.php';
 $oauth = "";
 
 if (!function_exists('botofthespecter_twitch_apply_db_override')) {

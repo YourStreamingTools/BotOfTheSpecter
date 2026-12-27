@@ -55,6 +55,6 @@ while ($res && ($r = $res->fetch_assoc())) {
     if (($r['bot_channel_id'] && in_array((string) $r['bot_channel_id'], $ids, true)) || ($r['bot_username'] && in_array(strtolower($r['bot_username']), $names, true))) { continue; }
     $custom[] = ['bot_username' => (string) $r['bot_username'], 'bot_channel_id' => (string) $r['bot_channel_id'], 'module' => true, 'verified' => (int) $r['is_verified'] === 1, 'has_token' => trim((string) $r['access_token']) !== '', 'expires' => $r['token_expires'] ?? '-'];
 }
-echo json_encode(['success' => true, 'client_id' => (string) ($clientID ?? ''), 'has_secret' => !empty($clientSecret), 'redirect_uri' => $redirectURI ?? null, 'beta_redirect_uri' => $betaRedirectURI ?? null,
+echo json_encode(['success' => true, 'client_id' => (string) ($clientID ?? ''), 'has_secret' => !empty($clientSecret), 'redirect_uri' => $redirectURI ?? null,
     'users' => $users, 'custom' => $custom, 'L' => badm_lang('admin_twitch_tokens_')], JSON_UNESCAPED_UNICODE);
 exit;

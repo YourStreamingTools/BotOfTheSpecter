@@ -10,7 +10,7 @@ import { Confirm, LoadErr, Loading, post, ToastBar, useLoad, type Ask, type Res,
 // user and custom bot tokens are validated automatically on load; renewals are a button press and confirm first.
 type V = { success: boolean; state?: 'none' | 'invalid' | 'valid' | 'valid_no_expiry'; expires_in?: number; login?: string; scopes?: string[]; error?: string }
 type C = { bot_username: string; bot_channel_id: string; module: boolean; verified: boolean | null; has_token: boolean; expires: string }
-type Data = { client_id: string; has_secret: boolean; redirect_uri: string | null; beta_redirect_uri: string | null; users: { twitch_user_id: string; username: string }[]; custom: C[]; L: Record<string, string> }
+type Data = { client_id: string; has_secret: boolean; redirect_uri: string | null; users: { twitch_user_id: string; username: string }[]; custom: C[]; L: Record<string, string> }
 type St = { s: 'busy' | 'valid' | 'invalid' | 'none' | 'renewing' | 'renewed' | 'failed' | 'err'; exp?: number; note?: string }
 const API = '/api/twitch_tokens.php'
 // Same breakdown as the old page: months (30 days), days, hours, minutes
@@ -171,7 +171,7 @@ export default function TwitchTokens() {
         <p><strong>{l('modal_redirect_app_label')}</strong> {l('modal_redirect_app_text')}</p>
         <p><strong>{l('modal_redirect_user_label')}</strong> {l('modal_redirect_user_text')}</p>
         <p><strong>{l('modal_current_config_label')}</strong></p>
-        <ul><li>{l('modal_production_label')} <code>{data.redirect_uri || l('not_configured')}</code></li><li>{l('modal_beta_label')} <code>{data.beta_redirect_uri || l('not_configured')}</code></li></ul>
+        <ul><li>{l('modal_production_label')} <code>{data.redirect_uri || l('not_configured')}</code></li></ul>
         <h3 className="adm-h3">{l('modal_badge_heading')}</h3><p>{l('modal_badge_intro')}</p>
         <ul><li>{l('modal_badge_send_api')}</li><li>{l('modal_badge_use_app_token')}</li><li>{l('modal_badge_scope_prefix')} <code>channel:bot</code> {l('modal_badge_scope_suffix')}</li><li>{l('modal_badge_not_broadcaster')}</li></ul>
         <div className="modal-acts"><button type="button" className="btn btn-ok" onClick={() => setInfo(false)}>{l('got_it')}</button></div>

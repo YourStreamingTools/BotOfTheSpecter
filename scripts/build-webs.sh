@@ -10,7 +10,7 @@ FOLDERS=(dashboard dashboard-ui lib migrations scripts)
 
 OWNER="${SPECTER_OWNER:-www-data:www-data}"
 # Sites checked after a deploy
-SITES="${SPECTER_SITES:-https://dashboard.botofthespecter.com/ https://beta.dashboard.botofthespecter.com/ https://beta.admin.botofthespecter.com/}"
+SITES="${SPECTER_SITES:-https://dashboard.botofthespecter.com/ https://admin.botofthespecter.com/}"
 
 # This runs as root inside trees the web user can write to, so never go through a symlink there
 no_symlinks() {

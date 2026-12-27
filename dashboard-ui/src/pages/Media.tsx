@@ -7,7 +7,6 @@ import { get, post } from '../bot'
 // Port of dashboard/media.php. Same folder (/var/www/media/<user>) and tables,
 // through the generated mirror public/api/media/media.php.
 const API = '/api/media/media.php'
-const OLD = 'https://dashboard.botofthespecter.com'
 const EXTS = ['mp3', 'mp4', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'webm']
 const ACCEPT = EXTS.map((e) => '.' + e).join(',')
 
@@ -219,7 +218,7 @@ export default function Media() {
         <Modal title={locked.names.length === 1 ? 'File is in use' : 'Some files are still in use'} icon="fas fa-lock" onClose={() => setLocked(null)}>
           {locked.names.length === 1 ? <p><b>{locked.names[0]}</b> is still attached to {locked.text.toLowerCase()}.</p>
             : <><p>Remove the links on these files before deleting:</p><ul className="media-locked">{locked.names.map((n) => <li key={n}>{n}</li>)}</ul></>}
-          <p className="muted">Open the file to remove its channel point reward, Twitch event or walk-on links. For alert builder usage, open <a href={`${OLD}/alerts.php`}>Specter Alerts</a> and clear the file from those variants. Then try the delete again.</p>
+          <p className="muted">Open the file to remove its channel point reward, Twitch event or walk-on links. For alert builder usage, open <a href="/alerts">Specter Alerts</a> and clear the file from those variants. Then try the delete again.</p>
           <div className="modal-acts"><button type="button" className="btn" onClick={() => setLocked(null)}>OK</button></div>
         </Modal>
       )}
@@ -451,7 +450,7 @@ function FileModal({ f, list, onClose, onChange, onTest, onPreview }: { f: FileR
       {(f.type === 'image' || alerts.length > 0) && (
         <Section title="Used by Alert Builder">
           {alerts.length ? <Chips items={alerts.map((a) => ({ key: `${a.id}${a.type}`, label: `${a.category} · ${a.variant} (${a.type})` }))} busy={busy} />
-            : <p className="muted small">Not attached to any alert variant yet. Open <a href={`${OLD}/alerts.php`}>Specter Alerts</a> and use Browse library to assign it.</p>}
+            : <p className="muted small">Not attached to any alert variant yet. Open <a href="/alerts">Specter Alerts</a> and use Browse library to assign it.</p>}
         </Section>
       )}
     </Modal>
