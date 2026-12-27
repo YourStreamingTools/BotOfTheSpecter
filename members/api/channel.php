@@ -1,14 +1,22 @@
 <?php
 require_once dirname(__DIR__) . '/includes/session.php';
-members_require_login_json();
 
 $channel = members_sanitize_channel($_GET['user'] ?? '');
 if ($channel === null) {
     json_out(['ok' => false, 'error' => 'Invalid channel name.', 'status' => 'invalid'], 400);
 }
 
+// Everyone sees the same page, so a busy channel is read from its database once a minute at most
+$cacheFile = '/var/www/cache/members/' . $channel . '.json';
+if (is_file($cacheFile) && time() - (int) filemtime($cacheFile) < 60) {
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store');
+    readfile($cacheFile);
+    exit;
+}
+
 $website = members_website_db();
-$exists = members_db_exists($website, $channel);
+$exists = members_channel_exists($website, $channel);
 
 $isDeceased = false;
 $isRestricted = false;
@@ -41,29 +49,23 @@ if ($exists) {
 }
 $website->close();
 
-$viewerDisplay = (string) ($_SESSION['display_name'] ?? $_SESSION['twitch_username'] ?? '');
-
 if (!$exists) {
-    session_write_close();
     json_out([
         'ok' => true,
         'channel' => $channel,
         'status' => 'not_found',
         'display_name' => $displayName,
         'profile_image' => $profileImage,
-        'viewer_display_name' => $viewerDisplay,
     ]);
 }
 
 if ($isRestricted) {
-    session_write_close();
     json_out([
         'ok' => true,
         'channel' => $channel,
         'status' => 'restricted',
         'display_name' => $displayName,
         'profile_image' => $profileImage,
-        'viewer_display_name' => $viewerDisplay,
     ]);
 }
 
@@ -117,14 +119,12 @@ if ($isDeceased) {
         }
         $db->close();
     }
-    session_write_close();
     json_out([
         'ok' => true,
         'channel' => $channel,
         'status' => 'deceased',
         'display_name' => $displayName,
         'profile_image' => $profileImage,
-        'viewer_display_name' => $viewerDisplay,
         'memorial' => $memorial,
     ]);
 }
@@ -227,7 +227,6 @@ $payload = [
     'status' => 'ok',
     'display_name' => $displayName,
     'profile_image' => $profileImage,
-    'viewer_display_name' => $viewerDisplay,
     'commands' => $commands,
     'builtin_commands' => $builtinCommands,
     'lurkers' => $lurkers,
@@ -255,5 +254,10 @@ $payload = [
 ];
 
 $db->close();
-session_write_close();
+if (is_dir(dirname($cacheFile)) || @mkdir(dirname($cacheFile), 0755, true)) {
+    $tmp = $cacheFile . '.' . bin2hex(random_bytes(4));
+    if (@file_put_contents($tmp, json_encode($payload, JSON_UNESCAPED_SLASHES)) !== false) {
+        @rename($tmp, $cacheFile);
+    }
+}
 json_out($payload);

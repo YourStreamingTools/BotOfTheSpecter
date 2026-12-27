@@ -1,6 +1,7 @@
 <?php
 require_once dirname(__DIR__) . '/includes/session.php';
-members_require_login_json();
+members_session_start();
+$loggedIn = members_logged_in();
 
 $channel = members_sanitize_channel($_GET['user'] ?? $_GET['channel'] ?? '');
 if ($channel === null) {
@@ -9,10 +10,10 @@ if ($channel === null) {
 
 $viewerLogin = strtolower((string) ($_SESSION['twitch_username'] ?? ''));
 $viewerId = (string) ($_SESSION['twitch_user_id'] ?? '');
-$csrf = members_store_csrf();
+$csrf = $loggedIn ? members_store_csrf() : '';
 
 $website = members_website_db();
-$exists = members_db_exists($website, $channel);
+$exists = members_channel_exists($website, $channel);
 
 $isDeceased = false;
 $isRestricted = false;
@@ -51,14 +52,15 @@ $base = [
     'display_name' => $displayName,
     'profile_image' => $profileImage,
     'csrf' => $csrf,
+    'logged_in' => $loggedIn,
 ];
 
 if (!$exists) {
-    session_write_close();
+    if ($loggedIn) session_write_close();
     json_out($base + ['status' => 'not_found']);
 }
 if ($isDeceased || $isRestricted) {
-    session_write_close();
+    if ($loggedIn) session_write_close();
     json_out($base + ['status' => 'unavailable']);
 }
 
@@ -159,7 +161,7 @@ if ($db) {
     $db->close();
 }
 
-session_write_close();
+if ($loggedIn) session_write_close();
 json_out($base + [
     'status' => 'ok',
     'store_ready' => $storeReady,

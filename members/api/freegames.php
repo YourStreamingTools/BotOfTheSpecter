@@ -1,7 +1,5 @@
 <?php
 require_once dirname(__DIR__) . '/includes/session.php';
-members_require_login_json();
-session_write_close();
 
 $ch = curl_init('https://api.botofthespecter.com/freestuff/games');
 curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);

@@ -1,116 +1,63 @@
 import { useEffect, useState } from 'react'
 import { fetchFreeGames, type FreeGame } from '../api'
 import { formatGameDate } from '../format'
+import { Empty, Loading } from '../ui'
 
-export default function FreeGamesPage() {
-  const [games, setGames] = useState<FreeGame[] | null>(null)
-  const [error, setError] = useState<string | null>(null)
+const SHOPS: Record<string, string> = { epic: 'Epic Games', gog: 'GOG', steam: 'Steam', humble: 'Humble', itch: 'itch.io', ubisoft: 'Ubisoft', origin: 'EA', prime: 'Prime Gaming' }
+const shop = (g: FreeGame) => SHOPS[(g.game_org || '').toLowerCase()] || g.game_org || ''
+const short = (s: string | undefined, max: number) => !s ? '' : s.length <= max ? s : s.slice(0, s.lastIndexOf(' ', max)) + '...'
+const safe = (url?: string) => /^https?:\/\//i.test(url || '') ? url : undefined
 
-  useEffect(() => {
-    fetchFreeGames()
-      .then((data) => {
-        if (!data?.ok) {
-          setError(data?.error || 'Unable to fetch data from API')
-          setGames([])
-          return
-        }
-        setGames(data.games || [])
-      })
-      .catch(() => {
-        setError('Unable to fetch data from API')
-        setGames([])
-      })
-  }, [])
+// The API sends "Was $27.99"
+function Price({ game }: { game: FreeGame }) {
+  const was = (game.game_price || '').match(/^was\s+(.+)$/i)
+  return was ? <s>{was[1]}</s> : <>{game.game_price}</>
+}
 
-  if (games === null) {
-    return <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
-  }
-
-  if (error) {
-    return (
-      <>
-        <Header />
-        <div className="sp-alert sp-alert-warning">
-          <strong>Notice:</strong> {error}
-        </div>
-      </>
-    )
-  }
-
-  if (games.length === 0) {
-    return (
-      <>
-        <Header />
-        <div className="sp-empty">
-          <i className="fa-solid fa-gamepad" />
-          <h3>No Games Found</h3>
-          <p>No recent free games were found.</p>
-        </div>
-      </>
-    )
-  }
-
-  const latest = games[0]
-
+export function GameCard({ game }: { game: FreeGame }) {
   return (
-    <>
-      <Header />
-      <div className="ms-game-featured">
-        {latest.game_thumbnail && (
-          <img className="ms-game-featured-img" src={latest.game_thumbnail} alt={latest.game_title} />
-        )}
-        <div className="ms-game-featured-body">
-          <div className="ms-game-featured-badge">Latest Free Game</div>
-          <div className="ms-game-featured-title">{latest.game_title}</div>
-          <div className="ms-game-featured-meta">
-            <strong>{latest.game_org}</strong> &middot; {latest.game_price} &middot; Received: {formatGameDate(latest.received_at)}
-          </div>
-          <div className="ms-game-featured-desc">{(latest.game_description || '').slice(0, 400)}</div>
-          <div className="ms-game-featured-actions">
-            {latest.game_url && (
-              <a href={latest.game_url} target="_blank" rel="noopener" className="sp-btn sp-btn-primary">
-                <i className="fa-solid fa-arrow-up-right-from-square" /> Claim / View
-              </a>
-            )}
-            <a href="#all-games" className="sp-btn sp-btn-secondary">View All Recent Games</a>
-          </div>
-        </div>
+    <article className="m-card m-game">
+      {game.game_thumbnail && <img src={game.game_thumbnail} alt="" loading="lazy" />}
+      <div>
+        <h3>{game.game_title}</h3>
+        <p>{short(game.game_description, 110)}</p>
+        <footer><span>{shop(game)} <Price game={game} /></span>{safe(game.game_url) && <a href={safe(game.game_url)} target="_blank" rel="noopener noreferrer">Get it free</a>}</footer>
       </div>
-      <div id="all-games" className="ms-games-grid">
-        {games.map((game) => (
-          <div className="ms-game-card" key={game.game_title + (game.received_at || '')}>
-            {game.game_thumbnail && (
-              <div className="ms-game-card-img">
-                <img src={game.game_thumbnail} alt={game.game_title} />
-              </div>
-            )}
-            <div className="ms-game-card-body">
-              <div className="ms-game-card-title">{game.game_title}</div>
-              <div className="ms-game-card-meta"><strong>{game.game_org}</strong> &middot; {game.game_price}</div>
-              <div className="ms-game-card-desc">{(game.game_description || '').slice(0, 300)}</div>
-            </div>
-            <div className="ms-game-card-footer">
-              {game.game_url ? (
-                <a href={game.game_url} target="_blank" rel="noopener" className="sp-btn sp-btn-primary sp-btn-sm">Claim / View</a>
-              ) : (
-                <span className="sp-badge">No Link</span>
-              )}
-              <span className="ms-game-card-date">Received: {formatGameDate(game.received_at)}</span>
-            </div>
-          </div>
-        ))}
-      </div>
-    </>
+    </article>
   )
 }
 
-function Header() {
+export default function FreeGamesPage() {
+  const [games, setGames] = useState<FreeGame[] | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    document.title = 'Free games - BotOfTheSpecter Members'
+    fetchFreeGames().then((r) => { if (!r.ok) throw new Error(); setGames(r.games || []) }).catch(() => setFailed(true))
+  }, [])
+
+  const newest = games?.[0]
   return (
-    <div className="sp-page-header">
-      <div>
-        <h1>FreeStuff — System Announcements</h1>
-        <p>System-wide FreeStuff announcements used by the Discord and Twitch bots.</p>
-      </div>
+    <div className="m-wrap">
+      <div className="m-page-head"><h1>Free games</h1><p>Games you can claim and keep. The bot posts the newest one in chat too.</p></div>
+      {failed ? <Empty icon="fa-triangle-exclamation" title="The games did not load" back={false}>Refresh the page to try again.</Empty>
+        : !games ? <Loading />
+          : !newest ? <Empty icon="fa-gamepad" title="No free games right now" back={false}>New ones show up here as soon as they are announced.</Empty>
+            : <>
+              <article className="m-card m-newest">
+                {newest.game_thumbnail && <img src={newest.game_thumbnail} alt="" />}
+                <div>
+                  <p className="m-newest-tag">Newest free game</p>
+                  <h2>{newest.game_title}</h2>
+                  <p className="m-muted">{short(newest.game_description, 320)}</p>
+                  <p><strong>Free on {shop(newest)}</strong> <span className="m-muted"><Price game={newest} /></span></p>
+                  <div className="m-newest-end">
+                    {safe(newest.game_url) && <a className="m-btn" href={safe(newest.game_url)} target="_blank" rel="noopener noreferrer"><i className="fa-solid fa-arrow-up-right-from-square" aria-hidden="true" /> Get it free</a>}
+                    <span className="m-muted">Posted {formatGameDate(newest.received_at)}</span>
+                  </div>
+                </div>
+              </article>
+              <div className="m-games">{games.slice(1).map((g) => <GameCard key={g.game_title + g.received_at} game={g} />)}</div>
+            </>}
     </div>
   )
 }

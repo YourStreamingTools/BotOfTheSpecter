@@ -69,7 +69,6 @@ export type ChannelData = {
   status: ChannelStatus
   display_name: string
   profile_image: string | null
-  viewer_display_name: string
   memorial?: MemorialData
   commands?: ChannelCommand[]
   builtin_commands?: BuiltinCommand[]
@@ -126,6 +125,7 @@ export type StoreData = {
   display_name: string
   profile_image: string | null
   csrf: string
+  logged_in: boolean
   store_ready?: boolean
   point_name?: string
   balance?: number
@@ -141,33 +141,27 @@ export type SuggestItem = {
   avatar: string
 }
 
-async function parse(res: Response) {
-  if (res.status === 401) {
-    const returnTo = window.location.pathname + window.location.search + window.location.hash
-    window.location.href = '/login.php?return_to=' + encodeURIComponent(returnTo)
-    return new Promise(() => undefined)
-  }
-  return res.json()
-}
+// Signing in is optional. It brings people back to the page they were on.
+export const loginUrl = () => '/login.php?return_to=' + encodeURIComponent(window.location.pathname)
 
 export async function fetchSession(): Promise<MembersSession> {
   const res = await fetch('/api/session.php', { credentials: 'same-origin' })
-  return parse(res)
+  return res.json()
 }
 
 export async function fetchChannel(user: string): Promise<ChannelData> {
   const res = await fetch('/api/channel.php?user=' + encodeURIComponent(user), { credentials: 'same-origin' })
-  return parse(res)
+  return res.json()
 }
 
 export async function fetchFreeGames(): Promise<{ ok: boolean; games: FreeGame[]; count: number; error?: string }> {
   const res = await fetch('/api/freegames.php', { credentials: 'same-origin' })
-  return parse(res)
+  return res.json()
 }
 
 export async function fetchStore(channel: string): Promise<StoreData> {
   const res = await fetch('/api/store.php?user=' + encodeURIComponent(channel), { credentials: 'same-origin' })
-  return parse(res)
+  return res.json()
 }
 
 export async function buyStoreItem(channel: string, itemId: number, csrf: string) {
@@ -185,11 +179,6 @@ export async function buyStoreItem(channel: string, itemId: number, csrf: string
 
 export async function fetchSuggestions(q: string): Promise<SuggestItem[]> {
   const res = await fetch('/autocomplete.php?q=' + encodeURIComponent(q), { credentials: 'same-origin' })
-  if (res.status === 401) {
-    const returnTo = window.location.pathname + window.location.search
-    window.location.href = '/login.php?return_to=' + encodeURIComponent(returnTo)
-    return []
-  }
   const data = await res.json()
   return Array.isArray(data) ? data : []
 }

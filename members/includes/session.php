@@ -1,10 +1,14 @@
 <?php
 // Shared session helpers for the members portal JSON APIs.
+require_once '/var/www/config/database.php';
 
 if (!function_exists('members_session_start')) {
     function members_session_start(): void
     {
-        require_once '/var/www/lib/session_bootstrap.php';
+        // Visitors who never signed in have no session to load, and get none made for them
+        if (!empty($_COOKIE['bots_session'])) {
+            require_once '/var/www/lib/session_bootstrap.php';
+        }
     }
 }
 
@@ -26,21 +30,6 @@ if (!function_exists('members_logged_in')) {
     }
 }
 
-if (!function_exists('members_require_login_json')) {
-    function members_require_login_json(): void
-    {
-        members_session_start();
-        if (!members_logged_in()) {
-            json_out([
-                'ok' => false,
-                'session_expired' => true,
-                'redirect' => '/login.php',
-                'error' => 'Please sign in to continue.',
-            ], 401);
-        }
-    }
-}
-
 if (!function_exists('members_sanitize_channel')) {
     function members_sanitize_channel($input): ?string
     {
@@ -52,7 +41,6 @@ if (!function_exists('members_sanitize_channel')) {
 if (!function_exists('members_website_db')) {
     function members_website_db(): mysqli
     {
-        require_once '/var/www/config/database.php';
         global $db_servername, $db_username, $db_password;
         $conn = new mysqli($db_servername, $db_username, $db_password, 'website');
         if ($conn->connect_error) {
@@ -66,7 +54,6 @@ if (!function_exists('members_website_db')) {
 if (!function_exists('members_user_db')) {
     function members_user_db(string $channel): ?mysqli
     {
-        require_once '/var/www/config/database.php';
         global $db_servername, $db_username, $db_password;
         $conn = new mysqli($db_servername, $db_username, $db_password, $channel);
         if ($conn->connect_error) {
@@ -77,12 +64,19 @@ if (!function_exists('members_user_db')) {
     }
 }
 
-if (!function_exists('members_db_exists')) {
-    function members_db_exists(mysqli $conn, string $channel): bool
+// A channel is an account with its own database. The site's own databases are not channels.
+if (!function_exists('members_channel_exists')) {
+    function members_channel_exists(mysqli $conn, string $channel): bool
     {
-        $escaped = $conn->real_escape_string($channel);
-        $result = $conn->query("SHOW DATABASES LIKE '" . $escaped . "'");
-        return $result && $result->num_rows > 0;
+        $stmt = $conn->prepare('SELECT 1 FROM users u JOIN information_schema.SCHEMATA s ON s.SCHEMA_NAME = u.username WHERE u.username = ? LIMIT 1');
+        if (!$stmt) {
+            return false;
+        }
+        $stmt->bind_param('s', $channel);
+        $stmt->execute();
+        $found = $stmt->get_result()->num_rows > 0;
+        $stmt->close();
+        return $found;
     }
 }
 
@@ -95,10 +89,23 @@ if (!function_exists('members_table_exists')) {
     }
 }
 
+// The site's own Twitch token, so names can be looked up for people who are not signed in
+if (!function_exists('members_twitch_app')) {
+    function members_twitch_app(): array
+    {
+        require '/var/www/config/twitch.php';
+        $conn = members_website_db();
+        if (function_exists('botofthespecter_twitch_apply_db_override')) {
+            botofthespecter_twitch_apply_db_override($conn, $clientID, $clientSecret, $oauth);
+        }
+        $conn->close();
+        return [(string) ($clientID ?? ''), preg_replace('/^oauth:/i', '', (string) ($oauth ?? ''))];
+    }
+}
+
 if (!function_exists('members_store_csrf')) {
     function members_store_csrf(): string
     {
-        members_session_start();
         if (empty($_SESSION['store_csrf'])) {
             $_SESSION['store_csrf'] = bin2hex(random_bytes(16));
         }
@@ -128,9 +135,7 @@ if (!function_exists('members_resolve_twitch_usernames')) {
         if ($userIds === []) {
             return [];
         }
-        require_once '/var/www/config/twitch.php';
-        global $clientID;
-        $accessToken = (string) ($_SESSION['access_token'] ?? '');
+        [$clientID, $accessToken] = members_twitch_app();
         if ($accessToken === '' || empty($clientID)) {
             return [];
         }

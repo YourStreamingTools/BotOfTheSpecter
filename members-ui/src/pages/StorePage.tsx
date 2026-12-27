@@ -1,214 +1,98 @@
-import { useEffect, useState } from 'react'
-import { buyStoreItem, fetchStore, type StoreData, type StoreItem } from '../api'
-import { STORE_TYPE_ICONS, STORE_TYPE_LABELS } from '../format'
+import { useEffect, useRef, useState } from 'react'
+import { buyStoreItem, fetchStore, loginUrl, type StoreData, type StoreItem } from '../api'
+import { formatDateTime, STORE_TYPE_ICONS, STORE_TYPE_LABELS } from '../format'
+import { Avatar, Empty, Loading } from '../ui'
 
 export default function StorePage({ channel }: { channel: string }) {
   const [data, setData] = useState<StoreData | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null)
-  const [balance, setBalance] = useState(0)
-  const [buying, setBuying] = useState<number | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [note, setNote] = useState<{ text: string; ok: boolean } | null>(null)
+  const [picked, setPicked] = useState<StoreItem | null>(null)
+  const [buying, setBuying] = useState(false)
+  const dialog = useRef<HTMLDialogElement>(null)
 
+  const load = () => fetchStore(channel).then(setData)
+  useEffect(() => { load().catch(() => setFailed(true)) }, [channel])
+  useEffect(() => { if (data?.display_name) document.title = `${data.display_name} point store - BotOfTheSpecter Members` }, [data])
   useEffect(() => {
-    setData(null)
-    setError(null)
-    fetchStore(channel)
-      .then((d) => {
-        setData(d)
-        setBalance(d.balance || 0)
-      })
-      .catch(() => setError('Unable to load this store.'))
-  }, [channel])
-
-  useEffect(() => {
-    if (!toast) return
-    const t = window.setTimeout(() => setToast(null), 5000)
+    if (!note) return
+    const t = window.setTimeout(() => setNote(null), 6000)
     return () => window.clearTimeout(t)
-  }, [toast])
+  }, [note])
+  useEffect(() => { if (picked) dialog.current?.showModal(); else dialog.current?.close() }, [picked])
 
-  if (error) {
-    return (
-      <div className="sp-empty">
-        <i className="fa-solid fa-triangle-exclamation" />
-        <h3>Unable to load</h3>
-        <p>{error}</p>
-        <a href="/" className="sp-btn sp-btn-secondary"><i className="fa-solid fa-arrow-left" /> Search channels</a>
-      </div>
-    )
-  }
+  if (failed) return <div className="m-wrap"><Empty icon="fa-triangle-exclamation" title="This store did not load">Refresh the page to try again.</Empty></div>
+  if (!data) return <div className="m-wrap"><Loading /></div>
+  if (data.status === 'not_found' || data.status === 'invalid') return <div className="m-wrap"><Empty icon="fa-magnifying-glass" title="Channel not found">We couldn&rsquo;t find <strong>{channel}</strong> on BotOfTheSpecter. Check the spelling, or it may not have signed up yet.</Empty></div>
+  if (data.status === 'unavailable') return <div className="m-wrap"><Empty icon="fa-store-slash" title="Store unavailable">This channel&rsquo;s store cannot be viewed.</Empty></div>
 
-  if (!data) {
-    return <p style={{ color: 'var(--text-secondary)' }}>Loading…</p>
-  }
-
-  if (data.status === 'not_found' || data.status === 'invalid') {
-    return (
-      <div className="sp-empty">
-        <i className="fa-solid fa-circle-question" />
-        <h3>Channel not found</h3>
-        <p>We couldn&rsquo;t find <strong>{channel}</strong> on BotOfTheSpecter.</p>
-        <a href="/" className="sp-btn sp-btn-secondary"><i className="fa-solid fa-arrow-left" /> Back to Search</a>
-      </div>
-    )
-  }
-
-  if (data.status === 'unavailable') {
-    return (
-      <div className="sp-empty">
-        <i className="fa-solid fa-store-slash" />
-        <h3>Store unavailable</h3>
-        <p>This channel&rsquo;s store cannot be viewed.</p>
-        <a href="/" className="sp-btn sp-btn-secondary"><i className="fa-solid fa-arrow-left" /> Back to Search</a>
-      </div>
-    )
-  }
-
-  const pointName = data.point_name || 'Points'
-  const settings = data.settings || { enabled: 0, paused: 0, stream_online_only: 0 }
+  const points = data.point_name || 'Points'
+  const balance = data.balance || 0
   const items = data.items || []
-  const storeOpen = !!data.store_ready && !!settings.enabled && !settings.paused
-  const liveOnlyBlocked = storeOpen && !!settings.stream_online_only && !data.stream_online
-  const buyEnabled = storeOpen && !liveOnlyBlocked
+  const waiting = !!data.settings?.stream_online_only && !data.stream_online
+  const closed = !data.store_ready ? ['fa-store', 'No store yet', 'This channel has not set up a point store.']
+    : !data.settings?.enabled ? ['fa-store-slash', 'The store is closed', 'The streamer has not turned their point store on.']
+      : data.settings.paused ? ['fa-pause', 'The store is paused', 'Buying is paused for now. Check back soon.']
+        : !items.length ? ['fa-box-open', 'Nothing for sale yet', 'The streamer has not added any items.'] : null
 
-  async function onBuy(item: StoreItem) {
-    if (!buyEnabled || buying !== null) return
-    if (!window.confirm('Buy "' + item.title + '"?')) return
-    setBuying(item.id)
+  async function buy() {
+    if (!picked || buying) return
+    setBuying(true)
     try {
-      const res = await buyStoreItem(channel, item.id, data!.csrf)
-      if (res && res.success) {
-        setToast({ msg: res.message || 'Purchased!', ok: true })
-        if (typeof res.balance === 'number') setBalance(res.balance)
-      } else {
-        setToast({ msg: (res && res.message) || 'Purchase failed.', ok: false })
-      }
+      const r = await buyStoreItem(channel, picked.id, data!.csrf)
+      setNote({ text: r?.message || (r?.success ? 'Bought.' : 'That did not go through.'), ok: !!r?.success })
+      if (r?.success) await load().catch(() => undefined)
     } catch {
-      setToast({ msg: 'Network error. Try again.', ok: false })
-    } finally {
-      setBuying(null)
+      setNote({ text: 'The store could not be reached. Check your points before trying again.', ok: false })
     }
+    setBuying(false)
+    setPicked(null)
+  }
+
+  function action(item: StoreItem) {
+    if (item.stock !== null && item.stock <= 0) return <span className="m-off">Sold out</span>
+    if (!data!.logged_in) return <a href={loginUrl()} className="m-btn m-btn-quiet">Log in to buy</a>
+    if (waiting) return <span className="m-off">Live only</span>
+    if (balance < item.cost) return <span className="m-off">{(item.cost - balance).toLocaleString()} short</span>
+    return <button type="button" className="m-btn" onClick={() => setPicked(item)}>Buy<span className="m-sr"> {item.title}</span></button>
   }
 
   return (
-    <>
-      <div className="sp-page-header ms-store-header">
-        <div className="ms-store-channel">
-          {data.profile_image && <img className="ms-store-avatar" src={data.profile_image} alt="" />}
-          <div>
-            <h1>{data.display_name} Store</h1>
-            <p className="ms-store-sub">Spend your {pointName} on streamer-approved rewards.</p>
-          </div>
+    <div className="m-wrap">
+      <a href={'/' + encodeURIComponent(channel)} className="m-back"><i className="fa-solid fa-chevron-left" aria-hidden="true" /> Back to {data.display_name}</a>
+      <section className="m-card m-channel">
+        <Avatar src={data.profile_image} name={data.display_name} size={64} />
+        <div className="m-channel-name"><h1>{data.display_name} point store</h1><p>Spend the {points} you earn by watching and chatting.</p></div>
+        {data.logged_in ? <div className="m-balance"><strong>{balance.toLocaleString()}</strong><span>Your {points}</span></div>
+          : !closed && <a href={loginUrl()} className="m-btn">Log in to buy</a>}
+      </section>
+      <div className="m-live" aria-live="polite">{note && <p className={'m-note ' + (note.ok ? 'ok' : 'bad')}>{note.text}</p>}</div>
+      {closed ? <Empty icon={closed[0]} title={closed[1]} back={false}>{closed[2]}</Empty> : <>
+        {waiting && <p className="m-note warn">You can only buy while the stream is live.</p>}
+        <div className="m-items">
+          {items.map((item) => (
+            <article key={item.id} className="m-card m-item">
+              <div className="m-item-top"><i className={'fa-solid ' + (STORE_TYPE_ICONS[item.item_type] || 'fa-gift')} aria-hidden="true" />{item.stock !== null && item.stock > 0 && <span>{item.stock} left</span>}</div>
+              <h2>{item.title}</h2>
+              <p>{item.description || STORE_TYPE_LABELS[item.item_type] || ''}</p>
+              <footer><strong>{item.cost.toLocaleString()} <span>{points}</span></strong>{action(item)}</footer>
+            </article>
+          ))}
         </div>
-        <div className="ms-store-balance-card" id="store-balance-card">
-          <div className="ms-store-balance-label">Your balance</div>
-          <div className="ms-store-balance-value">
-            <span id="store-balance">{balance}</span>
-            <span className="ms-store-balance-unit">{pointName}</span>
-          </div>
-        </div>
-      </div>
-
-      {toast && (
-        <div className={'sp-alert ' + (toast.ok ? 'sp-alert-success' : 'sp-alert-danger')} style={{ marginBottom: '1rem' }}>
-          {toast.msg}
-        </div>
+      </>}
+      {!!data.recent?.length && (
+        <section className="m-card m-panel">
+          <h2>Your recent purchases</h2>
+          <ul className="m-list">{data.recent.map((r, i) => <li key={i} className="m-bought"><strong>{r.item_title}</strong><span>{Number(r.cost).toLocaleString()} {points}</span><time>{formatDateTime(r.created_at)}</time></li>)}</ul>
+        </section>
       )}
-
-      {!data.store_ready ? (
-        <div className="sp-empty">
-          <i className="fa-solid fa-store" />
-          <h3>Store not set up</h3>
-          <p>This channel hasn&rsquo;t configured a Point Store yet.</p>
-        </div>
-      ) : !settings.enabled ? (
-        <div className="sp-empty">
-          <i className="fa-solid fa-store-slash" />
-          <h3>Store closed</h3>
-          <p>The streamer has not enabled their Point Store.</p>
-        </div>
-      ) : settings.paused ? (
-        <div className="sp-empty">
-          <i className="fa-solid fa-pause" />
-          <h3>Store paused</h3>
-          <p>Purchases are temporarily paused. Check back soon.</p>
-        </div>
-      ) : (
-        <>
-          {liveOnlyBlocked && (
-            <div className="sp-alert sp-alert-warning" style={{ marginBottom: '1rem' }}>
-              <i className="fa-solid fa-broadcast-tower" /> This store only accepts purchases while the stream is live.
-            </div>
-          )}
-          {items.length === 0 ? (
-            <div className="sp-empty">
-              <i className="fa-solid fa-box-open" />
-              <h3>{liveOnlyBlocked ? 'No items' : 'No items yet'}</h3>
-              <p>{liveOnlyBlocked ? 'No store items are listed yet.' : 'The streamer hasn\'t added any store items.'}</p>
-            </div>
-          ) : (
-            <div className={'ms-store-grid' + (liveOnlyBlocked ? ' ms-store-grid--disabled' : '')}>
-              {items.map((item) => {
-                const canAfford = balance >= item.cost
-                const outOfStock = item.stock !== null && item.stock <= 0
-                const canBuy = canAfford && !outOfStock && buyEnabled
-                return (
-                  <div
-                    key={item.id}
-                    className={'ms-store-card' + (canBuy || liveOnlyBlocked ? '' : ' is-locked')}
-                    data-item-id={item.id}
-                    data-cost={item.cost}
-                  >
-                    <div className="ms-store-card-icon">
-                      <i className={'fa-solid ' + (STORE_TYPE_ICONS[item.item_type] || 'fa-gift')} />
-                    </div>
-                    <div className="ms-store-card-body">
-                      <div className="ms-store-card-type">{STORE_TYPE_LABELS[item.item_type] || item.item_type}</div>
-                      <h3 className="ms-store-card-title">{item.title}</h3>
-                      {item.description && <p className="ms-store-card-desc">{item.description}</p>}
-                      <div className="ms-store-card-cost">{item.cost} {pointName}</div>
-                      {!liveOnlyBlocked && outOfStock && <span className="sp-badge sp-badge-closed">Out of stock</span>}
-                      {!liveOnlyBlocked && !outOfStock && !canAfford && (
-                        <span className="sp-badge sp-badge-closed">Need more {pointName}</span>
-                      )}
-                    </div>
-                    {!liveOnlyBlocked && (
-                      <div className="ms-store-card-actions">
-                        <button
-                          type="button"
-                          className="sp-btn sp-btn-primary sp-btn-sm store-buy-btn"
-                          disabled={!canBuy || buying === item.id}
-                          onClick={() => onBuy(item)}
-                        >
-                          <i className="fa-solid fa-cart-shopping" /> Buy
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </>
-      )}
-
-      {data.recent && data.recent.length > 0 && (
-        <div className="sp-card" style={{ marginTop: '1.5rem' }}>
-          <div className="sp-card-header">
-            <span className="sp-card-title"><i className="fa-solid fa-receipt" /> Your recent purchases</span>
-          </div>
-          <div className="sp-card-body">
-            <ul className="ms-store-recent">
-              {data.recent.map((r, i) => (
-                <li key={i}>
-                  <strong>{r.item_title}</strong>
-                  <span>{r.cost} {pointName}</span>
-                  <span className="ms-store-recent-time">{r.created_at}</span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      )}
-    </>
+      <dialog ref={dialog} className="m-card m-dialog" onClose={() => setPicked(null)}>
+        {picked && <>
+          <h2>Buy {picked.title}?</h2>
+          <p>It costs {picked.cost.toLocaleString()} {points}. You will have {(balance - picked.cost).toLocaleString()} left.</p>
+          <div><button type="button" className="m-btn m-btn-quiet" disabled={buying} onClick={() => setPicked(null)}>Cancel</button><button type="button" className="m-btn" disabled={buying} onClick={buy}>{buying ? 'Buying...' : 'Buy'}</button></div>
+        </>}
+      </dialog>
+    </div>
   )
 }

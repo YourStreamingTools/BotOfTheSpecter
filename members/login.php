@@ -18,23 +18,14 @@ if (isset($_GET['logout']) && $_GET['logout'] === 'success') {
 
 require_once '/var/www/lib/session_bootstrap.php';
 
-// Optional return_to from the React client (401 mid-session). Relative paths only.
-if (isset($_GET['return_to']) && is_string($_GET['return_to'])) {
-    $rt = $_GET['return_to'];
-    if ($rt !== '' && str_starts_with($rt, '/') && !str_starts_with($rt, '//')) {
-        $_SESSION['redirect_url'] = $rt;
-    }
-}
+require_once __DIR__ . '/includes/routes.php';
+
+// The page to go back to travels in this address, never in the session: that is shared with the other sites
+$returnTo = members_safe_return($_GET['return_to'] ?? '/');
 
 // If the user is already logged in, redirect them to the original page or dashboard
 if (isset($_SESSION['access_token'])) {
-    if (isset($_SESSION['redirect_url'])) {
-        $redirectUrl = filter_var($_SESSION['redirect_url'], FILTER_SANITIZE_URL);
-        unset($_SESSION['redirect_url']);
-        header("Location: $redirectUrl");
-    } else {
-        header('Location: ../');
-    }
+    header('Location: ' . $returnTo);
     exit;
 }
 
@@ -91,13 +82,7 @@ if (!empty($_GET['handoff'])) {
                     // handoff. Skip the bootstrap's immediate revalidate.
                     $_SESSION['last_validated_at'] = time();
                     $_SESSION['twitch_expires_at'] = time() + 14400;
-                    if (isset($_SESSION['redirect_url'])) {
-                        $redirectUrl = filter_var($_SESSION['redirect_url'], FILTER_SANITIZE_URL);
-                        unset($_SESSION['redirect_url']);
-                        header("Location: $redirectUrl");
-                    } else {
-                        header('Location: ../');
-                    }
+                    header('Location: ' . $returnTo);
                     exit;
                 }
                 $stmt->close();
@@ -155,9 +140,7 @@ if ($response && $http === 200) {
             if (!empty($res['success']) && !empty($res['payload'])) $decoded = $res['payload'];
         }
     }
-    if (!$decoded && isset($_GET['auth_data'])) {
-        $decoded = json_decode(base64_decode($_GET['auth_data']), true);
-    }
+    // Sign-in uses the signed copy or the single-use token
 
     if (!is_array($decoded) || empty($decoded['success'])) {
         $info = "Authentication failed or was cancelled.";
@@ -186,13 +169,7 @@ if ($response && $http === 200) {
             $_SESSION['last_validated_at'] = time();
 
             // Redirect to the original page or the dashboard
-            if (isset($_SESSION['redirect_url'])) {
-                $redirectUrl = filter_var($_SESSION['redirect_url'], FILTER_SANITIZE_URL);
-                unset($_SESSION['redirect_url']);
-                header("Location: $redirectUrl");
-            } else {
-                header('Location: ../');
-            }
+            header('Location: ' . $returnTo);
             exit;
         } else {
             $info = "Failed to parse authentication data from StreamersConnect.";
@@ -294,13 +271,7 @@ $userInfo = json_decode($userInfoResponse, true);
         $_SESSION['display_name'] = $twitchDisplayName;
 
         // Redirect to the original page or the dashboard
-        if (isset($_SESSION['redirect_url'])) {
-            $redirectUrl = filter_var($_SESSION['redirect_url'], FILTER_SANITIZE_URL);
-            unset($_SESSION['redirect_url']);
-            header("Location: $redirectUrl");
-        } else {
-            header('Location: ../');
-        }
+        header('Location: ' . $returnTo);
         exit;
     }
 }
@@ -308,7 +279,7 @@ $userInfo = json_decode($userInfoResponse, true);
 // Build SSO and Twitch URLs for the login buttons rendered below.
 $scheme    = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https' : 'http';
 $host      = $_SERVER['HTTP_HOST'] ?? 'members.botofthespecter.com';
-$selfUrl   = $scheme . '://' . $host . ($_SERVER['REQUEST_URI'] ?? '/login.php');
+$selfUrl   = $scheme . '://' . $host . '/login.php?return_to=' . rawurlencode($returnTo);
 $ssoUrl    = 'https://botofthespecter.com/sso.php?target=members&return=' . urlencode($selfUrl);
 $twitchUrl = 'https://streamersconnect.com/?' . http_build_query([
     'service'    => 'twitch',

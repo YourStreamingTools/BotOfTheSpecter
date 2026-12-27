@@ -1,22 +1,21 @@
 <?php
-require_once '/var/www/lib/session_bootstrap.php';
+require_once __DIR__ . '/includes/routes.php';
 
-// POST /{channel}/store stays on store.php (checkout). GET is the React shell.
-$_storePath = trim((string) parse_url($_SERVER['REQUEST_URI'] ?? '', PHP_URL_PATH), '/');
-$_storeParts = $_storePath === '' ? [] : explode('/', $_storePath);
-if (count($_storeParts) >= 2 && strtolower($_storeParts[1]) === 'store') {
-    $_GET['user'] = $_storeParts[0];
-    if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET')) === 'POST') {
-        require __DIR__ . '/store.php';
-        exit();
-    }
+$path = (string) parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
+
+// Browsers and extensions ask for files such as /robots.txt by themselves. They are not pages.
+if (!members_is_page($path)) {
+    http_response_code(404);
+    header('Content-Type: text/plain; charset=utf-8');
+    echo "Not found.\n";
+    exit;
 }
-unset($_storePath, $_storeParts);
 
-if (!isset($_SESSION['access_token'])) {
-    $_SESSION['redirect_url'] = $_SERVER['REQUEST_URI'];
-    header('Location: https://members.botofthespecter.com/login.php');
-    exit();
+// POST /{channel}/store is a purchase. Every GET is the React shell, signed in or not.
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && preg_match('#^/([A-Za-z0-9_]{1,64})/store/?$#i', $path, $m)) {
+    $_GET['user'] = $m[1];
+    require __DIR__ . '/store.php';
+    exit;
 }
 
 require __DIR__ . '/includes/spa.php';

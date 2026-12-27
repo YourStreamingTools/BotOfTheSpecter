@@ -70,21 +70,15 @@ export function formatGameDate(datetime: string | undefined): string {
   })
 }
 
-export const PERMISSION_LABELS: Record<string, [string, string]> = {
-  everyone: ['Everyone', '#2ecc71'],
-  vip: ['VIPs', '#a855f7'],
-  'all-subs': ['All Subscribers', '#ffd700'],
-  't1-sub': ['Tier 1 Subscriber', '#c0c0c0'],
-  't2-sub': ['Tier 2 Subscriber', '#cd7f32'],
-  't3-sub': ['Tier 3 Subscriber', '#ffd700'],
-  mod: ['Mods', '#f5a623'],
-  broadcaster: ['Broadcaster', '#e74c3c'],
-}
-
-export function cooldownColor(seconds: number): string {
-  if (seconds <= 15) return '#2ecc71'
-  if (seconds <= 60) return '#f5a623'
-  return '#e74c3c'
+// Everyone is left out: a command only gets a label when it is limited
+export const PERMISSION_LABELS: Record<string, string> = {
+  vip: 'VIPs',
+  'all-subs': 'All subscribers',
+  't1-sub': 'Tier 1 subscribers',
+  't2-sub': 'Tier 2 subscribers',
+  't3-sub': 'Tier 3 subscribers',
+  mod: 'Mods',
+  broadcaster: 'Streamer only',
 }
 
 export const STORE_TYPE_ICONS: Record<string, string> = {

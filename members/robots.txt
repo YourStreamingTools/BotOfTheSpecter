@@ -1,0 +1,6 @@
+# Channel pages list viewer names, so they stay out of search results.
+User-agent: *
+Allow: /$
+Allow: /freegames.php
+Allow: /app/
+Disallow: /
