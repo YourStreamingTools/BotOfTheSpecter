@@ -70,6 +70,7 @@
 		"deathremove": 	"Subtracts from the in-game death count to correct mistakes. Defaults to -1 if no amount is given.",
 		"shoutout": 	"Sends a shoutout message in chat for a mentioned user, including their last played game.",
 		"marker": 		"Places a named marker in the VOD at the current timestamp, useful for finding highlights later.",
+		"report": 		"Sends a bug report to the BotOfTheSpecter team. Describe the problem in as few or as many words as you like.",
 		"checkupdate": 	"Checks whether a newer version of BotOfTheSpecter is available.",
 		"startlotto": 	"Generates the winning lottery numbers to begin a lotto round.",
 		"drawlotto": 	"Draws and announces lotto winners based on how closely their numbers match the winning set. Awards points by division.",

@@ -8601,6 +8601,40 @@ class TwitchBot(commands.AutoBot):
             if connection:
                 await connection.release()
 
+    @commands.command(name='report')
+    async def report_command(self, ctx: commands.Context, *, description: str = None):
+        connection = None
+        try:
+            connection = await CH.mysql_handler.get_connection()
+            async with connection.cursor(DictCursor) as cursor:
+                settings = await load_builtin_command_settings(cursor, 'report')
+            if settings["status"] == 'Disabled' and not is_bot_owner(ctx.author, "disabled command"):
+                return
+            # Mods and the channel owner only, whatever a looser saved permission says
+            permission = 'broadcaster' if settings["permission"] == 'broadcaster' else 'mod'
+            if not await command_permissions(permission, ctx.author):
+                await send_chat_message("You do not have the required permissions to use this command.")
+                return
+            cooldown_bucket = settings["cooldown_bucket"]
+            bucket_key = await resolve_cooldown_bucket_key(cooldown_bucket, ctx.author)
+            if not await check_cooldown('report', bucket_key, cooldown_bucket, settings["cooldown_rate"], settings["cooldown_time"]):
+                return
+            # Some chat apps add an invisible character to repeated messages
+            report = (description or "").replace("\U000e0000", "").strip()
+            if not report:
+                await send_chat_message(f"@{ctx.author.name}, tell us what went wrong, for example: !report lurk command not working")
+                return
+            # Record usage right away so overlapping uses can't both pass the cooldown
+            add_usage('report', bucket_key, cooldown_bucket)
+            report_id = await save_bug_report(ctx.author, report)
+            await send_chat_message(f"Thanks @{ctx.author.name}, your report has been sent to the BotOfTheSpecter team. Report #{report_id}.")
+        except Exception as e:
+            CH.bot_logger.error(f"Error in report_command: {e}")
+            await send_chat_message("Sorry, your report could not be sent. Please try again soon.")
+        finally:
+            if connection:
+                await connection.release()
+
     @commands.command(name='marker')
     async def marker_command(self, ctx: commands.Context, *, description: str = None):
         global bot_owner
@@ -19558,6 +19592,19 @@ async def load_media_settings():
     except Exception as e:
         CH.bot_logger.error(f"Failed to load media settings: {e}")
 
+# Save a !report from chat to the list on the admin Feedback page
+async def save_bug_report(author, report):
+    async with await CH.mysql_handler.get_connection(db_name="website") as connection:
+        async with connection.cursor(DictCursor) as cursor:
+            await cursor.execute(
+                "INSERT INTO feedback (twitch_user_id, display_name, channel, message, is_bug_report, bug_category) VALUES (%s, %s, %s, %s, 1, 'chat')",
+                (str(author.id), getattr(author, "display_name", None) or author.name, CH.CHANNEL_NAME, report),
+            )
+            report_id = cursor.lastrowid
+        await connection.commit()
+    CH.bot_logger.info(f"Bug report #{report_id} sent by {author.name}")
+    return report_id
+
 # Function to create the command in the database if it doesn't exist
 async def builtin_commands_creation():
     all_commands = list(CH.mod_commands) + list(CH.builtin_commands)
@@ -23731,12 +23778,13 @@ def init_channel_state(CH, HOST_CONFIG):
         "joinraffle", "leaveraffle",
         "mybirthday", "updatebirthday", "addbirthday",
         "note", "notes",
+        "report",
     }
     CH.mod_commands = {
         "addcommand", "removecommand", "disablecommand", "enablecommand", "editcommand", "removetypos", "addpoints", "removepoints", "permit", "removequote", "quoteadd",
         "settitle", "setgame", "edittypos", "deathadd", "deathremove", "shoutout", "marker", "checkupdate", "startlotto", "drawlotto",
         "skipsong", "wsstatus", "dbstatus", "obs", "createraffle", "startraffle", "stopraffle", "drawraffle", "forceoffline", "forceonline", "craft", "removesong",
-        "puzzledone", "warn", "addbirthday", "permitsong", "srreset"
+        "puzzledone", "warn", "addbirthday", "permitsong", "srreset", "report"
     }
     CH.builtin_aliases = {
         "cmds", "back", "so", "typocount", "edittypo", "removetypo", "death+", "death-", "mysub", "sr", "lurkleader", "skip",

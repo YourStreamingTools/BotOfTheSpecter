@@ -750,6 +750,11 @@
 			"description": "Places a named marker in the VOD at the current timestamp, useful for finding highlights later.",
 			"syntax": "!marker Epic moment right here!"
 		},
+		"report": {
+			"description": "Sends a bug report to the BotOfTheSpecter team. Describe the problem in as few or as many words as you like.",
+			"force_level": "mod",
+			"syntax": "!report lurk command not working"
+		},
 		"checkupdate": {
 			"description": "Checks whether a newer version of BotOfTheSpecter is available.",
 			"force_level": "mod",

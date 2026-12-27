@@ -12,7 +12,7 @@ ob_start();
 
 // Fetch feedback from database
 $feedback = [];
-$stmt = $conn->prepare("SELECT id, twitch_user_id, display_name, message, is_bug_report, bug_category, severity, steps_to_reproduce, expected_behavior, actual_behavior, browser_info, error_message, created_at FROM feedback ORDER BY created_at DESC");
+$stmt = $conn->prepare("SELECT id, twitch_user_id, display_name, message, is_bug_report, bug_category, severity, steps_to_reproduce, expected_behavior, actual_behavior, browser_info, error_message, created_at, channel FROM feedback ORDER BY created_at DESC");
 $stmt->execute();
 $result = $stmt->get_result();
 while ($row = $result->fetch_assoc()) {

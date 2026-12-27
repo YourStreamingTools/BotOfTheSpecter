@@ -207,6 +207,7 @@ function badm_keys_demo_seed(string $name): array {
             ['removequote', 'mod', 'default', 1, 15],
             ['removesong', 'mod', 'default', 1, 15],
             ['removetypos', 'mod', 'default', 1, 15],
+            ['report', 'mod', 'user', 1, 15],
             ['rename', 'everyone', 'user', 0, 0],
             ['roadmap', 'everyone', 'default', 1, 15],
             ['roulette', 'everyone', 'user', 1, 15],

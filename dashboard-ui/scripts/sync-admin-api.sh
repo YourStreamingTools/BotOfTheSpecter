@@ -44,6 +44,7 @@ CUT = {
 }
 # Per-page source edits applied after the cut (old, new); each must match once.
 REPL = {
+    'feedback': [('error_message, created_at FROM feedback', 'error_message, created_at, channel FROM feedback')],
     'index': [
         ('if (strlen($message) > 255) {', 'if (mb_strlen($message) > 500) {'),
         ("t('admin_index_msg_too_long', [strlen($message)])", "t('admin_index_msg_too_long', [mb_strlen($message)])"),
