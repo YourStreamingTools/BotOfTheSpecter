@@ -65,6 +65,18 @@ chmod 2750 /var/www/config            # shared secrets - tighter perms
 chmod 2775 /var/www/tts
 chown caddy:caddy /var/log/caddy
 
+# Media dirs are s3fs mounts from /etc/fstab (MegaS4), not rclone. Retire any
+# leftover rclone mount units: they target the same mountpoints, fail with
+# "directory already mounted", and restart-loop. Disable without --now so
+# their ExecStop fusermount does not unmount the working s3fs mounts.
+for unit in /etc/systemd/system/rclone-botofthespecter-*.service; do
+    [[ -e "$unit" ]] || continue
+    echo "==> Retiring leftover $(basename "$unit") (media mounts are s3fs via fstab)..."
+    systemctl disable "$(basename "$unit")" || true
+    rm -f "$unit"
+done
+systemctl daemon-reload || true
+
 echo "==> Writing Caddy env file (placeholder for CF_API_TOKEN)..."
 install -m 640 -o root -g caddy /dev/null /etc/caddy/caddy.env
 cat > /etc/caddy/caddy.env <<'EOF'
