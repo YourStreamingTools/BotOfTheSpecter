@@ -3,10 +3,10 @@ import { renameSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
 
-// Beta dashboard: static SPA served by Caddy from /var/www/beta-dashboard
-// on beta.dashboard.botofthespecter.com (try_files fallback to index.html).
+// Dashboard: static SPA served by Caddy from /var/www/beta-dashboard
+// on dashboard.botofthespecter.com (try_files fallback to index.html).
 // `--mode admin` builds the admin panel entry (admin.html, src/admin/) into
-// ../beta-admin for beta.admin.botofthespecter.com, with its PHP API taken
+// ../beta-admin for admin.botofthespecter.com, with its PHP API taken
 // from public-admin/ instead of public/. Both share src/ components and CSS.
 const ADMIN_OUT = resolve(import.meta.dirname, '../beta-admin')
 

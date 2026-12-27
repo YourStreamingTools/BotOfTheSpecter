@@ -5,7 +5,7 @@ import { Confirm, getJson, LoadErr, Loading, post, ToastBar, useLoad, type Ask, 
 // Port of dashboard/admin/users.php: search, the users table (flags, beta programs,
 // premium tier, dates, every action button with the old permission rules), the
 // details modal with confirm-to-reveal email / API key and Export Data, and
-// Act As, which now opens the beta dashboard (see admin-tails/users.php).
+// Act As, which now opens the dashboard (see admin-tails/users.php).
 type U = { id: number; username: string; twitch_display_name: string; twitch_user_id: string | null; profile_image: string; is_admin: number; super_admin: number; beta_access: number; beta_programs: string; is_deceased: number; is_demo?: number; signup_date: string | null; last_login: string | null; is_restricted: boolean; has_email: boolean; email_domain: string; email_local_len: number; api_key_len: number }
 type Meta = { current_admin_id: number; is_super_admin: boolean; L: Record<string, string>; title: string }
 type R = { success: boolean; msg?: string; db_deleted?: boolean }
@@ -92,7 +92,7 @@ export default function Users() {
             on={() => act(l(rest ? 'js_remove_restriction_title' : 'js_restrict_user_title'), <>{fmt('js_confirm_restrict_html', { action: l(rest ? 'js_action_word_unrestrict' : 'js_action_word_restrict'), name: u.username })}{!rest && restrictNote}</>, l(rest ? 'btn_unrestrict' : 'btn_restrict'), { restrict_action: rest ? 'unrestrict' : 'restrict', user_id: u.id, username: u.username, twitch_user_id: u.twitch_user_id || '' }, l('js_success'), l(rest ? 'js_restriction_removed' : 'js_user_restricted'), 'js_could_not_update_restriction', !rest)} />
           <B t={l(dead ? 'btn_remove_memorial' : 'btn_mark_memorial')} icon="fas fa-dove" cls="btn-ghost adm-memorial-btn" dis={!sa}
             on={() => act(l(dead ? 'js_remove_memorial_title' : 'js_mark_memorial_title'), fmt(dead ? 'js_remove_memorial_html' : 'js_mark_memorial_html', { name: u.username }), l(dead ? 'js_remove_word' : 'js_mark_memorial_confirm'), { deceased_action: dead ? 'unmark_deceased' : 'mark_deceased', user_id: u.id }, l(dead ? 'js_updated' : 'js_preserved'), l(dead ? 'js_memorial_status_removed' : 'js_marked_memorial'), dead ? 'msg_remove_memorial_failed' : 'msg_mark_memorial_failed', dead)} />
-          {u.id !== me ? <a className="btn adm-ib" href={`${API}?act_as_user=${u.id}`} title={`${l('btn_act_as')} (beta dashboard)`} aria-label={`${l('btn_act_as')}: ${u.username}`}><i className="fas fa-user-secret" /></a>
+          {u.id !== me ? <a className="btn adm-ib" href={`${API}?act_as_user=${u.id}`} title={`${l('btn_act_as')}`} aria-label={`${l('btn_act_as')}: ${u.username}`}><i className="fas fa-user-secret" /></a>
             : <button type="button" className="btn adm-ib" disabled title={l('title_already_own_dashboard')} aria-label={l('title_already_own_dashboard')}><i className="fas fa-user-secret" /></button>}
         </div></td>
       </tr>

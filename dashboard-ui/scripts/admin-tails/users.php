@@ -2,7 +2,7 @@
 // GET ?reveal=<id>&field=email|api_key: one value, after the page's confirm (audited).
 // GET ?act_as_user=<id>: Act As in the beta dashboard. Mints a single-use
 // handoff_tokens row (target 'beta-act-as', 5 min, no tokens stored) and sends
-// the browser to beta.dashboard /api/act_as.php, which checks the same admin is
+// the browser to dashboard /api/act_as.php, which checks the same admin is
 // signed in there. GET: the page strings and the current admin flags.
 if (isset($_GET['reveal'])) {
     header('Content-Type: application/json');
@@ -40,7 +40,7 @@ if (isset($_GET['act_as_user'])) {
     if (!$ok) $back('error');
     admin_audit_log('act_as_user_handoff', 'info', ['target_user_id' => $tid, 'target_username' => $target['username'], 'surface' => 'beta-dashboard'], 'user', (string) $target['username']);
     header('Cache-Control: no-store');
-    header('Location: https://beta.dashboard.botofthespecter.com/api/act_as.php?handoff=' . $token);
+    header('Location: https://dashboard.botofthespecter.com/api/act_as.php?handoff=' . $token);
     exit;
 }
 // GET ?watched_limit=<id>: how many other Twitch channels the user may record into

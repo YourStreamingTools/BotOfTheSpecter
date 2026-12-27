@@ -49,7 +49,7 @@ beta_json(200, [
     // Signed in with /login/key as an API key's demo account.
     'is_demo' => $isDemo,
     'dashboard_version' => BETA_DASHBOARD_VERSION,
-    // Admin Act As (started from beta.admin Users): who is being viewed.
+    // Admin Act As (started from admin Users): who is being viewed.
     'acting_as' => !empty($_SESSION['admin_act_as_active']) ? [
         'user_id' => (int) ($_SESSION['admin_act_as_target_user_id'] ?? 0),
         'username' => (string) ($_SESSION['admin_act_as_target_username'] ?? ''),

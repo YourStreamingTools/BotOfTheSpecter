@@ -1,5 +1,5 @@
 <?php
-// Beta admin session: host-only httpOnly cookie on beta.admin, separate from
+// Beta admin session: host-only httpOnly cookie on admin.*, separate from
 // both the live .botofthespecter.com session and the beta dashboard's SPECTER_BETA.
 declare(strict_types=1);
 

@@ -1,5 +1,5 @@
 <?php
-// beta.admin sign-in. Operators only, no Twitch button on this host.
+// admin.* sign-in. Operators only, no Twitch button on this host.
 // Without a token: send the browser to home/sso.php?target=beta-admin, which
 // requires a botofthespecter.com session with users.is_admin = 1 and mints a
 // single-use handoff token bound to this target.

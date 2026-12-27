@@ -55,7 +55,7 @@ export default function AdminApp() {
     return () => { document.removeEventListener('keydown', onKey); document.body.classList.remove('no-scroll') }
   }, [navOpen])
   const choose = (t: ThemeName) => { saveTheme(t); setSaved(t) }
-  const brand = <><img src="https://cdn.botofthespecter.com/logo.png" alt="" /><span>Admin Panel</span><em>beta</em></>
+  const brand = <><img src="https://cdn.botofthespecter.com/logo.png" alt="" /><span>Admin Panel</span></>
 
   if (state.kind === 'loading') return <div className="center"><i className="fa-solid fa-spinner fa-spin" /></div>
   if (state.kind !== 'ok') {
@@ -79,7 +79,7 @@ export default function AdminApp() {
             <div className="card">
               <h2 className="card-h"><i className="fas fa-shield-halved" /> Admins only <span className="pill pill-err">403</span></h2>
               <p>This account does not have admin access.</p>
-              <p><a className="btn btn-ghost btn-block" href="https://beta.dashboard.botofthespecter.com/"><i className="fas fa-home" /> Beta dashboard</a></p>
+              <p><a className="btn btn-ghost btn-block" href="https://dashboard.botofthespecter.com/"><i className="fas fa-home" /> Dashboard</a></p>
             </div>
           )}
           {state.kind === 'error' && (
@@ -114,7 +114,7 @@ export default function AdminApp() {
         <nav>{nav(() => setNavOpen(false))}</nav>
         <div className="side-foot">
           <hr className="nav-div" />
-          <a href="https://beta.dashboard.botofthespecter.com/"><i className="fas fa-home" /> <span>Beta Dashboard</span></a>
+          <a href="https://dashboard.botofthespecter.com/"><i className="fas fa-home" /> <span>Dashboard</span></a>
           <a href="#logout" onClick={async (e) => { e.preventDefault(); await fetch('/api/logout.php', { method: 'POST', credentials: 'same-origin' }); markSignedOut(); setState({ kind: 'signed-out' }) }}>
             <i className="fas fa-sign-out-alt" /> <span>Log Out</span>
           </a>

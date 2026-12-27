@@ -6,9 +6,8 @@ const CONNECT_DIR = '/var/www/cache/connect';
 const CONNECT_LIFE = 900;
 const CONNECT_PREFIX = 'specter-';
 const CONNECT_BASE = 'https://dashboard.botofthespecter.com/';
-// Where the new dashboard lives. Change to dashboard.botofthespecter.com when it moves to the main address.
-const CONNECT_UI_HOST = 'beta.dashboard.botofthespecter.com';
-const CONNECT_HOSTS = ['dashboard.botofthespecter.com', 'beta.dashboard.botofthespecter.com'];
+const CONNECT_UI_HOST = 'dashboard.botofthespecter.com';
+const CONNECT_HOSTS = [CONNECT_UI_HOST];
 const CONNECT_HOME = [
     'youtube' => '/streaming',
     'spotify' => '/media-player',

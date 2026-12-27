@@ -29,6 +29,7 @@ $BOTS_SSO_TARGETS = [
     'members'         => 'https://members.botofthespecter.com/login.php',
     'roadmap'         => 'https://roadmap.botofthespecter.com/login.php',
     'admin'           => 'https://admin.botofthespecter.com/login.php',
+    'beta-admin'      => 'https://admin.botofthespecter.com/api/login.php',
     'rtmp-sydney'     => 'https://syd1.stream.botofthespecter.com/sso/login',
     'rtmp-us-east'    => 'https://use1.stream.botofthespecter.com/sso/login',
     'rtmp-us-west'    => 'https://usw1.stream.botofthespecter.com/sso/login',
@@ -56,8 +57,9 @@ if (empty($_SESSION['access_token']) || empty($_SESSION['twitchUserId'])) {
     exit;
 }
 
-// Admin handoff is operators only. Streamer sessions never mint target=admin.
-if ($target === 'admin') {
+// Admin handoff is operators only. Streamer sessions never mint target=admin
+// or target=beta-admin.
+if ($target === 'admin' || $target === 'beta-admin') {
     $sessionAdmin = (int) ($_SESSION['is_admin'] ?? 0) === 1;
     if (!$sessionAdmin && isset($bots_session_db) && $bots_session_db instanceof mysqli) {
         $tid = (string) ($_SESSION['twitchUserId'] ?? $_SESSION['twitch_user_id'] ?? '');

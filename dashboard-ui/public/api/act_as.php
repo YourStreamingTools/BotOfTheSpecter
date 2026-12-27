@@ -1,6 +1,6 @@
 <?php
-// Admin Act As for the beta dashboard (started from beta.admin Users).
-// beta.admin mints a single-use handoff_tokens row (target 'beta-act-as',
+// Admin Act As for the dashboard (started from admin Users).
+// admin mints a single-use handoff_tokens row (target 'beta-act-as',
 // 5 minutes) holding the admin's Twitch id and the target users.id; this
 // consumes it. The browser must already hold a beta dashboard session for that
 // same admin, and users.is_admin is re-checked. Then the same session keys as

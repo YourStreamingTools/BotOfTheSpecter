@@ -66,7 +66,7 @@ function beta_ws_db(): ?mysqli
     return $db;
 }
 
-// Act As (admin from beta.admin Users, or a moderator from Mod Channels).
+// Act As (admin from admin Users, or a moderator from Mod Channels).
 // While it is active the session's identity keys hold the viewed channel, the
 // same keys dashboard/includes/userdata.php sets on the live dashboard, so every
 // endpoint loads that channel's data. The signed-in person is kept in

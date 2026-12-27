@@ -122,7 +122,6 @@ export default function App() {
           <div className="brand">
             <img src="https://cdn.botofthespecter.com/logo.png" alt="" />
             <span>BotOfTheSpecter</span>
-            <em>beta</em>
           </div>
           <div className="actions">
             <ThemeSwitch value={theme} onChange={choose} />
@@ -147,7 +146,6 @@ export default function App() {
         <div className="brand">
           <img src="https://cdn.botofthespecter.com/logo.png" alt="" />
           <span>BotOfTheSpecter</span>
-          <em>beta</em>
         </div>
         <nav>
           {NAV.map((n, i) => 'divider' in n ? <hr key={i} className="nav-div" />
@@ -165,7 +163,7 @@ export default function App() {
             <i className="fas fa-user-shield" /> <span>Mod Channels</span>
           </a>
           {me.is_admin && (
-            <a href="https://beta.admin.botofthespecter.com/" target="_blank" rel="noopener" title="Admin Panel">
+            <a href="https://admin.botofthespecter.com/" target="_blank" rel="noopener" title="Admin Panel">
               <i className="fas fa-shield-alt" /> <span>Admin Panel</span>
             </a>
           )}
@@ -184,7 +182,7 @@ export default function App() {
           <button className="hamburger" onClick={() => setNavOpen(true)} aria-label="Open menu" aria-controls="sidebar" aria-expanded={navOpen}>
             <i className="fa-solid fa-bars" />
           </button>
-          <div className="brand brand-mobile"><img src="https://cdn.botofthespecter.com/logo.png" alt="" /><span>BotOfTheSpecter</span><em>beta</em></div>
+          <div className="brand brand-mobile"><img src="https://cdn.botofthespecter.com/logo.png" alt="" /><span>BotOfTheSpecter</span></div>
           <h1>{navTitle(path) ?? (path === '/mod-channels' ? 'Mod Channels' : path === '/profile' ? 'Profile' : 'Dashboard')}</h1>
           <div className="actions">
             <DevStreamPill />
@@ -242,9 +240,9 @@ function ConnectNote() {
   return <div className={`notice notice-${r.kind} act-as-bar`} role={r.kind === 'ok' ? 'status' : 'alert'}><i className={`fas ${r.kind === 'ok' ? 'fa-check' : 'fa-triangle-exclamation'}`} /> <span>{r.text}</span> <button type="button" className="btn btn-ghost sm" onClick={() => setOpen(false)}>Dismiss</button></div>
 }
 
-// Result of an Act As hand-off from beta.admin (?act_as=...), shown once.
+// Result of an Act As hand-off from the admin panel (?act_as=...), shown once.
 const ACT_AS_NOTES: Record<string, string> = {
-  signin: 'Sign in to the beta dashboard first, then start Act As again from the admin panel.',
+  signin: 'Sign in to the dashboard first, then start Act As again from the admin panel.',
   invalid: 'That Act As link is invalid or has expired. Start it again from the admin panel.',
   denied: 'Act As was refused: the admin panel and this dashboard must be signed in as the same admin.',
   not_found: 'The selected user could not be found.',

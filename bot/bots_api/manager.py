@@ -52,7 +52,7 @@ _snapshot_lock = threading.Lock()
 BOT_TYPES = ("stable", "beta", "v6")
 # bot.py and beta.py are retired. BOTS_ALLOW_OLD_BOTS=1 on this server lets them start again if a rollback is needed, once they are copied back out of retired/.
 RETIRED_TYPES = ("stable", "beta")
-RETIRED_MESSAGE = "This version of the bot has been retired. SpecterSystems has replaced it. Join your channel from the Bot page on the new dashboard: https://beta.dashboard.botofthespecter.com/bot"
+RETIRED_MESSAGE = "Manage your bot from the Bot page on your dashboard: https://dashboard.botofthespecter.com/bot"
 
 
 def retired_refusal(bot_type: str) -> dict[str, Any] | None:

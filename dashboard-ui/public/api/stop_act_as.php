@@ -1,10 +1,10 @@
 <?php
-// Mirrors dashboard/api/stop_act_as.php for the beta session, then returns to beta.admin Users.
+// Mirrors dashboard/api/stop_act_as.php for the beta session, then returns to admin Users.
 require __DIR__ . '/_session.php';
 beta_session_start();
-$back = 'https://beta.admin.botofthespecter.com/users?act_as=stopped';
+$back = 'https://admin.botofthespecter.com/users?act_as=stopped';
 if (empty($_SESSION['admin_act_as_active'])) { header('Location: /'); exit; }
-// Act As started from Mod Channels goes back there; admin Act As goes back to beta.admin Users.
+// Act As started from Mod Channels goes back there; admin Act As goes back to admin Users.
 if (($_SESSION['admin_act_as_actor_role'] ?? '') === 'moderator') $back = '/mod-channels?act_as=stopped';
 $original = $_SESSION['admin_act_as_original'] ?? null;
 if (is_array($original) && !empty($original['access_token'])) {
