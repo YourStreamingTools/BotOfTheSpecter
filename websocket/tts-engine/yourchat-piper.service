@@ -9,7 +9,7 @@ User=botofthespecter
 Group=botofthespecter
 WorkingDirectory=/home/botofthespecter/tts-engine
 EnvironmentFile=-/home/botofthespecter/.env
-Environment=NARRATOR_BIND=10.240.0.5
+Environment=NARRATOR_BIND=10.10.240.5
 Environment=NARRATOR_PORT=8094
 Environment=NARRATOR_PIPER_BIN=/var/lib/yourchat-piper/piper/piper
 Environment=NARRATOR_VOICES_DIR=/var/lib/yourchat-piper/voices

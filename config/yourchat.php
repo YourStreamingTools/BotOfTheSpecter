@@ -10,7 +10,7 @@
  */
 return [
     // Private LAN only — not websocket.botofthespecter.com
-    'piper_url' => 'http://10.240.0.5:8094',
+    'piper_url' => 'http://10.10.240.5:8094',
     'hop_secret' => '',
     'timeout' => 10,
     'default_voice' => 'en_US-lessac-medium',

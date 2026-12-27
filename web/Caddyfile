@@ -82,7 +82,7 @@
     }
 }
 
-# Durable media hosts are served by the storage server (syd1, VPC 10.240.0.9) from
+# Durable media hosts are served by the storage server (syd1, VPC 10.10.240.9) from
 # its cached read-only Mega S4 mounts (specter-media-mount@<store>, storage_http.py).
 # Usage: import storage_origin <store>. A 404/503 there (a file uploaded seconds ago,
 # or a store that is down) and an unreachable storage server fall back to S4 directly.
@@ -113,8 +113,8 @@
         # HEAD, which would turn a missing file's 404 into a 400 (bots probe walk-ons
         # with HEAD). Unreachable storage still falls back via handle_errors.
         @head method HEAD
-        reverse_proxy @head 10.240.0.9:8092
-        reverse_proxy 10.240.0.9:8092 {
+        reverse_proxy @head 10.10.240.9:8092
+        reverse_proxy 10.10.240.9:8092 {
             @fallback status 404 503
             handle_response @fallback {
                 import storage_fallback {args[0]}
@@ -675,13 +675,13 @@ streamersconnect.com, www.streamersconnect.com {
 
 # ===== Static asset hosts =====
 
-# VODs: local files on syd1 (VPC 10.240.0.9) then Mega S4 vods/ prefix.
+# VODs: local files on syd1 (VPC 10.10.240.9) then Mega S4 vods/ prefix.
 # Named downloads use /{user}/{disk.mp4}/{title.mp4} so the last path
 # segment is the saved filename. S4 keys stay vods/{user}/{disk.mp4}.
 vods.botofthespecter.com {
     @named_vod path_regexp named_vod ^/([A-Za-z0-9_]+)/([^/]+\.mp4)/([^/]+\.mp4)$
     handle @named_vod {
-        reverse_proxy 10.240.0.9:8092 {
+        reverse_proxy 10.10.240.9:8092 {
             @missing status 404
             handle_response @missing {
                 rewrite * {env.STORAGE_PREFIX}/vods/{re.named_vod.1}/{re.named_vod.2}
@@ -694,7 +694,7 @@ vods.botofthespecter.com {
             }
         }
     }
-    reverse_proxy 10.240.0.9:8092 {
+    reverse_proxy 10.10.240.9:8092 {
         @missing status 404
         handle_response @missing {
             rewrite * {env.STORAGE_PREFIX}/vods{http.request.uri.path}

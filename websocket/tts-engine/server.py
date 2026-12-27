@@ -53,7 +53,7 @@ _VOICE_IDS = (
 VOICES = {voice_id: f"{voice_id}.onnx" for voice_id in _VOICE_IDS}
 DEFAULT_VOICE = "en_US-lessac-medium"
 MAX_CHARS = 500
-DEFAULT_BIND = "10.240.0.5"
+DEFAULT_BIND = "10.10.240.5"
 DEFAULT_PORT = 8094
 
 _synth_lock = threading.Lock()

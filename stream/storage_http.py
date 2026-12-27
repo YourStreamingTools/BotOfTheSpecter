@@ -20,7 +20,7 @@ from aiohttp import web
 from ffmpeg_jobs import content_disposition_attachment, download_mp4_name
 
 ROOT = os.getenv("STREAM_FILES_ROOT") or os.getenv("STREAM_ROOT_PATH") or "/var/lib/specter-stream"
-BIND_HOST = os.getenv("STORAGE_HTTP_HOST") or os.getenv("VOD_INTERNAL_HOST") or "10.240.0.9"
+BIND_HOST = os.getenv("STORAGE_HTTP_HOST") or os.getenv("VOD_INTERNAL_HOST") or "10.10.240.9"
 BIND_PORT = int(os.getenv("STORAGE_HTTP_PORT") or os.getenv("VOD_INTERNAL_PORT") or "8092")
 MEDIA_ROOT = os.getenv("STORAGE_MEDIA_ROOT") or "/mnt/specter-media"
 MEDIA_STORES = {"cdn", "media", "soundalerts", "videoalerts", "walkons", "usermusic"}

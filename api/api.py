@@ -260,7 +260,7 @@ def _list_media_files(root: str, username: str, valid_extensions: tuple[str, ...
 MEDIA_ROOT = os.getenv("MEDIA_ROOT", "/var/www/media")
 MEDIA_AUDIO_EXTS = (".mp3",)
 MEDIA_VIDEO_EXTS = (".mp4",)
-STORAGE_INTERNAL_URL = (os.getenv("STORAGE_INTERNAL_URL") or "http://10.240.0.9:8092").rstrip("/")
+STORAGE_INTERNAL_URL = (os.getenv("STORAGE_INTERNAL_URL") or "http://10.10.240.9:8092").rstrip("/")
 
 
 async def _storage_list(store: str, username: str) -> list[str] | None:

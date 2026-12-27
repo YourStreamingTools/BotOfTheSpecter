@@ -6,7 +6,7 @@ The chat page stays in `./yourchat/` and goes to **web1** only. Do not copy this
 
 Headphones-only chat readback. Not overlay TTS. Not OpenAI.
 
-Piper runs here as its own systemd unit. YourChat PHP on web1 checks the login and POSTs to `http://10.240.0.5:8094/speak`. The browser only plays the WAV.
+Piper runs here as its own systemd unit. YourChat PHP on web1 checks the login and POSTs to `http://10.10.240.5:8094/speak`. The browser only plays the WAV.
 
 Do **not** reverse-proxy port 8094 through Caddy / `websocket.botofthespecter.com`.
 
@@ -38,11 +38,11 @@ Same secret on web1 in `/var/www/config/yourchat.php` (`hop_secret`).
 
 ```bash
 # on websocket
-curl -sS http://10.240.0.5:8094/health
+curl -sS http://10.10.240.5:8094/health
 # from web1
 curl -sS -H "X-Narrator-Key: $SECRET" -H "Content-Type: application/json" \
   -d '{"text":"hello","voice":"en_US-lessac-medium","speed":1}' \
-  -o /tmp/n.wav http://10.240.0.5:8094/speak
+  -o /tmp/n.wav http://10.10.240.5:8094/speak
 # must fail from the public internet:
 curl -sS -o /dev/null -w "%{http_code}\n" https://websocket.botofthespecter.com:8094/health
 ```
