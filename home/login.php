@@ -93,10 +93,7 @@ if ($resp && $http === 200) {
             if (!empty($res['success']) && !empty($res['payload'])) $decoded = $res['payload'];
         }
     }
-    // Legacy: base64-encoded payload.
-    if (!$decoded && !empty($_GET['auth_data'])) {
-        $decoded = json_decode(base64_decode($_GET['auth_data']), true);
-    }
+    // Signed-in data must be server-verified; the unsigned auth_data path was removed
     if (!is_array($decoded) || empty($decoded['success'])) {
         $info     = 'Authentication failed or was cancelled. Please try again.';
         $hasError = true;

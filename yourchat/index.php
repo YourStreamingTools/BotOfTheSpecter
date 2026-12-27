@@ -109,7 +109,7 @@ session_start();
 // Handle OAuth callback from StreamersConnect
 if (isset($_GET['auth_data']) || isset($_GET['auth_data_sig']) || isset($_GET['server_token'])) {
     $authData = null;
-    $cfg = require_once "/var/www/config/main.php";
+    $cfg = require "/var/www/config/main.php";
     $apiKey = isset($cfg['streamersconnect_api_key']) ? $cfg['streamersconnect_api_key'] : '';
     // Prefer signed verification via StreamersConnect verify endpoint when an API key is configured
     if (isset($_GET['auth_data_sig']) && $apiKey) {
@@ -151,10 +151,7 @@ if ($response && $http === 200) {
             }
         }
     }
-    // Fallback to legacy base64 encoded payload
-    if (!$authData && isset($_GET['auth_data'])) {
-        $authData = json_decode(base64_decode($_GET['auth_data']), true);
-    }
+    // Signed-in data must be server-verified; the unsigned auth_data path was removed
     if (isset($authData['success']) && $authData['success'] && $authData['service'] === 'twitch') {
         $_SESSION['access_token'] = $authData['access_token'];
         $_SESSION['refresh_token'] = $authData['refresh_token'];

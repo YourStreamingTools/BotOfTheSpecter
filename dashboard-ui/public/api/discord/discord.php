@@ -210,8 +210,9 @@ if ($isActAsUser && (isset($_GET['auth_data']) || isset($_GET['code']))) {
 }
 
 // Handle StreamersConnect auth_data callback
-if (isset($_GET['auth_data']) && !$isActAsUser) {
-  $decoded = json_decode(base64_decode($_GET['auth_data']), true);
+if ((isset($_GET['auth_data_sig']) || isset($_GET['server_token'])) && !$isActAsUser) {
+  require_once '/var/www/lib/connect_flow.php';
+  $decoded = connect_discord_payload();
   if (!is_array($decoded) || empty($decoded['success'])) {
     $linkingMessage = t('discordbot_msg_auth_failed');
     $linkingMessageType = "is-danger";

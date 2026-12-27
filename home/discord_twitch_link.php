@@ -29,7 +29,7 @@ $authorizeUrl = $streamersconnectBase . '?' . http_build_query([
 // Handle StreamersConnect auth_data callback (same pattern as home/feedback.php)
 if (isset($_GET['auth_data']) || isset($_GET['auth_data_sig']) || isset($_GET['server_token'])) {
     $decoded = null;
-    $cfg = require_once "/var/www/config/main.php";
+    $cfg = require "/var/www/config/main.php";
     $streamersConnectApiKey = isset($cfg['streamersconnect_api_key']) ? $cfg['streamersconnect_api_key'] : '';
     if (isset($_GET['auth_data_sig']) && $streamersConnectApiKey) {
         $sig = $_GET['auth_data_sig'];
@@ -63,9 +63,7 @@ if ($response && $http === 200) {
             }
         }
     }
-    if (!$decoded && isset($_GET['auth_data'])) {
-        $decoded = json_decode(base64_decode($_GET['auth_data']), true);
-    }
+    // Signed-in data must be server-verified; the unsigned auth_data path was removed
     if (!is_array($decoded) || empty($decoded['success'])) {
         $statusClass = 'is-danger';
         $statusTitle = 'Login Failed';

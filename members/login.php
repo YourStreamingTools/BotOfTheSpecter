@@ -110,7 +110,7 @@ if (!isset($_SESSION['access_token'])
 // Handle StreamersConnect auth_data response
 if (isset($_GET['auth_data']) || isset($_GET['auth_data_sig']) || isset($_GET['server_token'])) {
     $decoded = null;
-    $cfg = require_once "/var/www/config/main.php";
+    $cfg = require "/var/www/config/main.php";
     $apiKey = isset($cfg['streamersconnect_api_key']) ? $cfg['streamersconnect_api_key'] : '';
     if (isset($_GET['auth_data_sig']) && $apiKey) {
         $sig = $_GET['auth_data_sig'];
