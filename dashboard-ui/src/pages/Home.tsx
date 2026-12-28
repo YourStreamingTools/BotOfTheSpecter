@@ -228,7 +228,7 @@ export default function Home({ me }: { me: Me }) {
       </section>
 
       <section>
-        <div className="section-head"><h3>New in 5.9</h3></div>
+        <div className="section-head"><h3>What's new</h3></div>
         <div className="card whatsnew">
           {NEW.map(([t, d]) => <div key={t}><b>{t}</b><span>{d}</span></div>)}
         </div>

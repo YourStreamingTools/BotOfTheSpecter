@@ -29,4 +29,4 @@ docs/
 
 - PHP never reads `.env` - see `.grok/rules/php-config.md`
 - Secrets stay in env vars or `./config/*.php` - see `.grok/rules/secrets.md`
-- Bot version policy (stable/beta/v6) - see `.grok/rules/bot-versions.md`
+- Bot version policy (SpecterSystems only; stable and beta retired) - see `.grok/rules/bot-versions.md`

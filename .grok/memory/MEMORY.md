@@ -4,7 +4,7 @@ This directory is the **project AI knowledge base** (under `./.grok/memory/`). G
 
 ### Architecture (system docs)
 
-- [BOT System](system_bot.md) - Twitch bot (stable/beta/v6): commands, **cooldowns**, **Working & Study tasks/timers**, EventSub, integrations, **bots-api process control**
+- [BOT System](system_bot.md) - Twitch bot (SpecterSystems; stable and beta retired): commands, **cooldowns**, **Working & Study tasks/timers**, EventSub, integrations, **bots-api process control**
 - [API Server](system_api.md) - FastAPI data backbone: dual-auth, per-user DBs, webhooks, extension endpoints, **`/bot/*` → bots host**
 - [WebSocket Server](system_websocket.md) - Real-time hub: 8 handlers, `TASK_*` / **`USER_POMO_*`**, **`OVERLAY_REFRESH`**, broadcasters
 - [Secondary Systems](system_secondary.md) - Dashboard (**alerts**, builtin cooldowns), **~28 overlays**, RTMPS stream, Twitch extension, YourLinks, **bot control via bots API**

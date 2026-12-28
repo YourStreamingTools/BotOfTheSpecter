@@ -22,7 +22,7 @@ Short, enforceable rules live in `./rules/`. Check the relevant one before makin
 
 Detailed system documentation lives in `./memory/`:
 
-- **[system_bot.md](./memory/system_bot.md)** - Twitch chat bot (3 versions: stable/beta/v6)
+- **[system_bot.md](./memory/system_bot.md)** - Twitch chat bot: SpecterSystems (`specterbot.py`); stable and beta are retired
   - Use this when: adding bot commands, modifying event handling, integrating external services
   
 - **[system_api.md](./memory/system_api.md)** - FastAPI data server (HTTPS, port 443)
