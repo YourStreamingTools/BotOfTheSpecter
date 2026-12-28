@@ -12,6 +12,8 @@ FROM caddy:2.11-builder AS caddy-build
 RUN xcaddy build v2.11.4 \
     --with github.com/caddy-dns/cloudflare
 
+FROM node:22-bookworm-slim AS node-build
+
 FROM php:8.5-fpm
 
 # System libraries for the PHP extensions the sites use.
@@ -52,6 +54,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=caddy-build /usr/bin/caddy /usr/bin/caddy
+# Node 22 for the dashboard and admin front-end builds during deploys.
+COPY --from=node-build /usr/local/bin/node /usr/local/bin/node
+COPY --from=node-build /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 
 # PHP-FPM pool matching web1: same socket path the Caddyfile expects,
 # same worker counts, sessions in the mounted volume.
