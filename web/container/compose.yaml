@@ -1,0 +1,40 @@
+# BotOfTheSpecter web container on syd-core-01.
+# Binds only the Specter address so LochStudios nginx on the same
+# host is untouched. Web root, certificates and sessions live under
+# /srv/specter-web on the host and survive container rebuilds.
+# The s3fs media folders are mounted on the host inside the web
+# root, so they come through the web root mount with rshared
+# propagation.
+#
+# Start: docker compose -f web/container/compose.yaml up -d --build
+
+services:
+  specter-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: specter-web:latest
+    container_name: specter-web
+    restart: unless-stopped
+    ports:
+      - "10.10.240.11:80:80"
+      - "10.10.240.11:443:443"
+    cpus: 2.0
+    mem_limit: 3g
+    env_file:
+      - /srv/specter-web/caddy.env
+    volumes:
+      - type: bind
+        source: /srv/specter-web/www
+        target: /var/www
+        bind:
+          propagation: rshared
+      - /srv/specter-web/caddy-data:/data
+      - /srv/specter-web/caddy-config:/config
+      - /srv/specter-web/sessions:/var/lib/php/sessions
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8099/api/domain_ok.php"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
