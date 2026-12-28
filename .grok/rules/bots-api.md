@@ -32,6 +32,7 @@ Bot start / stop / status / inventory is **HTTP**, not SSH. Do not reintroduce `
 | GET | `/api/running_bots/snapshot` | Snapshot view only (refresh + expected / missing) |
 | GET | `/api/bot/status?channel=&bot_type=` | One channel; omit `bot_type` to find any. Also returns `script_mtime`, `last_run_mtime`, `code_update_available` (update notice; no SSH), and `custom_module_available` (whether `/home/botofthespecter/custom_channel_modules/{channel}.py` exists). |
 | GET | `/api/online/{channel}` | Stream online marker (`True`/`False` from `logs/online/`) |
+| GET | `/api/service/status?name=v6host\|discordbot` | `systemctl is-active` for `specterbot` (falls back to `v6-host`) or `discordbot`: `active`, `state`, `unit`. Backs the public `/heartbeat/v6host` and `/heartbeat/discordbot` |
 | POST | `/api/bot/start` | JSON body: channel, bot_type, channel_id, token, refresh, apitoken, custom?, botusername?, self?, version?, `load_custom_module`? (if true and module file exists, pass `-load-custom-module` to beta/v6) |
 | POST | `/api/bot/stop` | JSON: `{ "channel", "bot_type" }` |
 | POST | `/api/bot/restart` | Same body as start |

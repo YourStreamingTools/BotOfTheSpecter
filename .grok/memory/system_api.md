@@ -130,7 +130,7 @@ Valid permissions: `everyone`, `vip`, `all-subs`, `t1-sub`, `t2-sub`, `t3-sub`, 
 ### Public Endpoints (No auth required)
 - `GET /versions` - Bot version numbers
 - `GET /commands/info` - Builtin commands info
-- `GET /heartbeat/websocket`, `/heartbeat/api`, `/heartbeat/database` - Health checks
+- `GET /heartbeat/websocket`, `/heartbeat/api`, `/heartbeat/database`, `/heartbeat/bots`, `/heartbeat/v6host`, `/heartbeat/discordbot` - Health checks (the last two ask the bots API `GET /api/service/status`, cached 15s)
 - `GET /system/uptime` - API/WebSocket/external server uptime (rate-limited)
 - `GET /chat-instructions` - Chat instructions for AI
 - `GET /api/song` - Current song info (Spotify)
@@ -160,9 +160,9 @@ Valid permissions: `everyone`, `vip`, `all-subs`, `t1-sub`, `t2-sub`, `t3-sub`, 
 ### Bot process control (user key → private bots host)
 These accept the **user** API key, then the public API calls the private bots control API with the **admin `service=bots` key** (never the user key).
 
-- `GET /bot/status` - Running?, PID, version, bot_type, outdated vs published versions
-- `POST /bot/start` - Query: `bot_type` (stable|beta|v6), optional `custom`/`self` (beta only); refreshes Twitch token first; body built for bots host
-- `POST /bot/stop` - Query: `bot_type`; proxies `POST {BOTS_API_BASE}/api/bot/stop`
+- `GET /bot/status` - Running?, PID, version, bot_type, outdated vs published versions, `v6_joined`/`v6_status`, and `bot_is_mod`/`bot_is_banned`/`bot_mod_message` (Helix, cached 60s)
+- `POST /bot/start` - Query: `bot_type` (default `v6` = SpecterSystems join, or `kick`; stable and beta are retired and refused by the bots host); v6 answers 409 when Specter is not a mod or is banned
+- `POST /bot/stop` - Query: `bot_type` (default `v6` = leave); others proxy `POST {BOTS_API_BASE}/api/bot/stop`
 
 **Internal helpers** (`./api/api.py`):
 - `_get_bots_control_key()` — `admin_api_keys` service `bots`, else env `BOTS_CONTROL_KEY`

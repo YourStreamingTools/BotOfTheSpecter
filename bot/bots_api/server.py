@@ -341,6 +341,37 @@ async def api_online_marker(channel: str) -> dict[str, Any]:
     }
 
 
+# systemd units this server reports on; v6-host is specterbot's old name until the server next reboots
+SERVICE_UNITS: dict[str, tuple[str, ...]] = {"v6host": ("specterbot", "v6-host"), "discordbot": ("discordbot",)}
+
+
+async def _unit_state(unit: str) -> str:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "systemctl", "is-active", unit,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=5)
+        return out_b.decode(errors="replace").strip() or "unknown"
+    except Exception as e:
+        log.error("systemctl is-active %s failed: %s", unit, e)
+        return "unknown"
+
+
+@app.get("/api/service/status", dependencies=[Depends(require_control_key)])
+async def api_service_status(name: str = Query(..., description="v6host | discordbot")) -> dict[str, Any]:
+    units = SERVICE_UNITS.get(name.strip().lower())
+    if not units:
+        raise HTTPException(status_code=400, detail=f"Unknown service. Allowed: {', '.join(SERVICE_UNITS)}")
+    state = "unknown"
+    for unit in units:
+        state = await _unit_state(unit)
+        if state == "active":
+            return {"name": name, "unit": unit, "active": True, "state": state}
+    return {"name": name, "unit": units[0], "active": False, "state": state}
+
+
 @app.post("/api/ops/run_script", dependencies=[Depends(require_control_key)])
 async def api_run_script(body: RunScriptBody) -> dict[str, Any]:
     # Allowlisted maintenance script only (no arbitrary shell).

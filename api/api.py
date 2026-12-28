@@ -1220,6 +1220,9 @@ _V2_PUBLIC_PATHS = [
     "/heartbeat/websocket",
     "/heartbeat/api",
     "/heartbeat/database",
+    "/heartbeat/bots",
+    "/heartbeat/v6host",
+    "/heartbeat/discordbot",
     "/system/uptime",
     "/chat-instructions",
     "/api/song",
@@ -2122,24 +2125,32 @@ class BotStatusResponse(BaseModel):
     status_check_ok: bool = Field(True, description="False when the bots control API was unreachable.")
     status_message: str | None = Field(None, description="Human-readable note when status_check_ok is False.")
     custom_module_available: bool | None = Field(None, description="True when this channel has a custom module on the bot host; null when the check failed.")
-    v6_joined: bool | None = Field(None, description="True when the channel is opted into v6. Stable and beta cannot start until it leaves. Null when unknown.")
-    v6_status: str | None = Field(None, description="What the v6 host last reported: joining, checking, joined, leaving, left, not_mod, reauth_needed, error, host_stopped.")
+    v6_joined: bool | None = Field(None, description="True when SpecterSystems (bot_type v6) is joined to the channel. Null when unknown.")
+    v6_status: str | None = Field(None, description="What SpecterSystems last reported: joining, checking, joined, leaving, left, not_mod, reauth_needed, error, custom_bot_unverified, host_stopped, restarting, chat_lost.")
+    bot_is_mod: bool | None = Field(None, description="True when BotOfTheSpecter is a moderator in the channel; null when Twitch could not be checked.")
+    bot_is_banned: bool | None = Field(None, description="True when BotOfTheSpecter is banned from the channel; null when Twitch could not be checked.")
+    bot_mod_message: str | None = Field(None, description="Plain-language warning to show before joining when BotOfTheSpecter is banned or not a moderator; null when there is nothing to fix.")
     class Config:
         json_schema_extra = {
             "example": {
                 "running": True,
-                "pid": 12345,
-                "version": "5.5",
-                "bot_type": "stable",
-                "outdated": True,
-                "version_outdated": True,
+                "pid": None,
+                "version": "6.0.0",
+                "bot_type": "v6",
+                "outdated": False,
+                "version_outdated": False,
                 "code_update_available": False,
-                "latest_version": "5.7.1",
+                "latest_version": "6.0.0",
                 "script_mtime": 1710000000,
                 "last_run_mtime": 1709000000,
                 "status_check_ok": True,
                 "status_message": None,
                 "custom_module_available": False,
+                "v6_joined": True,
+                "v6_status": "joined",
+                "bot_is_mod": True,
+                "bot_is_banned": False,
+                "bot_mod_message": None,
             }
         }
 
@@ -4041,6 +4052,66 @@ async def database_heartbeat():
     db_host = os.getenv('SQL-HOST')
     is_alive = await check_icmp_ping(db_host)
     return {"status": "OK" if is_alive else "OFF"}
+
+@app.get(
+    "/heartbeat/bots",
+    response_model=HeartbeatControlResponse,
+    summary="Get the heartbeat status of the bot server",
+    description="Whether the bot server's control API answers its health check.",
+    tags=["Public"],
+    operation_id="get_bots_heartbeat"
+)
+async def bots_heartbeat():
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.get(f"{BOTS_API_BASE}/health") as response:
+                if response.status == 200 and (await response.json()).get("ok"):
+                    return {"status": "OK"}
+    except Exception:
+        pass
+    return {"status": "OFF"}
+
+
+_service_heartbeat_cache: dict[str, tuple[float, dict]] = {}
+
+
+# Public, so cached for 15 seconds to keep callers off the bot server
+async def _bot_server_service_heartbeat(name: str) -> dict:
+    cached = _service_heartbeat_cache.get(name)
+    if cached and _time.monotonic() - cached[0] < 15:
+        return cached[1]
+    try:
+        data = await _bots_api_request("GET", "/api/service/status", params={"name": name})
+        result = {"status": "OK" if data.get("active") else "OFF"}
+    except Exception as e:
+        logging.error(f"[heartbeat] {name} service check failed: {e}")
+        result = {"status": "OFF"}
+    _service_heartbeat_cache[name] = (_time.monotonic(), result)
+    return result
+
+
+@app.get(
+    "/heartbeat/v6host",
+    response_model=HeartbeatControlResponse,
+    summary="Get the heartbeat status of SpecterSystems",
+    description="Whether the shared SpecterSystems bot service (specterbot.service) is running on the bot server.",
+    tags=["Public"],
+    operation_id="get_v6host_heartbeat"
+)
+async def v6host_heartbeat():
+    return await _bot_server_service_heartbeat("v6host")
+
+
+@app.get(
+    "/heartbeat/discordbot",
+    response_model=HeartbeatControlResponse,
+    summary="Get the heartbeat status of the Discord bot",
+    description="Whether the Discord bot service (discordbot.service) is running on the bot server.",
+    tags=["Public"],
+    operation_id="get_discordbot_heartbeat"
+)
+async def discordbot_heartbeat():
+    return await _bot_server_service_heartbeat("discordbot")
 
 @app.get(
     "/system/uptime",
@@ -7885,7 +7956,7 @@ async def get_bot_status_via_bots_api(username: str) -> dict:
     "/bot/status",
     response_model=BotStatusResponse,
     summary="Get chat bot status",
-    description="Bot process status via bots control API. status_check_ok=false means check failed (running is null). outdated covers version_outdated or code_update_available. bot_type: stable|beta|v6|custom.",
+    description="Bot status via bots control API. status_check_ok=false means check failed (running is null). outdated covers version_outdated or code_update_available. bot_type: v6 (SpecterSystems), custom or kick; stable and beta are retired. v6_joined and v6_status describe SpecterSystems in the channel. bot_is_mod, bot_is_banned and bot_mod_message say whether BotOfTheSpecter can join (checked on Twitch, cached for 60 seconds).",
     tags=["User Account"],
     operation_id="get_bot_status"
 )
@@ -7898,7 +7969,8 @@ async def bot_status(api_key: str = Query(..., description="Your API key for aut
         )
     username = resolve_username(key_info, channel)
     # Get bot status via private bots control API
-    bot_status_info = await get_bot_status_via_bots_api(username)
+    bot_status_info, standing = await asyncio.gather(get_bot_status_via_bots_api(username), _specter_channel_standing(username))
+    bot_status_info.update(standing)
     try:
         join_state = await _get_v6_join_state(username)
         if join_state:
@@ -7912,9 +7984,9 @@ class BotActionResponse(BaseModel):
     state: str = Field(..., example="started", description="Discriminator for the result. One of: started, restarted, already_running, stopped, already_stopped, start_pending.")
     running: bool = Field(..., example=True, description="Whether the bot is currently running after the action.")
     pid: int | None = Field(None, example=12345, description="PID of the running bot process, if any.")
-    bot_type: str = Field(..., example="stable", description="Bot variant (stable, beta, v6, custom or kick).")
-    version: str | None = Field(None, example="6.7", description="Version of the running bot, if known.")
-    message: str = Field(..., example="Bot started successfully")
+    bot_type: str = Field(..., example="v6", description="Bot variant: v6 (SpecterSystems), custom or kick. stable and beta are retired.")
+    version: str | None = Field(None, example="6.0.0", description="Version of the running bot, if known.")
+    message: str = Field(..., example="Joining your channel. SpecterSystems will be in chat shortly.")
 
 
 def _bot_action_response(data: dict, bot_type: str, default_state: str) -> BotActionResponse:
@@ -7934,7 +8006,7 @@ TWITCH_BOT_TYPES = ("stable", "beta", "v6")
 
 
 # v6 runs in one shared host, so start and stop mean join and leave: users.v6_joined, as on the dashboard
-V6_BLOCKS_OLD_BOTS = "Version 6 is in your channel. Leave your channel with Version 6 before starting the stable or beta bot."
+V6_BLOCKS_OLD_BOTS = "SpecterSystems is in your channel. Leave your channel with SpecterSystems before starting a retired stable or beta bot."
 
 
 async def _get_v6_join_state(username: str) -> tuple[bool, str] | None:
@@ -7996,6 +8068,49 @@ async def _specter_is_moderator(username: str) -> bool | None:
         return None
 
 
+SPECTER_BANNED_MESSAGE = "BotOfTheSpecter is banned from your channel. Unban it and make it a moderator, then join again."
+SPECTER_NOT_MOD_MESSAGE = "BotOfTheSpecter is not a moderator in your channel. Make it a moderator so SpecterSystems can join."
+_specter_standing_cache: dict[str, tuple[float, dict]] = {}
+
+
+# Whether Specter is a moderator or banned in the channel, for warning before Join; None values mean Twitch could not be checked
+async def _specter_channel_standing(username: str) -> dict:
+    cached = _specter_standing_cache.get(username)
+    if cached and _time.monotonic() - cached[0] < 60:
+        return cached[1]
+    standing = {"bot_is_mod": None, "bot_is_banned": None, "bot_mod_message": None}
+    try:
+        conn = await get_mysql_connection()
+        try:
+            async with conn.cursor(aiomysql.DictCursor) as cur:
+                await cur.execute("SELECT twitch_user_id, access_token FROM users WHERE username = %s LIMIT 1", (username,))
+                row = await cur.fetchone()
+        finally:
+            conn.close()
+        if not row or not row.get("twitch_user_id") or not row.get("access_token"):
+            return standing
+        if str(row["twitch_user_id"]) == "971436498":
+            standing.update(bot_is_mod=True, bot_is_banned=False)
+            return standing
+        headers = {"Client-ID": CLIENT_ID, "Authorization": f"Bearer {row['access_token']}"}
+        params = {"broadcaster_id": row["twitch_user_id"], "user_id": "971436498"}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.get("https://api.twitch.tv/helix/moderation/moderators", headers=headers, params=params) as response:
+                if response.status == 200:
+                    standing["bot_is_mod"] = bool((await response.json()).get("data"))
+            async with session.get("https://api.twitch.tv/helix/moderation/banned", headers=headers, params=params) as response:
+                if response.status == 200:
+                    standing["bot_is_banned"] = bool((await response.json()).get("data"))
+    except Exception as e:
+        logging.error(f"[bot_status] could not check Specter's standing in '{username}': {e}")
+    if standing["bot_is_banned"]:
+        standing["bot_mod_message"] = SPECTER_BANNED_MESSAGE
+    elif standing["bot_is_mod"] is False:
+        standing["bot_mod_message"] = SPECTER_NOT_MOD_MESSAGE
+    _specter_standing_cache[username] = (_time.monotonic(), standing)
+    return standing
+
+
 async def _join_v6(username: str, restart: bool) -> BotActionResponse:
     join_state = await _get_v6_join_state(username)
     if join_state is None:
@@ -8004,8 +8119,8 @@ async def _join_v6(username: str, restart: bool) -> BotActionResponse:
     if joined:
         in_chat = v6_status == "joined"
         if restart:
-            return _v6_action("restarted", in_chat, "Version 6 applies your saved settings on its own, so there is nothing to restart.")
-        return _v6_action("already_running" if in_chat else "start_pending", in_chat, "Version 6 is already in your channel." if in_chat else "Version 6 has not joined chat yet. Check that BotOfTheSpecter is a moderator in your channel.")
+            return _v6_action("restarted", in_chat, "SpecterSystems applies your saved settings on its own, so there is nothing to restart.")
+        return _v6_action("already_running" if in_chat else "start_pending", in_chat, "SpecterSystems is already in your channel." if in_chat else "SpecterSystems has not joined chat yet. Check that BotOfTheSpecter is a moderator in your channel.")
     if await _specter_is_moderator(username) is False:
         raise HTTPException(status_code=409, detail=V6_NEEDS_MOD)
     await _set_v6_joined(username, True)
@@ -8015,7 +8130,7 @@ async def _join_v6(username: str, restart: bool) -> BotActionResponse:
             await _bots_api_request("POST", "/api/bot/stop", json_body={"channel": username, "bot_type": old_type})
         except Exception as e:
             logging.error(f"v6 join: could not stop the {old_type} bot for '{username}': {e}")
-    return _v6_action("start_pending", False, "Joining your channel. Version 6 will be in chat shortly.")
+    return _v6_action("start_pending", False, "Joining your channel. SpecterSystems will be in chat shortly.")
 
 
 async def _leave_v6(username: str) -> BotActionResponse:
@@ -8023,7 +8138,7 @@ async def _leave_v6(username: str) -> BotActionResponse:
     if join_state is None:
         raise HTTPException(status_code=404, detail=f"User '{username}' not found")
     if not join_state[0]:
-        return _v6_action("already_stopped", False, "Version 6 is not in your channel.")
+        return _v6_action("already_stopped", False, "SpecterSystems is not in your channel.")
     await _set_v6_joined(username, False)
     return _v6_action("stopped", False, "Leaving your channel.")
 
@@ -8163,14 +8278,14 @@ async def _launch_bot(
 @app.post(
     "/bot/start",
     summary="Start the chat bot",
-    description="Start the chat bot for the authenticated user. Validates the user's Twitch access token (refreshing it via the user's refresh token if expired) before launching, and stops any other bot variant that is running for this user. Idempotent - if the requested bot variant is already running, returns success with the existing PID. bot_type=v6 joins the channel on the shared v6 host and uses the saved settings, ignoring custom, self and custom_module; stable and beta are refused (409) while v6 is joined.",
+    description="Start the chat bot for the authenticated user. The default, bot_type=v6, joins SpecterSystems to the channel on the shared host and uses the saved settings, ignoring custom, self and custom_module; it answers 409 when BotOfTheSpecter is not a moderator or is banned (check bot_mod_message on /bot/status first), and state start_pending until the host reports joined. bot_type=kick launches the Kick bot. stable and beta are retired: the bot host refuses them.",
     tags=["User Account"],
     operation_id="start_bot",
     response_model=BotActionResponse,
 )
 async def start_bot(
     api_key: str = Query(..., description="Your API key for authentication"),
-    bot_type: str = Query("stable", description="Bot variant to start (stable, beta, v6, or kick)."),
+    bot_type: str = Query("v6", description="Bot to start: v6 (SpecterSystems, joins your channel; the default) or kick. stable and beta are retired and refused by the bot host."),
     custom: bool = Query(False, description="Stable, beta or v6: launch with -custom mode using the channel's verified custom bot account. Mutually exclusive with self."),
     self_mode: bool = Query(False, alias="self", description="Stable, beta or v6: launch with the -self flag (messages are sent from the broadcaster's account). Mutually exclusive with custom."),
     custom_module: bool | None = Query(None, description="Stable, beta or v6: load the channel's custom module, if it has one. Leave out to use the saved setting."),
@@ -8186,14 +8301,14 @@ async def start_bot(
 @app.post(
     "/bot/restart",
     summary="Restart the chat bot",
-    description="Stop the chat bot, then start it again with the given options, in one call on the bot host. Takes the same options as /bot/start. Use it to apply a new version or changed settings. bot_type=v6 has nothing to restart: it joins the channel if it has not, and applies saved settings on its own.",
+    description="Stop the chat bot, then start it again with the given options, in one call on the bot host. Takes the same options as /bot/start. bot_type=v6 (the default) has nothing to restart: it joins the channel if it has not, and SpecterSystems applies saved settings on its own. stable and beta are retired: the bot host refuses them.",
     tags=["User Account"],
     operation_id="restart_bot",
     response_model=BotActionResponse,
 )
 async def restart_bot(
     api_key: str = Query(..., description="Your API key for authentication"),
-    bot_type: str = Query("stable", description="Bot variant to restart (stable, beta, v6, or kick)."),
+    bot_type: str = Query("v6", description="Bot to restart: v6 (SpecterSystems; the default) or kick. stable and beta are retired and refused by the bot host."),
     custom: bool = Query(False, description="Stable, beta or v6: launch with -custom mode using the channel's verified custom bot account. Mutually exclusive with self."),
     self_mode: bool = Query(False, alias="self", description="Stable, beta or v6: launch with the -self flag. Mutually exclusive with custom."),
     custom_module: bool | None = Query(None, description="Stable, beta or v6: load the channel's custom module, if it has one. Leave out to use the saved setting."),
@@ -8216,7 +8331,7 @@ async def restart_bot(
 )
 async def stop_bot(
     api_key: str = Query(..., description="Your API key for authentication"),
-    bot_type: str = Query("stable", description="Bot variant to stop (stable, beta, v6, custom, or kick)."),
+    bot_type: str = Query("v6", description="Bot to stop: v6 (SpecterSystems, leaves your channel; the default), kick, or custom, stable or beta to stop a retired bot that is still running."),
     channel: str = Query(None),
 ):
     key_info = await verify_key(api_key)
