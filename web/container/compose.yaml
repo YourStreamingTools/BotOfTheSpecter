@@ -16,9 +16,13 @@ services:
     image: specter-web:latest
     container_name: specter-web
     restart: unless-stopped
+    # Published on loopback only. LochStudios nginx holds the
+    # wildcard 80/443 listeners on this host, so an nftables DNAT
+    # rule (specter-dnat service on the host) forwards traffic for
+    # 10.10.240.11:80/443 to these ports.
     ports:
-      - "10.10.240.11:80:80"
-      - "10.10.240.11:443:443"
+      - "127.0.0.1:18080:80"
+      - "127.0.0.1:18443:443"
     cpus: 2.0
     mem_limit: 3g
     env_file:
