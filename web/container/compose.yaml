@@ -27,6 +27,17 @@ services:
     mem_limit: 3g
     env_file:
       - /srv/specter-web/caddy.env
+    # Specter service names resolve to private addresses inside the
+    # container so traffic stays on the VPC and passes the server
+    # firewalls, the same way web1 reached them.
+    extra_hosts:
+      - "web1.botofthespecter.com:10.10.240.4"
+      - "websocket.botofthespecter.com:10.10.240.5"
+      - "bots.botofthespecter.com:10.10.240.6"
+      - "sql.botofthespecter.com:10.10.240.7"
+      - "api.botofthespecter.com:10.10.240.8"
+      - "syd1.stream.botofthespecter.com:10.10.240.9"
+      - "studio.botofthespecter.com:10.10.240.10"
     volumes:
       - type: bind
         source: /srv/specter-web/www
