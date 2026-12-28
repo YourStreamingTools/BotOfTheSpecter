@@ -48,7 +48,7 @@ services:
       - /srv/specter-web/caddy-config:/config
       - /srv/specter-web/sessions:/var/lib/php/sessions
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8099/api/domain_ok.php"]
+      test: ["CMD", "curl", "-sS", "-o", "/dev/null", "http://127.0.0.1:8099/api/domain_ok.php"]
       interval: 30s
       timeout: 5s
       retries: 3
