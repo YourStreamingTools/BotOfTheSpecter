@@ -113,7 +113,7 @@ function specter_collect_host_metrics(string $serverName, string $service = 'web
     ]));
 
     $gb = static function ($bytes): float {
-        return round(((float) $bytes) / (1024 ** 3), 2);
+        return round(((float) $bytes) / (1000 ** 3), 2);
     };
 
     return [

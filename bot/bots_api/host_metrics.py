@@ -22,7 +22,7 @@ _prev_cpu: Optional[tuple[int, int]] = None  # (total, idle) ticks from /proc/st
 
 
 def _gb(n: float) -> float:
-    return round(n / (1024**3), 2)
+    return round(n / (1000**3), 2)
 
 
 def _read_proc_meminfo() -> dict[str, int]:

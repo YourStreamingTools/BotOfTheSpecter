@@ -25,13 +25,13 @@ async def get_system_metrics():
     # RAM usage
     memory = psutil.virtual_memory()
     ram_percent = memory.percent
-    ram_used = memory.used / (1024**3)  # GB
-    ram_total = memory.total / (1024**3)  # GB
+    ram_used = memory.used / (1000**3)  # GB
+    ram_total = memory.total / (1000**3)  # GB
     # Disk usage
     disk = psutil.disk_usage('/')
     disk_percent = disk.percent
-    disk_used = disk.used / (1024**3)  # GB
-    disk_total = disk.total / (1024**3)  # GB
+    disk_used = disk.used / (1000**3)  # GB
+    disk_total = disk.total / (1000**3)  # GB
     # Network usage (speed over 1 second)
     net_io1 = psutil.net_io_counters()
     await asyncio.sleep(1)
