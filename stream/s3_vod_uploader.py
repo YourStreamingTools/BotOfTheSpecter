@@ -118,7 +118,7 @@ def object_key(prefix, filename):
     if not _safe_filename(filename):
         return None
     prefix = (prefix or "").strip("/")
-    if prefix and (".." in prefix or not re.match(r"^[A-Za-z0-9._/-]+$", prefix)):
+    if prefix and (".." in prefix.split("/") or not re.match(r"^[A-Za-z0-9._/-]+$", prefix)):
         return None
     return f"{prefix}/{filename}" if prefix else filename
 

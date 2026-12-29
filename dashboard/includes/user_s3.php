@@ -118,7 +118,7 @@ function user_s3_prefix_ok(string $prefix): bool
     if ($prefix === '') {
         return true;
     }
-    if (strlen($prefix) > 200 || strpos($prefix, '..') !== false) {
+    if (strlen($prefix) > 200 || in_array('..', explode('/', $prefix), true)) {
         return false;
     }
     return (bool) preg_match('#^[A-Za-z0-9._/-]+$#', $prefix);

@@ -2073,7 +2073,8 @@ async def cleanup_expired_local_vods(root: str) -> None:
 
 
 def _safe_object_key(key: str) -> bool:
-    if not key or len(key) > 512 or ".." in key or "\\" in key or "\x00" in key:
+    # Dots inside a name are fine; only a whole ".." segment steps up a folder.
+    if not key or len(key) > 512 or ".." in key.split("/") or "\\" in key or "\x00" in key:
         return False
     if key.startswith("/") or not key.lower().endswith(".mp4"):
         return False

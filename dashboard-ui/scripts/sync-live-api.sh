@@ -3367,7 +3367,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $betaActs = ['save_s3_settings', 'disconnect_s3', 'send_library_s3', 'restore_s3_local', 'send_twitch_s3', 'disconnect', 'store_twitch_vod', 'send_twitch_youtube', 'send_library_youtube', 'rerun_schedule', 'rerun_cancel', 'rerun_remove', 'delete_recording', 'extend_recording'];
     if (count($betaForms) + ($betaAct !== '' ? 1 : 0) !== 1 || ($betaAct !== '' && !in_array($betaAct, $betaActs, true))) beta_cm_fail('Unknown action.');
     foreach (['vod_title', 'file_title', 'rerun_title', 'rerun_game_name'] as $k) if (!$betaS($k, 300)) beta_cm_fail('That text is too long.');
-    foreach (['filename', 'file'] as $k) if (!$betaS($k, 255) || (isset($_POST[$k]) && (str_contains((string) $_POST[$k], '/') || str_contains((string) $_POST[$k], '\\') || str_contains((string) $_POST[$k], '..')))) beta_cm_fail('That file name is not valid.');
+    // Dots inside a name are fine (a title can hold "..", e.g. "Profit..erolls"); only a whole name of "." or ".." steps out of the folder, and a slash is never part of a file name here.
+    foreach (['filename', 'file'] as $k) if (!$betaS($k, 255) || (isset($_POST[$k]) && (str_contains((string) $_POST[$k], '/') || str_contains((string) $_POST[$k], '\\') || in_array(trim((string) $_POST[$k]), ['.', '..'], true)))) beta_cm_fail('That file name is not valid.');
     if (!$betaS('object_key', 1024)) beta_cm_fail('That file is not valid.');
     foreach (['vod_id', 'twitch_video_id', 'rerun_game_id'] as $k) if (!$betaRe($k, '/^\d{0,20}$/')) beta_cm_fail('That video ID is not valid.');
     if (!$betaRe('rerun_id', '/^\d{1,10}$/') || !$betaRe('file_size', '/^\d{0,15}$/')) beta_cm_fail('Unknown action.');

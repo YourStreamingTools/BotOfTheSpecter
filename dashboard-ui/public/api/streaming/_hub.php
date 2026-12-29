@@ -630,9 +630,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             stream_hub_redirect('library', t('s3_vod_actas_disabled'), 'is-warning');
         }
         $objectKey = trim((string) ($_POST['object_key'] ?? ''));
+        // Dots inside a name are fine; only a whole ".." segment steps up a folder.
         $keyOk = $objectKey !== ''
             && strlen($objectKey) <= 512
-            && !str_contains($objectKey, '..')
+            && !in_array('..', explode('/', $objectKey), true)
             && !str_contains($objectKey, '\\')
             && !str_contains($objectKey, "\0")
             && str_ends_with(strtolower($objectKey), '.mp4');
