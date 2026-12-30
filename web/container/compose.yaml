@@ -16,15 +16,21 @@ services:
     image: specter-web:latest
     container_name: specter-web
     restart: unless-stopped
-    # Published on the Specter address at alternate ports.
+    # Published on the Specter address at alternate ports as a fallback.
     # LochStudios nginx holds the wildcard 80/443 listeners on this
     # host, so an nftables DNAT rule (specter-dnat service on the
-    # host) forwards 10.10.240.11:80/443 to these ports.
+    # host) forwards 10.10.240.11:80/443 straight to the container
+    # address below. Going through the published ports instead would
+    # rewrite every client IP to the Docker bridge gateway and break
+    # IP-restricted custom pages.
     ports:
       - "10.10.240.11:18080:80"
       - "10.10.240.11:18443:443"
     cpus: 2.0
     mem_limit: 3g
+    networks:
+      default:
+        ipv4_address: 172.18.0.2
     env_file:
       - /srv/specter-web/caddy.env
     # Specter service names resolve to private addresses inside the
