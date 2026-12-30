@@ -53,6 +53,8 @@ services:
       - /srv/specter-web/caddy-data:/data
       - /srv/specter-web/caddy-config:/config
       - /srv/specter-web/sessions:/var/lib/php/sessions
+      # Read-only media cache from syd-store-01 over NFS.
+      - /srv/specter-media-cache:/var/cache-media:ro
     healthcheck:
       test: ["CMD", "curl", "-sS", "-o", "/dev/null", "http://127.0.0.1:8099/api/domain_ok.php"]
       interval: 30s

@@ -86,7 +86,8 @@
 # its cached read-only Mega S4 mounts (specter-media-mount@<store>, storage_http.py).
 # Usage: import storage_origin <store>. A 404/503 there (a file uploaded seconds ago,
 # or a store that is down) and an unreachable storage server fall back to S4 directly.
-# web1 keeps no media read cache; dashboard uploads still write to S4 via its rclone mounts.
+# The syd-store-01 NFS cache at /var/cache-media is checked first; dashboard
+# uploads still write to S3 via the s3fs mounts and sync into the cache.
 (storage_fallback) {
     rewrite * {env.STORAGE_PREFIX}/{args[0]}{http.request.orig_uri}
     reverse_proxy {env.STORAGE_HOST}:443 {
@@ -106,6 +107,19 @@
     handle @store_root {
         header Cache-Control "public, max-age=60"
         respond "Not found" 404
+    }
+    # Local cache first: /var/cache-media is the syd-store-01 NFS cache,
+    # synced from the bucket every few minutes. Real files on disk, so
+    # playback starts at once instead of waiting on an S3 listing and
+    # revalidation through the syd1 FUSE mounts. Anything not cached yet
+    # (uploaded seconds ago) falls through to syd1, then S3 directly.
+    @cached file {
+        root /var/cache-media/{args[0]}
+        try_files {path}
+    }
+    handle @cached {
+        root * /var/cache-media/{args[0]}
+        file_server
     }
     handle {
         rewrite * /media/{args[0]}{uri}
