@@ -3,6 +3,11 @@
  * Linux host metrics for web servers (same JSON shape as Python /health/metrics).
  * Swap is folded into RAM totals — no separate swap fields.
  *
+ * In a container with cgroup limits, /proc still describes the whole host,
+ * so memory and CPU come from the cgroup instead and disk reports the web
+ * root's own use against the free space available to it. That keeps a
+ * shared host's other services out of this server's public meters.
+ *
  * @return array<string, mixed>|null
  */
 function specter_collect_host_metrics(string $serverName, string $service = 'web'): ?array {
@@ -30,6 +35,30 @@ function specter_collect_host_metrics(string $serverName, string $service = 'web
     $ramUsedB = $memUsedB + $swapUsedB;
     $ramPercent = $ramTotalB > 0 ? ($ramUsedB / $ramTotalB) * 100.0 : 0.0;
 
+    // Container memory limit, when one is set and below the host total.
+    $cgroupLimited = false;
+    $memMaxRaw = @file_get_contents('/sys/fs/cgroup/memory.max');
+    if (is_string($memMaxRaw) && ctype_digit(trim($memMaxRaw))) {
+        $memMaxB = (int) trim($memMaxRaw);
+        $memCurrentRaw = @file_get_contents('/sys/fs/cgroup/memory.current');
+        if ($memMaxB > 0 && $memMaxB < $memTotalB && is_string($memCurrentRaw)) {
+            $inactiveFileB = 0;
+            $memStatRaw = @file('/sys/fs/cgroup/memory.stat', FILE_IGNORE_NEW_LINES);
+            if (is_array($memStatRaw)) {
+                foreach ($memStatRaw as $line) {
+                    if (preg_match('/^inactive_file\s+(\d+)/', $line, $m)) {
+                        $inactiveFileB = (int) $m[1];
+                        break;
+                    }
+                }
+            }
+            $cgroupLimited = true;
+            $ramTotalB = $memMaxB;
+            $ramUsedB = max(0, (int) trim($memCurrentRaw) - $inactiveFileB);
+            $ramPercent = ($ramUsedB / $ramTotalB) * 100.0;
+        }
+    }
+
     $readCpu = static function (): array {
         $line = @file('/proc/stat', FILE_IGNORE_NEW_LINES);
         if (!is_array($line) || empty($line[0]) || strpos($line[0], 'cpu ') !== 0) {
@@ -48,12 +77,42 @@ function specter_collect_host_metrics(string $serverName, string $service = 'web
         $idle = $nums[3] + ($nums[4] ?? 0);
         return [array_sum($nums), $idle];
     };
-    [$t1, $i1] = $readCpu();
-    usleep(100000);
-    [$t2, $i2] = $readCpu();
-    $dTotal = max(0, $t2 - $t1);
-    $dIdle = max(0, $i2 - $i1);
-    $cpuPercent = $dTotal > 0 ? max(0.0, min(100.0, (1.0 - ($dIdle / $dTotal)) * 100.0)) : 0.0;
+    // Container CPU quota, when one is set, measures this container only.
+    $cpuQuotaCores = 0.0;
+    $cpuMaxRaw = @file_get_contents('/sys/fs/cgroup/cpu.max');
+    if (is_string($cpuMaxRaw) && preg_match('/^(\d+)\s+(\d+)/', trim($cpuMaxRaw), $m)) {
+        $cpuQuotaCores = (int) $m[2] > 0 ? (int) $m[1] / (int) $m[2] : 0.0;
+    }
+    $readCpuUsageUsec = static function (): ?int {
+        $raw = @file('/sys/fs/cgroup/cpu.stat', FILE_IGNORE_NEW_LINES);
+        if (!is_array($raw)) {
+            return null;
+        }
+        foreach ($raw as $line) {
+            if (preg_match('/^usage_usec\s+(\d+)/', $line, $m)) {
+                return (int) $m[1];
+            }
+        }
+        return null;
+    };
+
+    if ($cgroupLimited && $cpuQuotaCores > 0) {
+        $usage1 = $readCpuUsageUsec();
+        $sampleStart = microtime(true);
+        usleep(100000);
+        $usage2 = $readCpuUsageUsec();
+        $sampleUsec = max(1.0, (microtime(true) - $sampleStart) * 1000000.0);
+        $cpuPercent = ($usage1 !== null && $usage2 !== null)
+            ? max(0.0, min(100.0, (($usage2 - $usage1) / ($cpuQuotaCores * $sampleUsec)) * 100.0))
+            : 0.0;
+    } else {
+        [$t1, $i1] = $readCpu();
+        usleep(100000);
+        [$t2, $i2] = $readCpu();
+        $dTotal = max(0, $t2 - $t1);
+        $dIdle = max(0, $i2 - $i1);
+        $cpuPercent = $dTotal > 0 ? max(0.0, min(100.0, (1.0 - ($dIdle / $dTotal)) * 100.0)) : 0.0;
+    }
 
     $diskPath = is_dir('/') ? '/' : dirname(__DIR__);
     $diskTotal = @disk_total_space($diskPath);
@@ -65,6 +124,56 @@ function specter_collect_host_metrics(string $serverName, string $service = 'web
     } else {
         $diskUsed = max(0.0, (float) $diskTotal - (float) $diskFree);
         $diskPercent = ($diskUsed / (float) $diskTotal) * 100.0;
+    }
+
+    if ($cgroupLimited) {
+        // Disk for this service only: the web root's own use, excluding the
+        // shared media mounts, against that use plus the free space left.
+        // Cached for a minute so the status page stays fast.
+        $webRoot = is_dir('/var/www') ? '/var/www' : dirname(__DIR__, 2);
+        $diskCache = sys_get_temp_dir() . '/specter_web_disk.json';
+        $webUsedB = null;
+        if (is_file($diskCache) && (time() - (int) @filemtime($diskCache)) < 60) {
+            $cached = json_decode((string) @file_get_contents($diskCache), true);
+            if (is_array($cached) && isset($cached['used'])) {
+                $webUsedB = (float) $cached['used'];
+            }
+        }
+        if ($webUsedB === null) {
+            $webUsedB = 0.0;
+            $skip = ['cdn', 'media', 'usermusic', 'walkons', 'soundalerts', 'videoalerts'];
+            $walk = static function (string $dir) use (&$walk, &$webUsedB, $skip, $webRoot): void {
+                $entries = @scandir($dir);
+                if (!is_array($entries)) {
+                    return;
+                }
+                foreach ($entries as $entry) {
+                    if ($entry === '.' || $entry === '..') {
+                        continue;
+                    }
+                    $path = $dir . '/' . $entry;
+                    if (is_link($path)) {
+                        continue;
+                    }
+                    if (is_dir($path)) {
+                        if ($dir === $webRoot && in_array($entry, $skip, true)) {
+                            continue;
+                        }
+                        $walk($path);
+                    } elseif (is_file($path)) {
+                        $webUsedB += (float) @filesize($path);
+                    }
+                }
+            };
+            $walk($webRoot);
+            @file_put_contents($diskCache, json_encode(['used' => $webUsedB]));
+        }
+        $freeB = @disk_free_space($webRoot);
+        if ($freeB !== false && $webUsedB > 0) {
+            $diskUsed = $webUsedB;
+            $diskTotal = $webUsedB + (float) $freeB;
+            $diskPercent = ($diskUsed / $diskTotal) * 100.0;
+        }
     }
 
     $readNet = static function (): array {
