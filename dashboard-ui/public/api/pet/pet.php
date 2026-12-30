@@ -191,7 +191,6 @@ function pet_notify_event($apiKey, $event, array $extra = []) {
             }
         }
         $out = curl_exec($ch);
-        curl_close($ch);
         $decoded = is_string($out) ? json_decode($out, true) : null;
         if (is_array($decoded) && !empty($decoded['success'])) {
             return true;
@@ -210,7 +209,6 @@ function pet_notify_event($apiKey, $event, array $extra = []) {
         curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, 3);
         curl_exec($ch);
         $ok = curl_errno($ch) === 0;
-        curl_close($ch);
         return $ok;
     }
     @file_get_contents($wsUrl, false, stream_context_create(['http' => ['header' => 'X-API-KEY: ' . $apiKey]]));

@@ -96,7 +96,6 @@ function counters_helix_usernames(array $userIds, string $authToken): array
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_TIMEOUT, 10);
         $response = curl_exec($ch);
-        curl_close($ch);
         if ($response === false) {
             continue;
         }

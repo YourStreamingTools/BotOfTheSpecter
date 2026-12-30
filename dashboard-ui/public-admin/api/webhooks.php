@@ -369,7 +369,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['test_webhook'])) {
     $response = curl_exec($ch);
     $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $curlError = curl_error($ch);
-    curl_close($ch);
     admin_audit_log('custom_webhook_test', $httpCode === 200 ? 'success' : 'warning', ['slug' => $row['slug'], 'http' => $httpCode], 'custom_webhook', $row['slug']);
     if ($response === false) {
         wh_json(['success' => false, 'message' => t('admin_webhooks_err_test_unreachable', [$curlError])]);

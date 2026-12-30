@@ -301,7 +301,6 @@ if (isset($_GET['ajax'])) {
             ]);
             $raw = curl_exec($ch);
             $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
             if ($raw !== false && $http >= 200 && $http < 300) {
                 $decoded = json_decode($raw, true);
                 if (is_array($decoded)) {

@@ -9,7 +9,7 @@ function beta_cc_req(string $url, ?string $body = null, int $timeout = 8): array
     $ch = curl_init($url);
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => $timeout, CURLOPT_CONNECTTIMEOUT => 4]);
     if ($body !== null) { curl_setopt($ch, CURLOPT_POST, true); curl_setopt($ch, CURLOPT_POSTFIELDS, $body); curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: text/plain;charset=UTF-8']); }
-    $out = curl_exec($ch); $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE); $errno = curl_errno($ch); curl_close($ch);
+    $out = curl_exec($ch); $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE); $errno = curl_errno($ch);
     return [$code, $out === false ? null : (string) $out, $errno];
 }
 function beta_cc_url(string $sid): string { return BETA_CC_WS . '&sid=' . rawurlencode($sid) . '&t=' . bin2hex(random_bytes(4)); }

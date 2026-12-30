@@ -6,7 +6,6 @@ curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
 curl_setopt($ch, CURLOPT_TIMEOUT, 8);
 $resp = curl_exec($ch);
 $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-curl_close($ch);
 
 if ($resp === false || $http !== 200) {
     json_out(['ok' => false, 'error' => 'Unable to fetch data from API'], 502);

@@ -138,7 +138,6 @@ if (!function_exists('stream_hub_fetch_helix_videos')) {
             $body = curl_exec($ch);
             $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
             $curlErr = curl_error($ch);
-            curl_close($ch);
             if ($curlErr !== '' || $code !== 200) {
                 $error = t('youtube_vod_helix_failed');
                 break;

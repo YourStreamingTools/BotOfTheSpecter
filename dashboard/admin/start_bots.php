@@ -93,7 +93,6 @@ function admin_start_bots_twitch_validate($accessToken)
     curl_setopt($ch, CURLOPT_HTTPHEADER, ['Authorization: OAuth ' . $accessToken]);
     $response = curl_exec($ch);
     $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     if ($httpCode !== 200) {
         return ['ok' => false, 'expires_in' => 0];
     }
@@ -158,7 +157,6 @@ function admin_start_bots_refresh_grant($clientId, $clientSecret, $refreshToken)
     curl_setopt($ch, CURLOPT_TIMEOUT, 10);
     $response = curl_exec($ch);
     $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     if ($httpCode !== 200) {
         return ['ok' => false];
     }

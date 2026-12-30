@@ -182,7 +182,6 @@ function youtube_http(string $method, string $url, array $headers = [], ?string 
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
     $err = curl_error($ch);
-    curl_close($ch);
     if ($raw === false) {
         return ['code' => 0, 'headers' => [], 'body' => '', 'json' => [], 'error' => $err];
     }

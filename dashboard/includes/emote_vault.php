@@ -72,7 +72,6 @@ function emote_vault_http_get_many(array $requests): array
             'error' => $errno ? curl_error($ch) : null,
         ];
         curl_multi_remove_handle($multi, $ch);
-        curl_close($ch);
     }
     curl_multi_close($multi);
     return $results;
@@ -99,7 +98,6 @@ function emote_vault_http_get_binary(string $url, int $maxBytes = EMOTE_VAULT_MA
     $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $contentType = (string) curl_getinfo($ch, CURLINFO_CONTENT_TYPE);
     $error = $errno ? curl_error($ch) : null;
-    curl_close($ch);
     if ($errno !== 0 || $status < 200 || $status >= 300 || !is_string($body) || $body === '') {
         return ['ok' => false, 'status' => $status, 'body' => '', 'content_type' => '', 'error' => $error ?: ('HTTP ' . $status)];
     }
@@ -682,7 +680,6 @@ function emote_vault_http_get_binary_many(array $urls, int $maxBytes = EMOTE_VAU
             'error' => $errno ? curl_error($ch) : null,
         ];
         curl_multi_remove_handle($multi, $ch);
-        curl_close($ch);
     }
     curl_multi_close($multi);
     return $results;

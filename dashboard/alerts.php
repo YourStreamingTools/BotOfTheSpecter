@@ -74,7 +74,6 @@ function alerts_run_sound_job(mysqli $db, $jobId, $prompt, $duration, $apiKey, $
         $ok = curl_exec($ch);
         $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlErr = curl_error($ch);
-        curl_close($ch);
         fclose($fh);
         clearstatcache(true, $tmp);
         if ($ok === false || $code !== 200) {

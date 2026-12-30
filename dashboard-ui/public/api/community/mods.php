@@ -161,7 +161,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
             curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
             $response = curl_exec($curl);
             $httpCode = (int)curl_getinfo($curl, CURLINFO_HTTP_CODE);
-            curl_close($curl);
             if ($response === false) {
                 echo json_encode(['success' => false, 'error' => 'helix_request_failed']);
                 exit();
@@ -319,7 +318,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
                 ]);
                 curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
                 $usersResponse = curl_exec($curl);
-                curl_close($curl);
                 if ($usersResponse !== false) {
                     $usersData = json_decode($usersResponse, true);
                     if (isset($usersData['data'])) {

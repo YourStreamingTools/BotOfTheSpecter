@@ -110,7 +110,6 @@ if (!function_exists('caddy_admin_request')) {
         $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $errno = curl_errno($ch);
         $err = curl_error($ch);
-        curl_close($ch);
 
         if ($errno) {
             return [

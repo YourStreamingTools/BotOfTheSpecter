@@ -24,7 +24,6 @@ try {
         ]);
         $response = curl_exec($ch);
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($httpCode === 200 && $response) {
             $data = json_decode($response, true);
             if (isset($data['online']) && $data['online'] === true) {

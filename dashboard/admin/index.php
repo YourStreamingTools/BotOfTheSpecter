@@ -690,7 +690,6 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['check_exchangerate_quo
         $response = curl_exec($ch);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlError = curl_error($ch);
-        curl_close($ch);
         if ($response === false || $curlError) {
             $message = t('admin_index_exchangerate_sync_failed') . ' ' . $curlError;
         } else {

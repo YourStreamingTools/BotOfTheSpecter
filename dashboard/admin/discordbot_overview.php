@@ -25,7 +25,6 @@ function discord_overview_api(string $path, string $authHeader): array
     ]);
     $body = curl_exec($ch);
     $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     $data = is_string($body) ? json_decode($body, true) : null;
     return [$status, is_array($data) ? $data : null];
 }

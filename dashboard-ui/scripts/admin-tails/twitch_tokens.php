@@ -6,7 +6,7 @@ function badm_tt_validate($token) {
     if ($token === '') { return ['success' => true, 'state' => 'none']; }
     $ch = curl_init('https://id.twitch.tv/oauth2/validate');
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => ['Authorization: OAuth ' . $token], CURLOPT_TIMEOUT => 10]);
-    $resp = curl_exec($ch); $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE); $err = curl_error($ch); curl_close($ch);
+    $resp = curl_exec($ch); $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE); $err = curl_error($ch);
     if ($err) { return ['success' => false, 'error' => $err]; }
     if ($code !== 200) { return ['success' => true, 'state' => 'invalid', 'http' => $code]; }
     $v = json_decode((string) $resp, true) ?: [];

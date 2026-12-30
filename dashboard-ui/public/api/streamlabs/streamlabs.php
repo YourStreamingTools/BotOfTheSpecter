@@ -116,7 +116,6 @@ if (true) {
         ]);
         $donations_response = curl_exec($ch);
         $donations_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($donations_code === 200) {
             $donations_data = json_decode($donations_response, true);
             if (isset($donations_data['data']) && is_array($donations_data['data'])) {
@@ -156,7 +155,6 @@ if (true) {
         ]);
         $socket_token_response = curl_exec($ch);
         $socketTokenCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($socketTokenCode === 200) {
             $socket_token_data = json_decode($socket_token_response, true);
             if (isset($socket_token_data['socket_token'])) {
@@ -194,7 +192,6 @@ if (true) {
         ]);
         $user_response = curl_exec($ch);
         $userDataCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($userDataCode === 200) {
             $user_data = json_decode($user_response, true);
             if (is_array($user_data)) {

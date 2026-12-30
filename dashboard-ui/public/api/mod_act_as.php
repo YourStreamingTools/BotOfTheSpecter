@@ -26,7 +26,6 @@ function mca_can_moderate(string $target, string $userId, string $token, string 
         curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $token, 'Client-ID: ' . $clientID], CURLOPT_TIMEOUT => 8, CURLOPT_CONNECTTIMEOUT => 4]);
         $res = curl_exec($ch);
         $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($res === false || $code !== 200) { error_log("beta mod_act_as.php moderated-channels check failed. HTTP: {$code}, user: {$userId}, target: {$target}"); return false; }
         $data = json_decode($res, true);
         if (!isset($data['data']) || !is_array($data['data'])) return false;

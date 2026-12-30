@@ -27,7 +27,6 @@ function tanggle_api_get($url, $token)
     ]);
     $response = curl_exec($ch);
     $http_code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     return [$http_code, $response];
 }
 

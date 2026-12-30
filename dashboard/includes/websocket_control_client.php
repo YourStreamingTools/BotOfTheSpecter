@@ -106,7 +106,6 @@ function websocket_control_request(string $method, string $path, ?array $jsonBod
     $errno = curl_errno($ch);
     $err = curl_error($ch);
     $http = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     if ($errno) {
         return ['ok' => false, 'status' => 0, 'data' => null, 'error' => $err ?: 'curl error'];
     }

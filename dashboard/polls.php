@@ -44,7 +44,6 @@ function polls_helix(string $method, string $url, ?array $body = null): array {
     $response = curl_exec($ch);
     $code = $response === false ? 0 : (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     if ($response === false) error_log('polls: ' . curl_error($ch));
-    curl_close($ch);
     return [$code, $response === false ? [] : (json_decode($response, true) ?: [])];
 }
 

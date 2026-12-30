@@ -125,7 +125,6 @@ function getTwitchSubTiers(array $twitchUserIds, $clientID, $accessToken) {
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_TIMEOUT, 8);
         $response = curl_exec($ch);
-        curl_close($ch);
         if ($response === false) {
             continue;
         }

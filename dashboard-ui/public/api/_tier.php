@@ -35,7 +35,6 @@ function beta_ensure_tier(mysqli $conn): void {
     ]);
     $response = curl_exec($ch);
     $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     if ($response === false || $httpCode !== 200) return;
     $data = json_decode((string) $response, true);
     $sub = $data['data'][0] ?? null;

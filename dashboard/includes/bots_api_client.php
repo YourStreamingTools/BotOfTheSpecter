@@ -115,7 +115,6 @@ function bots_api_request(string $method, string $path, ?array $jsonBody = null,
     $errno = curl_errno($ch);
     $err = curl_error($ch);
     $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     if ($errno) {
         return ['ok' => false, 'status' => 0, 'data' => null, 'error' => "curl error: $err"];
     }
@@ -149,7 +148,6 @@ function bots_api_health(): array {
     $errno = curl_errno($ch);
     $err = curl_error($ch);
     $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     if ($errno) {
         return ['ok' => false, 'status' => 0, 'data' => null, 'error' => "curl error: $err"];
     }

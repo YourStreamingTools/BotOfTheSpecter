@@ -125,7 +125,6 @@ function sql_api_request(
     $errno = curl_errno($ch);
     $err = curl_error($ch);
     $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
 
     if ($errno) {
         return [

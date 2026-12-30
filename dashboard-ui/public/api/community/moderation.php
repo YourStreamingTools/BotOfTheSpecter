@@ -83,7 +83,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'bans') {
     curl_setopt($curl, CURLOPT_TIMEOUT, 10);
     $response = curl_exec($curl);
     $httpCode = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
-    curl_close($curl);
     if ($response === false) {
         echo json_encode(['success' => false, 'error' => 'helix_request_failed']);
         exit();

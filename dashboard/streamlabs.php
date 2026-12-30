@@ -93,7 +93,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
         ]);
         $donations_response = curl_exec($ch);
         $donations_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($donations_code === 200) {
             $donations_data = json_decode($donations_response, true);
             if (isset($donations_data['data']) && is_array($donations_data['data'])) {
@@ -133,7 +132,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
         ]);
         $socket_token_response = curl_exec($ch);
         $socketTokenCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($socketTokenCode === 200) {
             $socket_token_data = json_decode($socket_token_response, true);
             if (isset($socket_token_data['socket_token'])) {
@@ -171,7 +169,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
         ]);
         $user_response = curl_exec($ch);
         $userDataCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($userDataCode === 200) {
             $user_data = json_decode($user_response, true);
             if (is_array($user_data)) {
@@ -246,7 +243,6 @@ if (isset($_GET['code']) && !$isActAsUser) {
         $response = curl_exec($ch);
         $httpcode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curl_error = curl_error($ch);
-        curl_close($ch);
         $token_data = json_decode($response, true);
         if ($httpcode === 200 && isset($token_data['access_token'])) {
             $new_access_token = $token_data['access_token'];

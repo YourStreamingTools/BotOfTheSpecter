@@ -670,7 +670,6 @@ if (isset($_GET['action']) && $_GET['action'] === 'narrate' && $_SERVER['REQUEST
     curl_setopt($ch, CURLOPT_TIMEOUT, $timeout);
     $wav = curl_exec($ch);
     $http = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     flock($lock, LOCK_UN);
     fclose($lock);
     if ($wav === false || $http === 0) {

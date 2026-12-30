@@ -53,7 +53,6 @@ function tw_get(string $path, string $cid, string $tok): ?array {
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 5, CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . $tok, 'Client-Id: ' . $cid]]);
     $raw = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     if ($raw === false || $code !== 200) { error_log("beta twitch users: helix $code"); return null; }
     $data = json_decode((string) $raw, true);
     $rows = is_array($data['data'] ?? null) ? $data['data'] : [];

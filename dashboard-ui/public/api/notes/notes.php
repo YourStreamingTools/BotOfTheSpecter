@@ -323,7 +323,6 @@ function notes_notify_ws(string $apiKey, string $action, ?int $noteId = null, ?i
         CURLOPT_TIMEOUT_MS => 1500,
     ]);
     @curl_exec($ch);
-    curl_close($ch);
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {

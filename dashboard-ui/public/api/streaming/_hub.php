@@ -280,7 +280,6 @@ if (!function_exists('stream_hub_fetch_helix_videos')) {
             $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
             if ($code === 401) beta_twitch_401();
             $curlErr = curl_error($ch);
-            curl_close($ch);
             if ($curlErr !== '' || $code !== 200) {
                 $error = t('youtube_vod_helix_failed');
                 break;

@@ -117,7 +117,6 @@ function requestTwitchAppAccessToken($clientID, $clientSecret) {
     $response = curl_exec($ch);
     $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $curlError = curl_error($ch);
-    curl_close($ch);
     if ($curlError) {
         return ['success' => false, 'error' => t('admin_twitch_tokens_err_curl', [$curlError])];
     }
@@ -283,7 +282,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['validate_token'])) {
         $response = curl_exec($ch);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlError = curl_error($ch);
-        curl_close($ch);
         if ($curlError) {
             echo json_encode(['success' => false, 'error' => t('admin_twitch_tokens_err_curl', [$curlError])]);
             exit;
@@ -473,7 +471,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['renew_token'])) {
         $response = curl_exec($ch);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlError = curl_error($ch);
-        curl_close($ch);
         if ($curlError) {
             echo json_encode(['success' => false, 'error' => t('admin_twitch_tokens_err_curl', [$curlError])]);
             exit;
@@ -807,7 +804,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['renew_custom'])) {
         $response = curl_exec($ch);
         $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlError = curl_error($ch);
-        curl_close($ch);
         if ($curlError) {
             echo json_encode(['success' => false, 'error' => t('admin_twitch_tokens_err_curl', [$curlError])]);
             exit;
@@ -891,7 +887,7 @@ function badm_tt_validate($token) {
     if ($token === '') { return ['success' => true, 'state' => 'none']; }
     $ch = curl_init('https://id.twitch.tv/oauth2/validate');
     curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_HTTPHEADER => ['Authorization: OAuth ' . $token], CURLOPT_TIMEOUT => 10]);
-    $resp = curl_exec($ch); $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE); $err = curl_error($ch); curl_close($ch);
+    $resp = curl_exec($ch); $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE); $err = curl_error($ch);
     if ($err) { return ['success' => false, 'error' => $err]; }
     if ($code !== 200) { return ['success' => true, 'state' => 'invalid', 'http' => $code]; }
     $v = json_decode((string) $resp, true) ?: [];

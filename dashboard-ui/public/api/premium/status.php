@@ -50,7 +50,6 @@ curl_setopt_array($ch, [
 $response = curl_exec($ch);
 $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
 $curlError = curl_error($ch);
-curl_close($ch);
 if ($response === false || $httpCode !== 200) {
     error_log("beta-dashboard premium: Twitch subscriptions HTTP $httpCode");
     $out['error'] = $response === false ? $curlError : "Twitch API returned HTTP $httpCode.";

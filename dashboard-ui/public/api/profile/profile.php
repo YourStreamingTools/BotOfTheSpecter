@@ -86,7 +86,6 @@ function resolveTwitchUserId($username) {
     $resp = curl_exec($ch);
     $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $err = curl_error($ch);
-    curl_close($ch);
     if ($resp === false || $code !== 200) {
         return array(false, t('twitch_api_error') . ': ' . ($err ?: "HTTP {$code}"));
     }
@@ -130,7 +129,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
             curl_setopt($ch, CURLOPT_TIMEOUT, 5);
             curl_exec($ch);
             if (is_resource($ch) || (is_object($ch) && get_class($ch) === 'CurlHandle')) {
-                curl_close($ch);
             }
         }
 
@@ -173,7 +171,6 @@ if (isset($_GET['ajax_action']) && $_GET['ajax_action'] === 'list') {
                     $validate_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
                     $validate_data = json_decode($validate_response, true);
                     if (is_resource($ch) || (is_object($ch) && get_class($ch) === 'CurlHandle')) {
-                        curl_close($ch);
                     }
                     if ($validate_code === 200 && isset($validate_data['channel_id'])) {
                         $streamelementsLinked = true;

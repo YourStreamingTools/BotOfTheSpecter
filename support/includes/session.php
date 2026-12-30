@@ -20,7 +20,6 @@ if (!function_exists('validate_twitch_token')) {
         curl_setopt($ch, CURLOPT_TIMEOUT, 5);
         $response = curl_exec($ch);
         $http = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         return ($response !== false && $http === 200);
     }
 }
@@ -41,7 +40,6 @@ if (!function_exists('refresh_twitch_token')) {
         curl_setopt($ch, CURLOPT_TIMEOUT, 8);
         $response = curl_exec($ch);
         $http = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
         if ($response === false || $http !== 200) return false;
         $data = json_decode($response, true);
         if (empty($data['access_token'])) return false;

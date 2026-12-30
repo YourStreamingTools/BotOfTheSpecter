@@ -165,7 +165,6 @@ if (!function_exists('members_resolve_twitch_usernames')) {
                 'Authorization: Bearer ' . $accessToken,
             ]);
             $res = curl_exec($ch);
-            curl_close($ch);
             $data = json_decode((string) $res, true);
             if (!isset($data['data']) || !is_array($data['data'])) {
                 continue;

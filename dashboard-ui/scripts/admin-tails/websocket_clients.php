@@ -54,7 +54,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['refresh_overlays'])) 
     ]);
     $out = curl_exec($ch);
     $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     $ok = $out !== false && $status === 200;
     admin_audit_log('admin_ws_overlay_refresh', $ok ? 'info' : 'warning', ['display_name' => $u['twitch_display_name']], 'websocket_client', $u['twitch_display_name']);
     echo json_encode(['success' => $ok, 'message' => $ok ? 'Refresh sent. Their overlays will reload shortly.' : 'Could not reach the websocket server.']);

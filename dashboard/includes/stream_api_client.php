@@ -22,7 +22,6 @@ function streamApiRequest(string $base, string $apiKey, string $path, int $timeo
     $body = curl_exec($ch);
     $http = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $err = curl_error($ch);
-    curl_close($ch);
     if ($body === false) {
         return ['ok' => false, 'error' => $err !== '' ? $err : 'curl_failed', 'http' => $http, 'body' => null];
     }

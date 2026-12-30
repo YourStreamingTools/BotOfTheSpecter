@@ -152,7 +152,6 @@ function premium_fetch_subscription_status(array $plans, bool $betaAccess): arra
     $subResponse = curl_exec($ch);
     $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
     $curlError = curl_error($ch);
-    curl_close($ch);
 
     if ($subResponse !== false && $httpCode === 200) {
         $subData = json_decode($subResponse, true);

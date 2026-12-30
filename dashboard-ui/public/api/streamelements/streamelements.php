@@ -34,7 +34,6 @@ function streamelements_api_get(string $url, array $headers): array
     curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
     $body = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     $data = json_decode(is_string($body) ? $body : '', true);
     return [$code, is_array($data) ? $data : []];
 }

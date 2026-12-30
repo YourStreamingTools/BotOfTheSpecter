@@ -55,7 +55,6 @@ function beta_watched_twitch_user(string $name, string $clientId, string $token)
     ]);
     $body = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     if ($code === 401) beta_twitch_401();
     if ($code !== 200 || !is_string($body)) return null;
     $data = json_decode($body, true);
