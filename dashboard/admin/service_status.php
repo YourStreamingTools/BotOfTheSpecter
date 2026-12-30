@@ -144,7 +144,7 @@ function getSystemdUnitStatus($service_name, $ssh_host, $ssh_username, $ssh_pass
         }
         $output = SSHConnectionManager::executeCommandNoMarker(
             $connection,
-            'systemctl show --property=ActiveState,SubState,MainPID --no-pager ' . $service_name
+            'systemctl show --property=ActiveState,SubState,MainPID,ActiveEnterTimestamp --timestamp=unix --no-pager ' . $service_name
         );
         if ($output === false) {
             return ['status' => 'Error', 'pid' => $pid, 'uptime_seconds' => $uptime];
@@ -156,7 +156,7 @@ function getSystemdUnitStatus($service_name, $ssh_host, $ssh_username, $ssh_pass
             }
             [$k, $v] = explode('=', $line, 2);
             $k = trim($k);
-            if ($k === 'ActiveState' || $k === 'SubState' || $k === 'MainPID') {
+            if ($k === 'ActiveState' || $k === 'SubState' || $k === 'MainPID' || $k === 'ActiveEnterTimestamp') {
                 $props[$k] = trim($v);
             }
         }
@@ -178,7 +178,7 @@ function getSystemdUnitStatus($service_name, $ssh_host, $ssh_username, $ssh_pass
             $status = ucfirst($active);
         }
         if ($status === 'Running') {
-            $uptime = readUnitUptimeSeconds($connection, $service_name);
+            $uptime = serviceUptimeSecondsFromStamp($props['ActiveEnterTimestamp'] ?? '');
         }
         return ['status' => $status, 'pid' => $pid, 'uptime_seconds' => $uptime];
     } catch (Exception $e) {
