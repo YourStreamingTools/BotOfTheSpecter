@@ -54,11 +54,12 @@ SMTP_FROM_NAME = os.environ.get('SMTP_FROM_NAME') or 'BotOfTheSpecter'
 # Maximum attachment size allowed for email (50 MB). Larger files must be delivered via S3 signed link.
 MAX_EMAIL_ZIP_SIZE = 50 * 1024 * 1024
 
-# CloudFlare R2 configuration for large file delivery
+# OVH S3 configuration for large file delivery
 S3_HOST = os.environ.get('S3_ENDPOINT_HOSTNAME')
 S3_KEY = os.environ.get('S3_ACCESS_KEY')
 S3_SECRET = os.environ.get('S3_SECRET_KEY')
-S3_BUCKET = os.environ.get('S3_BUCKET_NAME') or 'specterexports'
+S3_BUCKET = os.environ.get('S3_BUCKET_NAME') or 'botofthespecter-exports'
+S3_REGION = os.environ.get('S3_REGION') or 'ap-southeast-syd'
 S3_VERIFY = os.environ.get('S3_VERIFY', '1').lower() not in ('0', 'false', 'no')
 S3_ALWAYS_UPLOAD = os.environ.get('S3_ALWAYS_UPLOAD', 'False').lower() in ('true', '1', 'yes')
 
@@ -74,13 +75,13 @@ def log(msg):
 
 def make_r2_client():
     if not boto3:
-        raise RuntimeError('boto3 not installed; cannot upload to R2')
+        raise RuntimeError('boto3 not installed; cannot upload to S3')
     if not all([S3_HOST, S3_KEY, S3_SECRET]):
-        raise RuntimeError('R2 configuration missing (S3_ENDPOINT_HOSTNAME, S3_ACCESS_KEY, S3_SECRET_KEY)')
+        raise RuntimeError('S3 configuration missing (S3_ENDPOINT_HOSTNAME, S3_ACCESS_KEY, S3_SECRET_KEY)')
     endpoint = f'https://{S3_HOST}' if not S3_HOST.startswith('http') else S3_HOST
     cfg = Config(
         signature_version='s3v4',
-        s3={'addressing_style': 'virtual'},
+        s3={'addressing_style': 'path'},
         connect_timeout=10,
         read_timeout=120,
         retries={'max_attempts': 4, 'mode': 'standard'},
@@ -91,7 +92,7 @@ def make_r2_client():
         endpoint_url=endpoint,
         aws_access_key_id=S3_KEY,
         aws_secret_access_key=S3_SECRET,
-        region_name='auto',  # Required by R2
+        region_name=S3_REGION,
         config=cfg
     )
     try:
@@ -103,7 +104,7 @@ def make_r2_client():
 async def upload_to_r2(local_path, key):
     try:
         client = make_r2_client()
-        log(f'Uploading {local_path} to R2 bucket {S3_BUCKET} with key {key}')
+        log(f'Uploading {local_path} to S3 bucket {S3_BUCKET} with key {key}')
         with open(local_path, 'rb') as fh:
             client.put_object(Bucket=S3_BUCKET, Key=key, Body=fh)
         log(f'Upload succeeded')
