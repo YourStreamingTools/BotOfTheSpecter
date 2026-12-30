@@ -535,6 +535,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $channelId = $userId; // channel which is setting up the custom bot
             // Determine whether an existing custom bot record exists so we only reset verification on changes
             $isVerified = 0; // default for new records or when changed
+            $conn->query("DELETE FROM custom_bots WHERE is_verified = 0 AND created_at < NOW() - INTERVAL 24 HOUR"); // Unverified custom bots are forgotten after 24 hours
             $selectSQL = "SELECT bot_username, bot_channel_id, is_verified FROM custom_bots WHERE channel_id = ? LIMIT 1";
             $selStmt = mysqli_prepare($conn, $selectSQL);
             $existingRow = null;
@@ -566,7 +567,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Determine whether to UPDATE or INSERT based on whether record exists
             if ($existingRow) {
                 // Record exists, do UPDATE
-                $updateSQL = "UPDATE custom_bots SET bot_username = ?, bot_channel_id = ?, is_verified = ? WHERE channel_id = ?";
+                $updateSQL = "UPDATE custom_bots SET bot_username = ?, bot_channel_id = ?, is_verified = ?, created_at = NOW() WHERE channel_id = ?";
                 $stmt = mysqli_prepare($conn, $updateSQL);
                 if ($stmt) {
                     mysqli_stmt_bind_param($stmt, 'ssii', $botName, $botId, $isVerified, $channelId);
@@ -1110,6 +1111,7 @@ ob_start();
                 <?php
                 // Load existing custom bot for this channel if present (include verification state)
                 $existingBot = null;
+                $conn->query("DELETE FROM custom_bots WHERE is_verified = 0 AND created_at < NOW() - INTERVAL 24 HOUR"); // Unverified custom bots are forgotten after 24 hours
                 $cbStmt = $conn->prepare("SELECT bot_username, bot_channel_id, is_verified FROM custom_bots WHERE channel_id = ? LIMIT 1");
                 if ($cbStmt) {
                     $cbStmt->bind_param('i', $userId);

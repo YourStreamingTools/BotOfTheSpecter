@@ -453,6 +453,7 @@ function modules_build_list_payload(mysqli $db, mysqli $conn, $user_id, $usernam
     }
 
     $moduleBots = [];
+    $conn->query("DELETE FROM custom_module_bots WHERE is_verified = 0 AND created_at < NOW() - INTERVAL 24 HOUR"); // Unverified bots are forgotten after 24 hours
     $mbStmt = $conn->prepare("SELECT id, bot_username, bot_channel_id, is_verified FROM custom_module_bots WHERE channel_id = ? ORDER BY bot_username ASC");
     if ($mbStmt) {
         $mbStmt->bind_param('i', $user_id);
@@ -620,6 +621,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action']) && $_POST['
     }
     $botId = (string) $resolvedId;
     // Prevent duplicate bot username for this channel
+    $conn->query("DELETE FROM custom_module_bots WHERE is_verified = 0 AND created_at < NOW() - INTERVAL 24 HOUR"); // Unverified bots are forgotten after 24 hours
     $dupStmt = $conn->prepare("SELECT id FROM custom_module_bots WHERE channel_id = ? AND bot_username = ? LIMIT 1");
     $isDupe = false;
     if ($dupStmt) {

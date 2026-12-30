@@ -35,11 +35,12 @@ $resp = curl_exec($ch);
 if ($resp === false) {
     $err = curl_error($ch);
     error_log("OAuth token request failed: $err");
-echo 'Failed to contact Twitch token endpoint: ' . h($err);
+    echo 'Failed to contact Twitch token endpoint: ' . h($err);
     exit;
 }
 
 $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+
 $data = json_decode($resp, true);
 if (empty($data['access_token'])) {
     // include any returned error for debugging
@@ -67,7 +68,7 @@ $u = curl_exec($ch);
 if ($u === false) {
     $err = curl_error($ch);
     error_log("Failed to fetch Twitch user: $err");
-echo 'Failed to fetch Twitch user: ' . h($err);
+    echo 'Failed to fetch Twitch user: ' . h($err);
     exit;
 }
 $http_code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -90,4 +91,3 @@ header('Location: feedback.php');
 exit;
 
 ?>
-
