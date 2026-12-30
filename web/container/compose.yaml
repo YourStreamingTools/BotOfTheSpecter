@@ -59,3 +59,12 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+
+networks:
+  default:
+    driver_opts:
+      # The VPC interface MTU is 1450. A 1500 bridge MTU makes TCP
+      # advertise an MSS the VPC cannot carry, so large transfers
+      # from Specter servers (media cache on syd1) stall on dropped
+      # packets and retransmits.
+      com.docker.network.driver.mtu: "1450"
