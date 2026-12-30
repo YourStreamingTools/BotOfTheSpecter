@@ -151,6 +151,17 @@
 
 # ===== PHP frontends =====
 
+# Short domain: apex and www redirect to the main site. Without a block
+# here Caddy has no certificate for these names and HTTPS fails.
+botspecter.com, www.botspecter.com {
+    redir https://botofthespecter.com{uri} 301
+    import security
+    log {
+        output file /var/log/caddy/botspecter.log
+        import log_redact
+    }
+}
+
 botofthespecter.com, www.botofthespecter.com {
     root * /var/www/home
     # The old PHP legal pages are gone: /privacy and /terms are React routes (home-ui).
