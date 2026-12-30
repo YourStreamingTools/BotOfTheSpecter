@@ -398,15 +398,17 @@ if ($service === 'web_caddy') {
     echo json_encode(['status' => $pid !== 'N/A' ? 'Running' : 'Error', 'pid' => $pid, 'uptime_seconds' => null]);
     exit();
 }
-$result = getServiceStatus(
-    $config['service_name'], 
-    $config['ssh_host'], 
-    $config['ssh_username'], 
+// Lightweight probe for every unit: full systemctl status output can be
+// huge for chatty units and time out before the Active line arrives.
+$result = getSystemdUnitStatus(
+    $config['service_name'],
+    $config['ssh_host'],
+    $config['ssh_username'],
     $config['ssh_password']
 );
 // v6-host is the bot service's name until the bot server next reboots
 if ($service === 'v6_host' && $result['status'] !== 'Running') {
-    $previous = getServiceStatus('v6-host.service', $config['ssh_host'], $config['ssh_username'], $config['ssh_password']);
+    $previous = getSystemdUnitStatus('v6-host.service', $config['ssh_host'], $config['ssh_username'], $config['ssh_password']);
     if ($previous['status'] === 'Running') {
         $result = $previous;
     }
