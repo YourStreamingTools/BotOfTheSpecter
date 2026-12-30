@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mega S4 helpers for extended VOD MP4s (prefix vods/{username}/)."""
+"""OVH S3 helpers for extended VOD MP4s (prefix vods/{username}/)."""
 import os
 import re
 from datetime import datetime, timedelta
@@ -33,12 +33,12 @@ def vods_key(username: str, filename: str) -> str | None:
 
 
 def s3_client():
-    endpoint = (os.getenv("MEGAS4_ENDPOINT") or "").strip()
-    region = (os.getenv("MEGAS4_REGION") or "g").strip() or "g"
-    access = (os.getenv("MEGAS4_ACCESS_KEY") or "").strip()
-    secret = (os.getenv("MEGAS4_SECRET_KEY") or "").strip()
+    endpoint = (os.getenv("OVH_S3_ENDPOINT") or os.getenv("MEGAS4_ENDPOINT") or "").strip()
+    region = (os.getenv("OVH_S3_REGION") or os.getenv("MEGAS4_REGION") or "ap-southeast-syd").strip()
+    access = (os.getenv("OVH_S3_ACCESS_KEY") or os.getenv("MEGAS4_ACCESS_KEY") or "").strip()
+    secret = (os.getenv("OVH_S3_SECRET_KEY") or os.getenv("MEGAS4_SECRET_KEY") or "").strip()
     if not endpoint or not access or not secret:
-        raise RuntimeError("MegaS4 credentials are not configured")
+        raise RuntimeError("OVH S3 credentials are not configured")
     return boto3.client(
         "s3",
         endpoint_url=endpoint,
@@ -50,7 +50,7 @@ def s3_client():
 
 
 def bucket_name() -> str:
-    return (os.getenv("MEGAS4_BUCKET") or "botofthespecter").strip()
+    return (os.getenv("OVH_S3_BUCKET") or os.getenv("MEGAS4_BUCKET") or "botofthespecter").strip()
 
 
 def upload_vod(local_path: str, username: str, filename: str) -> str:

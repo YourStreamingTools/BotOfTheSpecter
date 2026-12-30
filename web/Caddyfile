@@ -689,7 +689,7 @@ streamersconnect.com, www.streamersconnect.com {
 
 # ===== Static asset hosts =====
 
-# VODs: local files on syd1 (VPC 10.10.240.9) then Mega S4 vods/ prefix.
+# VODs: local files on syd1 (VPC 10.10.240.9) then OVH vods/ prefix via syd1 mounts.
 # Named downloads use /{user}/{disk.mp4}/{title.mp4} so the last path
 # segment is the saved filename. S4 keys stay vods/{user}/{disk.mp4}.
 vods.botofthespecter.com {
@@ -698,26 +698,16 @@ vods.botofthespecter.com {
         reverse_proxy 10.10.240.9:8092 {
             @missing status 404
             handle_response @missing {
-                rewrite * {env.STORAGE_PREFIX}/vods/{re.named_vod.1}/{re.named_vod.2}
-                reverse_proxy {env.STORAGE_HOST}:443 {
-                    header_up Host {env.STORAGE_HOST}
-                    transport http {
-                        tls
-                    }
-                }
+                rewrite * /media/vods/{re.named_vod.1}/{re.named_vod.2}
+                reverse_proxy 10.10.240.9:8092
             }
         }
     }
     reverse_proxy 10.10.240.9:8092 {
         @missing status 404
         handle_response @missing {
-            rewrite * {env.STORAGE_PREFIX}/vods{http.request.uri.path}
-            reverse_proxy {env.STORAGE_HOST}:443 {
-                header_up Host {env.STORAGE_HOST}
-                transport http {
-                    tls
-                }
-            }
+            rewrite * /media/vods{http.request.uri.path}
+            reverse_proxy 10.10.240.9:8092
         }
     }
     import security

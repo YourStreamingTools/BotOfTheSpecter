@@ -23,7 +23,7 @@ ROOT = os.getenv("STREAM_FILES_ROOT") or os.getenv("STREAM_ROOT_PATH") or "/var/
 BIND_HOST = os.getenv("STORAGE_HTTP_HOST") or os.getenv("VOD_INTERNAL_HOST") or "10.10.240.9"
 BIND_PORT = int(os.getenv("STORAGE_HTTP_PORT") or os.getenv("VOD_INTERNAL_PORT") or "8092")
 MEDIA_ROOT = os.getenv("STORAGE_MEDIA_ROOT") or "/mnt/specter-media"
-MEDIA_STORES = {"cdn", "media", "soundalerts", "videoalerts", "walkons", "usermusic"}
+MEDIA_STORES = {"cdn", "media", "soundalerts", "videoalerts", "walkons", "usermusic", "vods"}
 SAFE_USER = re.compile(r"^[a-zA-Z0-9_]{1,64}$")
 SAFE_FILE = re.compile(r"^[^/\\]+\.mp4$", re.IGNORECASE)
 
