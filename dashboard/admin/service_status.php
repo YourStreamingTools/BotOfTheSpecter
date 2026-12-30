@@ -102,7 +102,7 @@ function getServiceStatus($service_name, $ssh_host, $ssh_username, $ssh_password
     try {
         $connection = SSHConnectionManager::getConnection($ssh_host, $ssh_username, $ssh_password);
         if ($connection) {
-            $output = SSHConnectionManager::executeCommand($connection, "systemctl status $service_name");
+            $output = SSHConnectionManager::executeCommand($connection, "systemctl status --no-pager $service_name");
             if ($output) {
                 if (preg_match('/Active:\s*active\s*\(running\)/', $output)) {
                     $status = 'Running';
@@ -383,6 +383,19 @@ if (isset($wsControlStatusUnits[$service])) {
             'error' => $ws['error'] ?? 'websocket control API failed',
         ]);
     }
+    exit();
+}
+if ($service === 'web_caddy') {
+    // Web Caddy runs in this container now, not on the old web host.
+    $pid = 'N/A';
+    foreach (glob('/proc/[0-9]*/cmdline') ?: [] as $cmdlineFile) {
+        $cmd = @file_get_contents($cmdlineFile);
+        if ($cmd !== false && strpos($cmd, "caddy\0run") !== false) {
+            $pid = basename(dirname($cmdlineFile));
+            break;
+        }
+    }
+    echo json_encode(['status' => $pid !== 'N/A' ? 'Running' : 'Error', 'pid' => $pid, 'uptime_seconds' => null]);
     exit();
 }
 $result = getServiceStatus(

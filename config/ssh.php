@@ -154,7 +154,7 @@ if (!class_exists('SSHConnectionManager')) {
                 fclose($stream);
                 fclose($errorStream);
                 // Check if stream timed out
-                if ($info['timed_out']) {
+                if (!empty($info['timed_out'])) {
                     error_log("SSH command timed out: $command");
                     self::$last_exit_status = null;
                     return false;
@@ -206,7 +206,7 @@ if (!class_exists('SSHConnectionManager')) {
             $info = stream_get_meta_data($stream);
             fclose($stream);
             fclose($errorStream);
-            if ($info['timed_out']) {
+            if (!empty($info['timed_out'])) {
                 error_log("SSH command timed out (no-marker): $command");
                 return false;
             }
