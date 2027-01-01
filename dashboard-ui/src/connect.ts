@@ -20,6 +20,7 @@ export function connectResult(search: string): { kind: 'ok' | 'warn' | 'error'; 
     case 'no_channel': return { kind: 'error', text: 'That Google account has no YouTube channel. Try again with the account that owns your channel.' }
     case 'missing_scope': return { kind: 'error', text: `${n} was not connected because a permission was left unticked. Try again and allow all of them.` }
     case 'no_refresh': return { kind: 'error', text: `${n} did not give Specter lasting access. Remove Specter from your Google account's connected apps, then try again.` }
+    case 'bad_keys': return { kind: 'error', text: `${n} rejected your Client ID or Client Secret. Check the keys saved on the Media Player page, then connect again.` }
     default: return { kind: 'error', text: `${n} could not be connected. Try again, and contact support if it keeps happening.` }
   }
 }

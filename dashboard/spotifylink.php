@@ -195,18 +195,23 @@ if ($isActAsUser && isset($_GET['code'])) {
         $checkStmt->execute();
         $exists = $checkStmt->get_result()->num_rows > 0;
         $checkStmt->close();
-        if ($exists) {
-            // Update existing tokens for the user
-            $updateStmt = $conn->prepare("UPDATE spotify_tokens SET access_token = ?, refresh_token = ?, auth = 1 WHERE user_id = ?");
-            $updateStmt->bind_param("ssi", $access_token, $refresh_token, $user_id);
-            $updateStmt->execute();
-            $updateStmt->close();
-        } else {
-            // Insert new tokens if none exist for this user
-            $insertStmt = $conn->prepare("INSERT INTO spotify_tokens (user_id, access_token, refresh_token, auth) VALUES (?, ?, ?, 1)");
-            $insertStmt->bind_param("iss", $user_id, $access_token, $refresh_token);
-            $insertStmt->execute();
-            $insertStmt->close();
+        try {
+            if ($exists) {
+                // Update existing tokens for the user
+                $updateStmt = $conn->prepare("UPDATE spotify_tokens SET access_token = ?, refresh_token = ?, auth = 1, needs_reauth = 0 WHERE user_id = ?");
+                $updateStmt->bind_param("ssi", $access_token, $refresh_token, $user_id);
+                $updateStmt->execute();
+                $updateStmt->close();
+            } else {
+                // Insert new tokens if none exist for this user
+                $insertStmt = $conn->prepare("INSERT INTO spotify_tokens (user_id, access_token, refresh_token, auth, needs_reauth) VALUES (?, ?, ?, 1, 0)");
+                $insertStmt->bind_param("iss", $user_id, $access_token, $refresh_token);
+                $insertStmt->execute();
+                $insertStmt->close();
+            }
+        } catch (mysqli_sql_exception $e) {
+            error_log('[spotifylink] save failed access_len=' . strlen($access_token) . ' refresh_len=' . strlen($refresh_token) . ': ' . $e->getMessage());
+            throw $e;
         }
         $message = t('spotifylink_msg_link_success');
         $messageType = "is-success";

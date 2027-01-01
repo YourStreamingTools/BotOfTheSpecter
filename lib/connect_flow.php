@@ -274,7 +274,7 @@ function connect_save_spotify(mysqli $db, array $user, array $record): string
     ]);
     if (empty($t['access_token']) || empty($t['refresh_token'])) {
         error_log('[connect] spotify token exchange failed http=' . $code . ' error=' . (is_string($t['error'] ?? null) ? $t['error'] : ''));
-        return 'failed';
+        return ($t['error'] ?? null) === 'invalid_client' ? 'bad_keys' : 'failed';
     }
     $uid = (int) $user['id'];
     $st = $db->prepare('SELECT 1 FROM spotify_tokens WHERE user_id = ?');
@@ -283,8 +283,12 @@ function connect_save_spotify(mysqli $db, array $user, array $record): string
     $st->execute();
     $exists = $st->get_result()->num_rows > 0;
     $st->close();
-    $sql = $exists ? 'UPDATE spotify_tokens SET access_token = ?, refresh_token = ?, auth = 1 WHERE user_id = ?' : 'INSERT INTO spotify_tokens (access_token, refresh_token, user_id, auth) VALUES (?, ?, ?, 1)';
-    return connect_run($db, $sql, 'ssi', [(string) $t['access_token'], (string) $t['refresh_token'], $uid]) ? 'ok' : 'failed';
+    $sql = $exists ? 'UPDATE spotify_tokens SET access_token = ?, refresh_token = ?, auth = 1, needs_reauth = 0 WHERE user_id = ?' : 'INSERT INTO spotify_tokens (access_token, refresh_token, user_id, auth, needs_reauth) VALUES (?, ?, ?, 1, 0)';
+    $access = (string) $t['access_token'];
+    $refresh = (string) $t['refresh_token'];
+    if (connect_run($db, $sql, 'ssi', [$access, $refresh, $uid])) return 'ok';
+    error_log('[connect] spotify save failed access_len=' . strlen($access) . ' refresh_len=' . strlen($refresh));
+    return 'failed';
 }
 
 function connect_save_streamelements(mysqli $db, array $user, array $record): string
