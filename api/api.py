@@ -5282,38 +5282,44 @@ async def delete_timer(
 
 VALID_RAFFLE_STATUS = {"scheduled", "running", "ended"}
 VALID_FOLLOW_UNITS = {"days", "weeks", "months", "years"}
+RAFFLE_DEFAULT_WEIGHTS = {"weight_sub_t1": 2.0, "weight_sub_t2": 3.0, "weight_sub_t3": 4.0, "weight_vip": 1.5}
 
 def _raffle_config_params(name, prize, number_of_winners, is_weighted,
                           weight_sub_t1, weight_sub_t2, weight_sub_t3, weight_vip,
                           exclude_mods, subscribers_only, followers_only,
                           followers_min_enabled, followers_min_value, followers_min_unit):
-    if not name or not name.strip():
-        raise HTTPException(status_code=400, detail="name is required")
-    if number_of_winners is None or number_of_winners <= 0:
-        raise HTTPException(status_code=400, detail="number_of_winners must be a positive integer")
-    for label, w in (("weight_sub_t1", weight_sub_t1), ("weight_sub_t2", weight_sub_t2),
-                     ("weight_sub_t3", weight_sub_t3), ("weight_vip", weight_vip)):
-        if w is None or w < 1 or w > 999.99:
-            raise HTTPException(status_code=400, detail=f"{label} must be between 1.00 and 999.99")
-    unit = (followers_min_unit or "days").strip().lower()
-    if unit not in VALID_FOLLOW_UNITS:
-        unit = "days"
+    # Same rules as the website dashboard (dashboard-ui raffles.php) and the desktop app.
+    name = (name or "").strip()
+    prize = (prize or "").strip()
+    if not name or len(name) > 255 or re.search(r"[\x00-\x1F\x7F]", name):
+        raise HTTPException(status_code=400, detail="Raffle name must be 1 to 255 characters on one line")
+    if not prize or len(prize) > 1000 or re.search(r"[\x00-\x09\x0B\x0C\x0E-\x1F\x7F]", prize):
+        raise HTTPException(status_code=400, detail="Prize must be 1 to 1000 characters")
+    if number_of_winners is None or not 1 <= number_of_winners <= 100:
+        raise HTTPException(status_code=400, detail="Number of winners must be 1 to 100")
+    weights = dict(RAFFLE_DEFAULT_WEIGHTS)
+    if is_weighted:
+        weights = {"weight_sub_t1": weight_sub_t1, "weight_sub_t2": weight_sub_t2,
+                   "weight_sub_t3": weight_sub_t3, "weight_vip": weight_vip}
+        for label, w in weights.items():
+            if w is None or not 1 <= w <= 100 or round(w, 2) != w:
+                raise HTTPException(status_code=400, detail=f"{label} must be 1 to 100 (two decimals)")
     fo = 1 if followers_only else 0
-    fme = 1 if followers_min_enabled else 0
-    fmv = max(0, int(followers_min_value or 0))
-    if not fo:
-        fme, fmv, unit = 0, 0, "days"
-    if not fme:
-        fmv, unit = 0, "days"
+    fme = 1 if fo and followers_min_enabled else 0
+    fmv, unit = 0, "days"
+    if fme:
+        fmv = int(followers_min_value or 0)
+        unit = (followers_min_unit or "").strip().lower()
+        if not 1 <= fmv <= 1000:
+            raise HTTPException(status_code=400, detail="Minimum follow time must be 1 to 1000")
+        if unit not in VALID_FOLLOW_UNITS:
+            raise HTTPException(status_code=400, detail="Follow time unit must be days, weeks, months or years")
     return {
-        "name": name.strip(),
-        "prize": (prize or "").strip(),
+        "name": name,
+        "prize": prize,
         "number_of_winners": int(number_of_winners),
         "is_weighted": 1 if is_weighted else 0,
-        "weight_sub_t1": float(weight_sub_t1),
-        "weight_sub_t2": float(weight_sub_t2),
-        "weight_sub_t3": float(weight_sub_t3),
-        "weight_vip": float(weight_vip),
+        **weights,
         "exclude_mods": 1 if exclude_mods else 0,
         "subscribers_only": 1 if subscribers_only else 0,
         "followers_only": fo,
@@ -5482,18 +5488,18 @@ async def get_raffle_winners(api_key: str = Query(...), raffle_id: int = Query(.
 async def add_raffle(
     api_key: str = Query(...),
     name: str = Query(..., description="Raffle name", max_length=255),
-    prize: str = Query("", description="Prize description"),
-    number_of_winners: int = Query(1, description="How many winners to draw", ge=1),
+    prize: str = Query(..., description="Prize description (1 to 1000 characters)", max_length=1000),
+    number_of_winners: int = Query(1, description="How many winners to draw (1 to 100)", ge=1, le=100),
     is_weighted: bool = Query(False, description="Weight entries by sub tier / VIP"),
-    weight_sub_t1: float = Query(2.0, description="Tier 1 sub weight multiplier"),
-    weight_sub_t2: float = Query(3.0, description="Tier 2 sub weight multiplier"),
-    weight_sub_t3: float = Query(4.0, description="Tier 3 sub weight multiplier"),
-    weight_vip: float = Query(1.5, description="VIP weight multiplier"),
+    weight_sub_t1: float = Query(2.0, description="Tier 1 sub weight multiplier (1 to 100, two decimals; used only when weighted)"),
+    weight_sub_t2: float = Query(3.0, description="Tier 2 sub weight multiplier (1 to 100, two decimals; used only when weighted)"),
+    weight_sub_t3: float = Query(4.0, description="Tier 3 sub weight multiplier (1 to 100, two decimals; used only when weighted)"),
+    weight_vip: float = Query(1.5, description="VIP weight multiplier (1 to 100, two decimals; used only when weighted)"),
     exclude_mods: bool = Query(False, description="Exclude moderators"),
     subscribers_only: bool = Query(False, description="Subscribers only"),
     followers_only: bool = Query(False, description="Followers only"),
     followers_min_enabled: bool = Query(False, description="Require a minimum follow time"),
-    followers_min_value: int = Query(0, description="Minimum follow time amount", ge=0),
+    followers_min_value: int = Query(0, description="Minimum follow time amount (1 to 1000 when followers_min_enabled)", ge=0),
     followers_min_unit: str = Query("days", description="days | weeks | months | years"),
     channel: str = Query(None),
 ):
@@ -5542,18 +5548,18 @@ async def update_raffle(
     api_key: str = Query(...),
     id: int = Query(..., description="Raffle id to update"),
     name: str = Query(..., description="Raffle name", max_length=255),
-    prize: str = Query("", description="Prize description"),
-    number_of_winners: int = Query(1, description="How many winners to draw", ge=1),
+    prize: str = Query(..., description="Prize description (1 to 1000 characters)", max_length=1000),
+    number_of_winners: int = Query(1, description="How many winners to draw (1 to 100)", ge=1, le=100),
     is_weighted: bool = Query(False, description="Weight entries by sub tier / VIP"),
-    weight_sub_t1: float = Query(2.0, description="Tier 1 sub weight multiplier"),
-    weight_sub_t2: float = Query(3.0, description="Tier 2 sub weight multiplier"),
-    weight_sub_t3: float = Query(4.0, description="Tier 3 sub weight multiplier"),
-    weight_vip: float = Query(1.5, description="VIP weight multiplier"),
+    weight_sub_t1: float = Query(2.0, description="Tier 1 sub weight multiplier (1 to 100, two decimals; used only when weighted)"),
+    weight_sub_t2: float = Query(3.0, description="Tier 2 sub weight multiplier (1 to 100, two decimals; used only when weighted)"),
+    weight_sub_t3: float = Query(4.0, description="Tier 3 sub weight multiplier (1 to 100, two decimals; used only when weighted)"),
+    weight_vip: float = Query(1.5, description="VIP weight multiplier (1 to 100, two decimals; used only when weighted)"),
     exclude_mods: bool = Query(False, description="Exclude moderators"),
     subscribers_only: bool = Query(False, description="Subscribers only"),
     followers_only: bool = Query(False, description="Followers only"),
     followers_min_enabled: bool = Query(False, description="Require a minimum follow time"),
-    followers_min_value: int = Query(0, description="Minimum follow time amount", ge=0),
+    followers_min_value: int = Query(0, description="Minimum follow time amount (1 to 1000 when followers_min_enabled)", ge=0),
     followers_min_unit: str = Query("days", description="days | weeks | months | years"),
     channel: str = Query(None),
 ):
