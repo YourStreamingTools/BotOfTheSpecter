@@ -31,12 +31,8 @@ if (!isset($_GET['bot'])) {
   exit();
 }
 
-$bot = $_GET['bot'];
-if (!in_array($bot, ['stable', 'beta', 'v6', 'kick'], true)) {
-  header('Content-Type: application/json');
-  echo json_encode(['success' => false, 'message' => t('bot_action_invalid_bot_type')]);
-  exit();
-}
+// One Twitch bot (SpecterSystems, stored as v6); anything that isn't Kick is that bot
+$bot = $_GET['bot'] === 'kick' ? 'kick' : 'v6';
 
 require_once '../includes/bot_control_functions.php';
 $username = $_SESSION['username'] ?? '';
@@ -78,25 +74,9 @@ $versionApiData = @file_get_contents($versionApiUrl);
 $latestVersion = '';
 if ($versionApiData !== false) {
   $versionInfo = json_decode($versionApiData, true);
-  if ($bot === 'stable') {
-    $latestVersion = $versionInfo['stable_version'] ?? '';
-  } elseif ($bot === 'beta') {
-    $latestVersion = $versionInfo['beta_version'] ?? '';
-  } elseif ($bot === 'v6') {
-    $latestVersion = $versionInfo['v6_version'] ?? '6.0.0';
-  } elseif ($bot === 'kick') {
-    $latestVersion = $versionInfo['kick_bot'] ?? '';
-  }
+  $latestVersion = $bot === 'kick' ? ($versionInfo['kick_bot'] ?? '') : ($versionInfo['specter_systems'] ?? $versionInfo['v6_version'] ?? '6.0.1');
 } else {
-  if ($bot === 'stable') {
-    $latestVersion = '5.9';
-  } elseif ($bot === 'beta') {
-    $latestVersion = '5.9';
-  } elseif ($bot === 'v6') {
-    $latestVersion = '6.0.0';
-  } elseif ($bot === 'kick') {
-    $latestVersion = '1.0.2';
-  }
+  $latestVersion = $bot === 'kick' ? '1.0.2' : '6.0.1';
 }
 
 // Helper: try to extract a semantic version number from arbitrary text

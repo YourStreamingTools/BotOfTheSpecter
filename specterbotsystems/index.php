@@ -31,11 +31,10 @@ function pingServer($host, $port) {
 
 $versionData = fetchData('https://api.botofthespecter.com/versions');
 if ($versionData) {
-    $betaVersion = $versionData['beta_version'];
-    $stableVersion = $versionData['stable_version'];
+    $specterVersion = $versionData['specter_systems'] ?? $versionData['v6_version'] ?? null;
     $discordVersion = $versionData['discord_bot'] ?? null;
 } else {
-    $betaVersion = $stableVersion = $discordVersion = null;
+    $specterVersion = $discordVersion = null;
 }
 
 $apiPingStatus = pingServer('api.botofthespecter.com', 443);
@@ -69,8 +68,7 @@ $data = [
     'notificationServiceStatus' => $notificationServiceStatus,
     'botServerStatus' => $botServerStatus,
     'web1Status' => $web1Status,
-    'betaVersion' => $betaVersion,
-    'stableVersion' => $stableVersion,
+    'specterVersion' => $specterVersion,
     'discordVersion' => $discordVersion,
     'songRequestsRemaining' => $songRequestsRemaining,
     'exchangeRateRequestsRemaining' => $exchangeRateRequestsRemaining,

@@ -24,8 +24,7 @@ type Payload = {
   notificationServiceStatus?: Ping
   botServerStatus?: Ping
   web1Status?: Ping
-  betaVersion?: string | null
-  stableVersion?: string | null
+  specterVersion?: string | null
   discordVersion?: string | null
   songRequestsRemaining?: number | null
   exchangeRateRequestsRemaining?: number | null
@@ -172,10 +171,7 @@ export default function App() {
             <h2>System Versions</h2>
             <div id="version-info">
               <div className="info-item">
-                <span className="has-text-weight-bold">Chat Bot Stable:</span> <span>{na(data?.stableVersion)}</span>
-              </div>
-              <div className="info-item">
-                <span className="has-text-weight-bold">Chat Bot Beta:</span> <span>{na(data?.betaVersion)}</span>
+                <span className="has-text-weight-bold">SpecterSystems:</span> <span>{na(data?.specterVersion)}</span>
               </div>
               <div className="info-item">
                 <span className="has-text-weight-bold">Discord Bot:</span> <span>{na(data?.discordVersion)}</span>

@@ -170,8 +170,8 @@ _CHANNEL_NAME = "botofthespecter"
 _VERSIONS_URL = "https://api.botofthespecter.com/versions"
 _TITLE_CHECK_SECONDS = 15 * 60
 _TITLE_TEMPLATE = (
-    "BotOfTheSpecter | Stable: v{STABLE_VERSION} | Beta v{BETA_VERSION} "
-    "| !v6 | !who | !changelog | !roadmap | !versions | !setup"
+    "BotOfTheSpecter | SpecterSystems v{VERSION} "
+    "| !who | !changelog | !roadmap | !versions | !setup"
 )
 _TWITCH_TITLE_MAX = 140
 
@@ -226,13 +226,12 @@ class BotOfTheSpecterModule:
         versions = await self._fetch_versions()
         if not versions:
             return
-        stable = _version_number(versions.get("stable_version"))
-        beta = _version_number(versions.get("beta_version"))
-        if not stable or not beta:
+        version = _version_number(versions.get("specter_systems") or versions.get("v6_version"))
+        if not version:
             if self.chat_logger:
-                self.chat_logger.warning("[botofthespecter] /versions did not include stable and beta")
+                self.chat_logger.warning("[botofthespecter] /versions did not include the SpecterSystems version")
             return
-        title = _TITLE_TEMPLATE.format(STABLE_VERSION=stable, BETA_VERSION=beta)
+        title = _TITLE_TEMPLATE.format(VERSION=version)
         if len(title) > _TWITCH_TITLE_MAX:
             if self.chat_logger:
                 self.chat_logger.error(

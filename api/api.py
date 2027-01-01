@@ -2015,19 +2015,15 @@ class FortuneResponse(BaseModel):
 
 # Define the response model for Version Control
 class VersionControlResponse(BaseModel):
-    beta_version: str
-    stable_version: str
+    specter_systems: str = Field(..., description="Twitch bot (SpecterSystems) version.")
     discord_bot: str
     kick_bot: str
-    v6_version: str | None = None
     class Config:
         json_schema_extra = {
             "example": {
-                "beta_version": "5.5",
-                "stable_version": "5.4",
-                "discord_bot": "5.3.0",
-                "kick_bot": "1.0.0",
-                "v6_version": "6.0.0"
+                "specter_systems": "6.0.1",
+                "discord_bot": "6.5.2",
+                "kick_bot": "1.0.3"
             }
         }
 
@@ -2135,12 +2131,12 @@ class BotStatusResponse(BaseModel):
             "example": {
                 "running": True,
                 "pid": None,
-                "version": "6.0.0",
+                "version": "6.0.1",
                 "bot_type": "v6",
                 "outdated": False,
                 "version_outdated": False,
                 "code_update_available": False,
-                "latest_version": "6.0.0",
+                "latest_version": "6.0.1",
                 "script_mtime": 1710000000,
                 "last_run_mtime": 1709000000,
                 "status_check_ok": True,
@@ -3970,7 +3966,7 @@ async def fortune(api_key: str = Query(...), channel: str = Query(None)):
     "/versions",
     response_model=VersionControlResponse,
     summary="Get the current bot versions",
-    description="Fetch the beta, stable, V6, Kick and discord bot version numbers.",
+    description="Fetch the SpecterSystems (Twitch), Discord and Kick bot version numbers.",
     tags=["Public"],
     operation_id="get_bot_versions"
 )
@@ -3985,7 +3981,11 @@ async def versions():
         raise HTTPException(status_code=404, detail="Version file not found")
     with open(versions_path, "r") as versions_file:
         versions = json.load(versions_file)
-    return versions
+    return {
+        "specter_systems": _specter_version(versions),
+        "discord_bot": versions.get("discord_bot"),
+        "kick_bot": versions.get("kick_bot"),
+    }
 
 # Builtin Commands Info endpoint
 @app.get(
@@ -7818,6 +7818,11 @@ def _load_latest_bot_versions() -> dict:
         return {}
 
 
+# Published SpecterSystems version; v6_version is the older name for the same field
+def _specter_version(versions: dict) -> str:
+    return versions.get("specter_systems") or versions.get("v6_version") or "6.0.1"
+
+
 def _parse_version_tuple(value: str | None) -> tuple[int, ...] | None:
     # Dotted numeric version; leading v ignored; non-digits stop a segment (e.g. 5.7.1-beta -> 5.7.1).
     if not value:
@@ -7862,7 +7867,7 @@ def _bot_status_check_failed(latest_versions: dict, detail: str | None = None) -
         "outdated": None,
         "version_outdated": None,
         "code_update_available": None,
-        "latest_version": latest_versions.get("stable_version"),
+        "latest_version": _specter_version(latest_versions),
         "script_mtime": None,
         "last_run_mtime": None,
         "status_check_ok": False,
@@ -7873,14 +7878,6 @@ def _bot_status_check_failed(latest_versions: dict, detail: str | None = None) -
 async def get_bot_status_via_bots_api(username: str) -> dict:
     """Ask the private bot-host control API whether a channel bot is running."""
     latest_versions = _load_latest_bot_versions()
-    # custom runs beta.py — compare against beta published version
-    latest_version_map = {
-        "stable": latest_versions.get("stable_version"),
-        "beta": latest_versions.get("beta_version"),
-        "v6": latest_versions.get("v6_version") or latest_versions.get("beta_version"),
-        "custom": latest_versions.get("beta_version") or latest_versions.get("stable_version"),
-        "kick": latest_versions.get("kick_bot"),
-    }
     t0 = _time.monotonic()
     try:
         data = await _bots_api_request(
@@ -7899,11 +7896,7 @@ async def get_bot_status_via_bots_api(username: str) -> dict:
         version = data.get("version")
         if version is not None:
             version = str(version).strip() or None
-        latest = (
-            latest_version_map.get(found_type)
-            if found_type
-            else latest_versions.get("stable_version")
-        )
+        latest = latest_versions.get("kick_bot") if found_type == "kick" else _specter_version(latest_versions)
         version_outdated = _is_version_outdated(version, latest)
         code_update = data.get("code_update_available")
         if code_update is not None:
@@ -7985,7 +7978,7 @@ class BotActionResponse(BaseModel):
     running: bool = Field(..., example=True, description="Whether the bot is currently running after the action.")
     pid: int | None = Field(None, example=12345, description="PID of the running bot process, if any.")
     bot_type: str = Field(..., example="v6", description="Bot variant: v6 (SpecterSystems), custom or kick. stable and beta are retired.")
-    version: str | None = Field(None, example="6.0.0", description="Version of the running bot, if known.")
+    version: str | None = Field(None, example="6.0.1", description="Version of the running bot, if known.")
     message: str = Field(..., example="Joining your channel. SpecterSystems will be in chat shortly.")
 
 
@@ -8240,15 +8233,7 @@ async def _launch_bot(
         launch_params = {"use_custom_bot": False, "custom_bot_username": None, "use_self": bool(self_mode)}
 
     # Optional published version for version-control file on bot host
-    latest = _load_latest_bot_versions()
-    if bot_type == "stable":
-        version = latest.get("stable_version")
-    elif bot_type == "beta":
-        version = latest.get("beta_version")
-    elif bot_type == "v6":
-        version = latest.get("v6_version") or "6.0.0"
-    else:
-        version = latest.get("stable_version")
+    version = _specter_version(_load_latest_bot_versions())
 
     # No custom_module given: use the saved setting (users.use_custom_module), like the dashboard
     load_module = creds.get("use_custom_module") if custom_module is None else custom_module

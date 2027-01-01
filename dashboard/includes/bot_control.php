@@ -38,7 +38,7 @@ if (!function_exists('ensureBotVersionInfo')) {
             $versionInfo = json_decode($versionApiData, true);
             $newVersion = $versionInfo['stable_version'] ?? 'N/A';
             $betaNewVersion = $versionInfo['beta_version'] ?? 'N/A';
-            $v6NewVersion = $versionInfo['v6_version'] ?? '6.0.0';
+            $v6NewVersion = $versionInfo['specter_systems'] ?? $versionInfo['v6_version'] ?? '6.0.1';
         } else {
             $newVersion = $betaNewVersion = $v6NewVersion = 'N/A';
         }
