@@ -53,7 +53,7 @@ export default function Raffles() {
   }
   const startEdit = (r: Raffle) => { setF(fromRaffle(r)); setEditId(r.id); setTouched(false); formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }) }
   const cancelEdit = () => { setF(blank); setEditId(null); setTouched(false) }
-  const chk = (k: keyof F, label: string) => <label className="cr-chk"><input type="checkbox" checked={f[k] as boolean} onChange={(e) => set({ [k]: e.target.checked, ...(k === 'fol' && !e.target.checked ? { fmin: false } : {}) })} /> <span>{label}</span></label>
+  const chk = (k: keyof F, label: string) => <label className="cr-chk"><input type="checkbox" checked={f[k] as boolean} onChange={(e) => set({ [k]: e.target.checked, ...(k === 'fol' && !e.target.checked ? { fmin: false } : {}), ...(k === 'fmin' && e.target.checked && !(+f.fval >= 1) ? { fval: '1' } : {}) })} /> <span>{label}</span></label>
   return (
     <div className="page cmds mp rf">
       <div className="pg-head"><h2><i className="fas fa-ticket-alt" /> Raffles</h2></div>
