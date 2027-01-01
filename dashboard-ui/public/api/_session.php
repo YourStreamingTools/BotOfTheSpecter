@@ -270,4 +270,4 @@ function beta_json(int $status, array $body): never
 }
 
 // Beta dashboard version (the live dashboard keeps its own in config/main.php).
-const BETA_DASHBOARD_VERSION = '6.0.0';
+const BETA_DASHBOARD_VERSION = '6.0.1';
