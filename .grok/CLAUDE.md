@@ -73,7 +73,7 @@ Detailed system documentation lives in `./memory/`:
 
 ### Bot System
 
-- **One bot**: SpecterSystems, `./bot/specterbot.py` (v6.0.0, version frozen, TwitchIO 3.3.3). `bot.py` and `beta.py` are retired
+- **One bot**: SpecterSystems, `./bot/specterbot.py` (v6.0.1, TwitchIO 3.3.3). `bot.py` and `beta.py` are retired
 - **Commands**: 80+ builtin (incl. task list + personal timers), mod set, aliases, custom commands from DB
 - **Cooldowns**: Always from `builtin_commands` (rate/time/bucket); helpers `load_builtin_command_settings` / `check_cooldown`; social = per-user; clip/joke/ping = global; task/timer cmds forced 0 cooldown on ready
 - **Working & Study**: `!task`/`!mytasks`/`!timer` modes (general / focus / cycles); `start_user_pomo`; WS `TASK_*` + `USER_POMO_*`
@@ -132,7 +132,7 @@ Detailed system documentation lives in `./memory/`:
 
 1. Read [system_bot.md](./memory/system_bot.md) - Command System section
 2. Add to builtin_commands dict or create custom command in database
-3. Implement handler in bot.py event message processing
+3. Implement the handler in `./bot/specterbot.py`
 4. Add help text to builtin_commands info
 
 ### Adding a New API Endpoint
@@ -193,7 +193,7 @@ Detailed system documentation lives in `./memory/`:
 - Main: `./bot/specterbot.py` (SpecterSystems). `./bot/retired/` holds the old bot.py and beta.py
 - Discord: `./bot/specterdiscord.py`
 - Kick.com: `./bot/kick.py`
-- Token refresh: `./bot/refresh_*.py` (custom bot, Spotify, Discord, StreamElements - Twitch refreshes in-process via bot.py background task)
+- Token refresh: `./bot/refresh_*.py` (custom bot, Spotify, Discord, StreamElements - Twitch refreshes in-process via a specterbot.py background task)
 - Logs (server): `/home/botofthespecter/logs/logs/{log_type}/{channel}.txt`
 - AI history (server): `/home/botofthespecter/ai/chat-history/{user_id}.json`
 
@@ -232,7 +232,7 @@ Detailed system documentation lives in `./memory/`:
 
 ## SSH Hosts (for reference)
 
-Defined in bot.py and used throughout for remote operations:
+Defined in specterbot.py and used throughout for remote operations:
 
 - API, WEBSOCKET, BOT-SRV, SQL, STREAM-US-EAST-1, STREAM-US-WEST-1, STREAM-AU-EAST-1, WEB, BILLING
 

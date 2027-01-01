@@ -6,7 +6,9 @@ metadata:
   type: project
 ---
 
-# BETA → V6 custom module host parity
+# Custom module host call sites
+
+> `beta.py` is retired. `./bot/specterbot.py` (formerly `beta-v6.py`) is the only host, so there is nothing left to keep in sync with. The table is the list of call sites it must keep; "beta" and "v6" below describe the 2026-08 port.
 
 **Last live verify**: 2026-08-06 against `./bot/beta.py` and `./bot/beta-v6.py`.
 
@@ -50,7 +52,6 @@ dispatch_module_event("chat_message" + dispatch_module_command
 process_stream_bingo_message + STREAM_BINGO_WINNER (+ STARTED/ENDED)
 stream_bingo_websocket + k.lower()
 _discover_channel_module_classes + endswith("Module")
-python -c "import ast; ast.parse(open('bot/beta-v6.py', encoding='utf-8').read())"
+python -c "import ast; ast.parse(open('bot/specterbot.py', encoding='utf-8').read())"
 ```
 
-Do **not** treat stable `bot.py` as module-host parity target unless product says otherwise (custom modules are beta/v6 opt-in).

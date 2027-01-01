@@ -13,9 +13,9 @@ Each file covers the **full API surface** scoped to what this project uses (and 
 
 | File | Service | Used by |
 | ---- | ------- | ------- |
-| [twitch.md](./twitch.md) | Twitch Helix REST, OAuth, EventSub, GraphQL | All bot versions, API server, dashboard |
-| [TwitchIO-Historical.md](./TwitchIO-Historical.md) | TwitchIO 2.10.0 | bot.py, beta.py |
-| [TwitchIO-Stable.md](./TwitchIO-Stable.md) | TwitchIO 3.3.2 stable (v6 rewrite) | beta-v6.py |
+| [twitch.md](./twitch.md) | Twitch Helix REST, OAuth, EventSub, GraphQL | Twitch bot, API server, dashboard |
+| [TwitchIO-Historical.md](./TwitchIO-Historical.md) | TwitchIO 2.10.0 | retired bot.py, beta.py |
+| [TwitchIO-Stable.md](./TwitchIO-Stable.md) | TwitchIO 3.x stable | specterbot.py |
 | [discord.md](./discord.md) | discord.py, Discord REST API, OAuth2 | specterdiscord.py, dashboard |
 | [openai.md](./openai.md) | OpenAI Chat Completions, TTS, Usage API | All bots, WebSocket TTS handler, dashboard |
 | [spotify.md](./spotify.md) | Spotify Web API - playback, queue, search | All Twitch bots, dashboard |
@@ -37,9 +37,9 @@ Each file covers the **full API surface** scoped to what this project uses (and 
 | [timezonedb.md](./timezonedb.md) | TimezoneDB timezone lookup by lat/lng | All bots (!time command) |
 | [exchangerate.md](./exchangerate.md) | ExchangeRate-API v6 - currency conversion | api.py (!convert proxy) |
 | [iplocate.md](./iplocate.md) | IPLocate - IP geolocation | dashboard (Active Sessions page) |
-| [tanggle.md](./tanggle.md) | Tanggle community puzzle platform | beta.py |
-| [stream-bingo.md](./stream-bingo.md) | Stream Bingo WebSocket events | beta.py |
-| [pronouns.md](./pronouns.md) | Pronouns.alejo.io - chat pronoun lookup | beta.py |
+| [tanggle.md](./tanggle.md) | Tanggle community puzzle platform | specterbot.py |
+| [stream-bingo.md](./stream-bingo.md) | Stream Bingo WebSocket events | specterbot.py |
+| [pronouns.md](./pronouns.md) | Pronouns.alejo.io - chat pronoun lookup | specterbot.py |
 | [jokeapi.md](./jokeapi.md) | JokeAPI v2 - joke generation | All bots (!joke) |
 | [deep-translator.md](./deep-translator.md) | deep_translator GoogleTranslator | All bots (!translate) |
 | [brandfetch.md](./brandfetch.md) | Brandfetch brand logo CDN | dashboard |

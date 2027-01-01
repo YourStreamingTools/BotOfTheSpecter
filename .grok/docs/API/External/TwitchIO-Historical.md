@@ -1,25 +1,24 @@
 # TwitchIO 2.10.0 - Historical Reference
 
-Local reference for **TwitchIO 2.10.0** as used by `./bot/bot.py` (stable) and `./bot/beta.py` (beta testing track). For the TwitchIO 3.x API used by `./bot/beta-v6.py`, see [TwitchIO-Stable.md](./TwitchIO-Stable.md). For the underlying Twitch HTTP API (Helix endpoints, OAuth, EventSub topic shapes), see [twitch.md](./twitch.md).
+Local reference for **TwitchIO 2.10.0** as used by the old `bot.py` and `beta.py`, both retired on 2026-12-26 and kept in `./bot/retired/`. Paths and line numbers below date from when they were in `./bot/`. For the TwitchIO 3.x API used by the live bot, `./bot/specterbot.py`, see [TwitchIO-Stable.md](./TwitchIO-Stable.md). For the underlying Twitch HTTP API (Helix endpoints, OAuth, EventSub topic shapes), see [twitch.md](./twitch.md).
 
 | File | TwitchIO version | requirements file | Class subclassed |
 | ---- | ---------------- | ----------------- | ---------------- |
-| `./bot/bot.py` | 2.10.0 (stable) | `./bot/requirements.txt` | `commands.Bot` |
-| `./bot/beta.py` | 2.10.0 (beta) | `./bot/requirements.txt` | `commands.Bot` |
+| `./bot/retired/bot.py` | 2.10.0 (retired) | `./bot/requirements.txt` | `commands.Bot` |
+| `./bot/retired/beta.py` | 2.10.0 (retired) | `./bot/requirements.txt` | `commands.Bot` |
 
 Upstream docs: <https://twitchio.dev/en/historical-2.10.0/>
 
 ---
 
-## Why 2.10.0 is still in use
+## Status: retired
 
 Per [bot-versions.md](../../../rules/bot-versions.md):
 
-- **`bot.py`** is *stable*. Critical fixes only. TwitchIO version will not change here.
-- **`beta.py`** is the *testing* track on the same 2.10.0 line. New features land here first.
-- **`beta-v6.py`** is the *forward-looking rewrite* on TwitchIO 3.x - the IRC-driven chat is replaced by native EventSub WebSocket. See [TwitchIO-Stable.md](./TwitchIO-Stable.md).
+- **`bot.py`** and **`beta.py`** are *retired*. Do not edit, fix or port to them.
+- **`specterbot.py`** (formerly `beta-v6.py`) is the live bot, on TwitchIO 3.x - the IRC-driven chat is replaced by native EventSub WebSocket. See [TwitchIO-Stable.md](./TwitchIO-Stable.md).
 
-The library APIs between 2.10.0 and 3.x are **not source-compatible**. [TwitchIO-Stable.md §15](./TwitchIO-Stable.md#15-migration-map-210--3x) is the side-by-side migration map for porting from `beta.py` to `beta-v6.py`.
+The library APIs between 2.10.0 and 3.x are **not source-compatible**. [TwitchIO-Stable.md §15](./TwitchIO-Stable.md#15-migration-map-210--3x) is the side-by-side migration map between the two.
 
 ---
 

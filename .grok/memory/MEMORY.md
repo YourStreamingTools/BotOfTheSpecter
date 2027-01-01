@@ -37,7 +37,7 @@ This directory is the **project AI knowledge base** (under `./.grok/memory/`). G
 
 ### Feature / ops knowledge
 
-- [Stable version bump](project_stable_version_bump.md) — when bot.py (stable) gets a fix, bump version in 5 places
+- [Bot version bump](project_stable_version_bump.md) — where the 6.0.x version lives and how to write the changelog
 - [Specter app token stale env](project_specter_app_token_stale_env.md) — chat-send paths must read app token from `bot_chat_token` DB, not stale env
 - [Websocket wildcard is intentional](project_websocket_wildcard.md) — the `*` catch-all in websocket/server.py is deliberate
 - [Custom inbound webhooks](project_custom_inbound_webhooks.md) — admin-defined `/webhook/{slug}`; /notify authenticates `code`
@@ -66,11 +66,11 @@ This directory is the **project AI knowledge base** (under `./.grok/memory/`). G
 - [Caddyfile deploy path](project_caddy_deploy_path.md) — live file is /etc/caddy/Caddyfile, separate from repo copy
 - [Media storage server](project_megas4_public_serving.md) — syd1 serves all durable media hosts from cached read-only S4 mounts (web1 Caddy → 10.240.0.9:8092, S4 fallback, HEAD syd1-only); web1 mounts write-only; `--use-server-modtime` required; TTS local on web1
 - [Twitch OAuth token semantics](reference_twitch_oauth_token_semantics.md) — refresh does not invalidate prior access token
-- [Custom command aliases (BETA)](project_custom_command_aliases.md) — SHIPPED; aliases CSV + FIND_IN_SET in beta/v6
+- [Custom command aliases](project_custom_command_aliases.md) — SHIPPED; aliases CSV + FIND_IN_SET in specterbot.py
 - [Point Store](project_point_store.md) — SHIPPED; bot points loyalty store + STORE websocket
 - [Social overlay roller](project_social_overlay_roller.md) — SHIPPED; social-roller overlay
 - [Twitch tokens admin page](project_twitch_tokens_admin_page.md) — auto-validates chat/custom/user token sections
-- [Word Replacer feature](project_word_replace_feature.md) — SHIPPED; random syllable-swap chat module (beta-only)
+- [Word Replacer feature](project_word_replace_feature.md) — SHIPPED; random syllable-swap chat module
 - [Cloudflare zone owner](project_cloudflare_zone_owner.md) — botofthespecter.com zone on LochStudios CF account
 - [Credential logging](project_credential_logging.md) — never log raw user code/api_key
 - [rclone storage + admin file manager](project_s3fs_storage_and_file_manager.md) — web1 write-only MEGA S4 rclone mounts for PHP uploads (not TTS) + admin CDN file manager; s3fs retired

@@ -1,13 +1,13 @@
 ---
 name: feedback_bot_file_function_placement
-description: "bot/beta.py house style — ALL helper functions go below the \"# Functions for all the commands\" marker as module-level functions, never class methods near commands"
+description: "bot/specterbot.py house style — ALL helper functions go below the \"# Functions for all the commands\" marker as module-level functions, never class methods near commands"
 metadata: 
   node_type: memory
   type: feedback
   originSessionId: d4535b42-54e1-402f-9d82-0ce83a3c4802
 ---
 
-In `bot/beta.py` (and the bot files generally), commands are methods inside `class TwitchBot(commands.Bot)` (e.g. `async def craft_command(self, ctx)`), but **every shared/helper function lives BELOW the `# Functions for all the commands` marker** (around line 11080) as a **module-level function** — `def`/`async def` at column 0, no `self`, no leading underscore, each preceded by a short `# Function ...` comment, using `global` for module state. Commands call them BARE: `await command_permissions(...)`, `await check_cooldown(...)`, `await send_chat_message(...)`, `await mysql_connection()`.
+In `bot/specterbot.py`, commands are methods inside `class TwitchBot(commands.AutoBot)` (e.g. `async def craft_command(self, ctx)`), but **every shared/helper function lives BELOW the `# Functions for all the commands` marker** as a **module-level function** — `def`/`async def` at column 0, no `self`, no leading underscore, each preceded by a short `# Function ...` comment, using `global` for module state. Commands call them BARE: `await command_permissions(...)`, `await check_cooldown(...)`, `await send_chat_message(...)`, `await mysql_connection()`.
 
 **Why:** This is the user's stated, enforced organisation — "all functions of the system go below the comment." Helper functions wedged in between the command definitions (as class methods or `@staticmethod`) is wrong and was explicitly called out.
 

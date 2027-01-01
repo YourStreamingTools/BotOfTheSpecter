@@ -9,8 +9,8 @@ Each doc covers: overview, authentication (env var names + token storage), endpo
 | Doc | Covers | Lines |
 | --- | ------ | ----: |
 | [twitch.md](./API/External/twitch.md) | Twitch Helix REST, OAuth (id.twitch.tv), EventSub WebSocket, GraphQL (gql.twitch.tv). Per-bot-version subscription matrix. | 884 |
-| [TwitchIO-Historical.md](./API/External/TwitchIO-Historical.md) | TwitchIO **2.10.0** - `./bot/bot.py` (stable) + `./bot/beta.py` (beta). IRC-driven `commands.Bot`, hand-rolled EventSub WebSocket, full event/context/type reference. | 315 |
-| [TwitchIO-Stable.md](./API/External/TwitchIO-Stable.md) | TwitchIO **3.3.2** stable - `./bot/beta-v6.py`. `commands.AutoBot`, full EventSub/events/commands/PartialUser tables, Conduits, 2.10→3.x migration map, changelog 3.1–3.3.2, project dual EventSub mapping. | 1068 |
+| [TwitchIO-Historical.md](./API/External/TwitchIO-Historical.md) | TwitchIO **2.10.0** - the retired `./bot/retired/bot.py` + `./bot/retired/beta.py`. IRC-driven `commands.Bot`, hand-rolled EventSub WebSocket, full event/context/type reference. | 315 |
+| [TwitchIO-Stable.md](./API/External/TwitchIO-Stable.md) | TwitchIO **3.x** stable - `./bot/specterbot.py` (pinned to 3.3.3). `commands.AutoBot`, full EventSub/events/commands/PartialUser tables, Conduits, 2.10→3.x migration map, changelog 3.1–3.3.2, project dual EventSub mapping. | 1068 |
 | [patreon.md](./API/External/patreon.md) | Patreon Webhooks v2 - event types, JSON:API payload schema, HMAC-MD5 verification (not yet enforced), live overlay visual alerts (pledge/update/cancelled). | 562 |
 | [kofi.md](./API/External/kofi.md) | Ko-fi webhooks - Donation/Subscription/Commission/Shop Order schemas, form-encoded body, `verification_token` in-body check (not yet enforced), live overlay visual alerts. | 338 |
 | [fourthwall.md](./API/External/fourthwall.md) | Fourthwall webhooks - ORDER_PLACED/DONATION/SUBSCRIPTION_PURCHASED/GIFT_PURCHASE schemas, HMAC-SHA256 verification (not yet enforced), live overlay visual alerts. | 647 |
@@ -35,7 +35,7 @@ Each doc covers: overview, authentication (env var names + token storage), endpo
 | [pronouns.md](./API/External/pronouns.md) | Pronouns.alejo.io - `/v1/pronouns` catalog + `/v1/users/{username}` per-user lookup. Beta-only. No auth. Cache aggressively. | 248 |
 | [iplocate.md](./API/External/iplocate.md) | IPLocate - IP geolocation + privacy flags for Active Sessions page. PHP-only, header auth, 1,000 req/day free. | 367 |
 | [weather.md](./API/External/weather.md) | OpenWeatherMap (Geocoding 1.0 + One Call 3.0, proxied via `./api/api.py`, quota counted in `api_counts`) + WeatherAPI.com (used only by `./bot/kick.py`). Nominatim is for `!time`, not `!weather`. | 338 |
-| [jokeapi.md](./API/External/jokeapi.md) | JokeAPI v2 - `!joke` command. Keyless. `jokeapi` wrapper (sync in stable/beta, async in v6). Per-channel blacklist loop. | 736 |
+| [jokeapi.md](./API/External/jokeapi.md) | JokeAPI v2 - `!joke` command. Keyless. `jokeapi` wrapper (async). Per-channel blacklist loop. | 736 |
 | [deep-translator.md](./API/External/deep-translator.md) | `deep_translator` GoogleTranslator - `!translate` command. Scrapes Google Translate (not official API). Blocking call in Twitch bots (known issue). | 759 |
 | [brandfetch.md](./API/External/brandfetch.md) | Brandfetch CDN - 8 brand logos in the dashboard. Static image CDN only; JSON API not yet wired. `client_id` in URL (not a secret); `api_key` in config (unused). | 442 |
 | [yt-dlp.md](./API/External/yt-dlp.md) | yt-dlp Python library - `YoutubeDL` constructor options (complete), `extract_info()` signature, info dict fields, format selector syntax, outtmpl placeholders, FFmpegExtractAudioPP post-processor, cookie handling, error hierarchy. Two callsite patterns: title-only extraction (`!songrequest` in all 3 bot versions) and full audio download (Discord music). Installed v2025.1.26. | ~560 |
@@ -45,7 +45,7 @@ Each doc covers: overview, authentication (env var names + token storage), endpo
 - **PHP never reads `.env`** - credentials always live in `./config/{service}.php` (`./.grok/rules/php-config.md`).
 - **Webhook signatures are mandatory** where upstream supports them (`./.grok/rules/secrets.md`). Several inbound webhook handlers currently violate this; see [patreon.md](./API/External/patreon.md), [kofi.md](./API/External/kofi.md), [fourthwall.md](./API/External/fourthwall.md), [freestuff.md](./API/External/freestuff.md), and [github.md](./API/External/github.md).
 - **Per-user vs central database** - pick the right scope (`./.grok/rules/database.md`). Most bot integrations write to per-user DBs; OAuth tokens live in the central `website` DB.
-- **Bot version policy** - features go into `./bot/beta.py` first; `./bot/bot.py` is critical-fix-only; `./bot/beta-v6.py` is the TwitchIO 3.x rewrite (`./.grok/rules/bot-versions.md`).
+- **Bot version policy** - all work goes into `./bot/specterbot.py`, the only Twitch bot; `bot.py` and `beta.py` are retired (`./.grok/rules/bot-versions.md`).
 
 ## Hardening backlog surfaced by this docs pass
 

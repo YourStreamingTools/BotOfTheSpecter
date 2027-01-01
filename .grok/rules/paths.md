@@ -4,7 +4,7 @@ The dev environment (Windows, this machine) and the production servers (Linux) l
 
 ## Rules
 
-1. **Use `./` for repo paths in docs, memory, and comments.** Example: `./bot/bot.py`, not `P:\GitHub\BotOfTheSpecter\bot\bot.py` and not `/home/botofthespecter/bot/bot.py`.
+1. **Use `./` for repo paths in docs, memory, and comments.** Example: `./bot/specterbot.py`, not `P:\GitHub\BotOfTheSpecter\bot\specterbot.py` and not `/home/botofthespecter/specterbot.py`.
 2. **Server-side runtime paths must be labeled `(server)`.** These exist only on the production hosts:
    - `/home/botofthespecter/...` - bot/api/websocket configs, logs, AI history
    - `/var/www/config/` - dashboard config (dev equivalent: `./config/`)

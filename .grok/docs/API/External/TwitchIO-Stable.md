@@ -1,18 +1,18 @@
-# TwitchIO 3.x Stable — Reference (project pin 3.3.2)
+# TwitchIO 3.x Stable — Reference (written against 3.3.2, project pin 3.3.3)
 
 > **Last Updated:** 2026-08-11  
 > **Source doc root:** <https://twitchio.dev/en/stable/>  
-> **Authoritative pin:** `twitchio==3.3.2` in `./bot/v6_requirements.txt` (+ `twitchio[starlette]==3.3.2`)  
-> **Audience:** agents working on `./bot/beta-v6.py`  
-> **Related:** [TwitchIO-Historical.md](./TwitchIO-Historical.md) (2.10.0 for `bot.py` / `beta.py`), [twitch.md](./twitch.md) (Helix / OAuth / hand-rolled EventSub)
+> **Authoritative pin:** `twitchio==3.3.3` in `./bot/v6_requirements.txt` (+ `twitchio[starlette]==3.3.3`)  
+> **Audience:** agents working on `./bot/specterbot.py`  
+> **Related:** [TwitchIO-Historical.md](./TwitchIO-Historical.md) (2.10.0, retired `bot.py` / `beta.py`), [twitch.md](./twitch.md) (Helix / OAuth / hand-rolled EventSub)
 
-Local library reference for **TwitchIO 3.x stable**, scoped to what matters when porting or extending the v6 rewrite. Upstream claims are drawn from the stable docs tree. **Project-specific facts** (what `beta-v6` actually does) are labeled **Project** so they are not confused with pure library behaviour.
+Local library reference for **TwitchIO 3.x stable**, scoped to what matters when working on the live bot. Upstream claims are drawn from the stable docs tree. **Project-specific facts** (what `specterbot` actually does) are labeled **Project** so they are not confused with pure library behaviour.
 
 | File | TwitchIO | Requirements | Base class |
 | ---- | -------- | ------------ | ---------- |
-| `./bot/beta-v6.py` | **3.3.2** | `./bot/v6_requirements.txt` | `commands.AutoBot` |
-| `./bot/bot.py` | 2.10.0 | `./bot/requirements.txt` | `commands.Bot` (IRC) |
-| `./bot/beta.py` | 2.10.0 | `./bot/requirements.txt` | `commands.Bot` (IRC) |
+| `./bot/specterbot.py` | **3.3.3** | `./bot/v6_requirements.txt` | `commands.AutoBot` |
+| `./bot/retired/bot.py` | 2.10.0 | `./bot/requirements.txt` | `commands.Bot` (IRC) |
+| `./bot/retired/beta.py` | 2.10.0 | `./bot/requirements.txt` | `commands.Bot` (IRC) |
 
 ---
 
@@ -33,7 +33,7 @@ Local library reference for **TwitchIO 3.x stable**, scoped to what matters when
 13. [Exceptions](#13-exceptions)
 14. [Changelog notes 3.1 → 3.3.2](#14-changelog-notes-31--332)
 15. [Migration map 2.10 → 3.x](#15-migration-map-210--3x)
-16. [Project mapping (beta-v6)](#16-project-mapping-beta-v6)
+16. [Project mapping (specterbot)](#16-project-mapping-specterbot)
 17. [Gotchas](#17-gotchas)
 18. [Upstream anchors](#18-upstream-anchors)
 
@@ -41,7 +41,7 @@ Local library reference for **TwitchIO 3.x stable**, scoped to what matters when
 
 ## 1. Quick architecture snapshot
 
-| Concept | 2.10 (`bot.py` / `beta.py`) | 3.x (`beta-v6`) |
+| Concept | 2.10 (`bot.py` / `beta.py`) | 3.x (`specterbot`) |
 | ------- | --------------------------- | --------------- |
 | Chat transport | IRC (`initial_channels`, join/part) | **EventSub only** (WS / webhook / **Conduits**) |
 | Bot base | `commands.Bot` | Prefer **`commands.AutoBot`** (Bot + AutoClient) |
@@ -53,7 +53,7 @@ Local library reference for **TwitchIO 3.x stable**, scoped to what matters when
 | PubSub / sounds | Extensions | **Removed** (PubSub shut down by Twitch; sounds → future Overlays) |
 | Min Python | 3.7+ | **3.11+** |
 
-**Project:** `beta-v6` uses native TwitchIO only for **chat** (`ChatMessageSubscription` → `event_message` + `process_commands`). Follows, raids, subs, redeems, stream online/offline, etc. stay on the **hand-rolled** EventSub WebSocket (`twitch_eventsub` / `subscribe_to_events`), same control plane as stable/beta.
+**Project:** `specterbot` uses native TwitchIO only for **chat** (`ChatMessageSubscription` → `event_message` + `process_commands`). Follows, raids, subs, redeems, stream online/offline, etc. stay on the **hand-rolled** EventSub WebSocket (`twitch_eventsub` / `subscribe_to_events`), same control plane as stable/beta.
 
 ---
 
@@ -73,7 +73,7 @@ Local library reference for **TwitchIO 3.x stable**, scoped to what matters when
 pip install -U twitchio
 # Project pin:
 pip install twitchio==3.3.2
-pip install "twitchio[starlette]==3.3.2"   # optional ASGI adapter; beta-v6 starts with_adapter=False
+pip install "twitchio[starlette]==3.3.2"   # optional ASGI adapter; specterbot starts with_adapter=False
 ```
 
 ### Optional extras
@@ -123,7 +123,7 @@ from twitchio.ext.commands import Context
 from twitchio.ext import commands, routines
 ```
 
-**Project** (`./bot/beta-v6.py` imports):
+**Project** (`./bot/specterbot.py` imports):
 
 ```python
 from twitchio import eventsub
@@ -144,7 +144,7 @@ twitchio.Client
   └── twitchio.ext.commands.Bot          # commands, Components, modules
         (AutoClient path:)
 twitchio.AutoClient                      # Conduit + multi_subscribe
-  └── twitchio.ext.commands.AutoBot      # Bot + AutoClient  ← beta-v6
+  └── twitchio.ext.commands.AutoBot      # Bot + AutoClient  ← specterbot
 ```
 
 | Class | Import | When to use |
@@ -427,7 +427,7 @@ Many broadcaster-scoped subs set `default_auth` toward **broadcaster** token (`a
 Native library subscription (only):
 
 ```python
-# ./bot/beta-v6.py main()
+# ./bot/specterbot.py main()
 subs = [eventsub.ChatMessageSubscription(broadcaster_user_id=CHANNEL_ID, user_id=bot_user_id)]
 ```
 
@@ -435,7 +435,7 @@ Hand-rolled path (everything else):
 
 | Piece | Location |
 | ----- | -------- |
-| Conduit get/create | `get_or_create_conduit` in `./bot/beta-v6.py` |
+| Conduit get/create | `get_or_create_conduit` in `./bot/specterbot.py` |
 | WebSocket loop | `twitch_eventsub` |
 | Subscription POSTs | `subscribe_to_events` |
 | Message processor | `process_twitch_eventsub_message` (and related) |
@@ -866,7 +866,7 @@ Min Python 3.11; IRC removed; managed tokens + adapters; Conduits; single-payloa
 
 ## 15. Migration map 2.10 → 3.x
 
-Critical when porting `./bot/beta.py` → `./bot/beta-v6.py`.
+Critical when porting `./bot/retired/beta.py` → `./bot/specterbot.py`.
 
 ### Imports
 
@@ -929,9 +929,9 @@ Critical when porting `./bot/beta.py` → `./bot/beta-v6.py`.
 
 ---
 
-## 16. Project mapping (beta-v6)
+## 16. Project mapping (specterbot)
 
-> All line numbers verified against `./bot/beta-v6.py` as of this doc’s Last Updated date. Prefer symbol search if the file moves.
+> All line numbers verified against `./bot/specterbot.py` as of this doc’s Last Updated date. Prefer symbol search if the file moves.
 
 ### Pin & class
 
@@ -944,7 +944,7 @@ Critical when porting `./bot/beta.py` → `./bot/beta-v6.py`.
 ### Bootstrap (`main`)
 
 ```python
-# Pattern in ./bot/beta-v6.py main()
+# Pattern in ./bot/specterbot.py main()
 if SELF_MODE:
     bot_user_id = CHANNEL_ID
 elif CUSTOM_MODE:
@@ -990,7 +990,7 @@ async with TwitchBot(
 
 ### Differs from stock quickstart
 
-| Quickstart | beta-v6 |
+| Quickstart | specterbot |
 | ---------- | ------- |
 | Full native subscription list | Chat-only native; rest hand-rolled WS |
 | File tokens / OAuth adapter | MySQL + dual refresh; adapter off |

@@ -2,9 +2,8 @@
 
 Self-contained reference for the Twitch surfaces BotOfTheSpecter actually uses. Anything not used in this repo is intentionally excluded.
 
-- Bot stable: `./bot/bot.py` - TwitchIO 2.10.0 (`./bot/requirements.txt`)
-- Bot beta: `./bot/beta.py` - TwitchIO 2.10.0 (`./bot/requirements.txt`)
-- Bot v6: `./bot/beta-v6.py` - TwitchIO 3.3.2 (`./bot/v6_requirements.txt`), native chat EventSub via `from twitchio import eventsub` and `commands.AutoBot`
+- Twitch bot: `./bot/specterbot.py` - TwitchIO 3.3.3 (`./bot/v6_requirements.txt`), native chat EventSub via `from twitchio import eventsub` and `commands.AutoBot`
+- Retired bots: `./bot/retired/bot.py` and `./bot/retired/beta.py` - TwitchIO 2.10.0; references to them below are history
 - API server: `./api/api.py` - FastAPI/aiohttp, app + user tokens
 - Dashboard: `./dashboard/*.php` - server-side cURL with the user's session access token
 - Other PHP entry points using OAuth: `./home/login.php`, `./home/oauth_callback.php`, `./roadmap/login.php`, `./members/login.php`, `./support/includes/session.php`, `./specterbotsystems/mybot/custombot.php`

@@ -16,7 +16,7 @@ How it works:
 - `song_request_analytics` is defined here (~line 857), as is every other per-user table (`builtin_commands`, `bot_points`, `media_queue`, etc.).
 
 **To add a new per-user table:** add ONE entry to the `$tables` array in `usr_database.php`, matching the house style. That's it. Do **NOT**:
-- scatter `CREATE TABLE IF NOT EXISTS` inline in a dashboard page, the bot (`beta.py`/`beta-v6.py`), or a standalone migration script — that duplicates the schema and is the exact thing the user called out. Pages and the bot ASSUME tables exist (created centrally).
+- scatter `CREATE TABLE IF NOT EXISTS` inline in a dashboard page, the bot (`specterbot.py`), or a standalone migration script — that duplicates the schema and is the exact thing the user called out. Pages and the bot ASSUME tables exist (created centrally).
 - For single-row settings tables (`id TINYINT PRIMARY KEY DEFAULT 1`), don't seed a row separately; let the first write self-seed via `INSERT ... ON DUPLICATE KEY UPDATE`.
 
 **New overlays** must also be registered in `dashboard/overlays.php` (an `sp-card` listing the `overlay.botofthespecter.com/<file>.php?code=API_KEY_HERE` URL, with `t('overlays_*')` lang keys in en/de/fr) so users actually get the OBS URL.

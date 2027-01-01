@@ -1,6 +1,6 @@
 # Bot Version Policy
 
-There is one Twitch bot: **SpecterSystems**, `./bot/specterbot.py` (v6.0.0, TwitchIO **3.3.3**). It was called `beta-v6.py` until 2026-12-26.
+There is one Twitch bot: **SpecterSystems**, `./bot/specterbot.py` (v6.0.1, TwitchIO **3.3.3**). It was called `beta-v6.py` until 2026-12-26.
 
 ## Files
 
@@ -19,7 +19,7 @@ Companion bots run as their own processes: `./bot/specterdiscord.py` (Discord) a
 
 ## Rules
 
-1. The version stays `6.0.0` on routine fixes. Do not invent `6.0.1` and so on.
+1. There is only ever one version of SpecterSystems. The current one is `6.0.1` (2027-01-01, fixes AI replies to channel owners); before it was `6.0.0` (2026-12-27). Fixes that ship as a release bump the last number and get a `./docs/<version>.md` changelog.
 2. EventSub models are `from twitchio import eventsub` (not `twitchio.ext.eventsub`).
 3. Twitch *user* tokens refresh in-process. The shared Specter **app** token (`website.bot_chat_token`) is checked by `./bot/refresh_twitch_app_token.py` via `token_refresh_scheduler`. Companion scripts: `refresh_custom_bot_tokens.py`, `refresh_spotify_tokens.py`, `refresh_streamelements_tokens.py`, `refresh_discord_tokens.py`.
 4. User-facing text says SpecterSystems, never stable, beta or v6.

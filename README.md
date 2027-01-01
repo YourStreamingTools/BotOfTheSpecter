@@ -4,21 +4,13 @@
 
 BotOfTheSpecter is a helpful Twitch chat bot designed to make your streaming experience even better. It has lots of features, from managing chat and keeping things friendly, to providing useful information and helping you understand your audience. Think of it as your all-in-one tool for making your Twitch channel awesome!
 
-### Version 5.9.7 (Twitch Bot - Stable)
+### Version 6.0.1 (Twitch Bot)
 
-[See everything that's new in Version 5.9.7](https://changelog.botofthespecter.com/5.9.7.html)
+[See everything that's new in Version 6.0.1](https://changelog.botofthespecter.com/6.0.1.html)
 
 ### Version 6.5.2 (Discord Bot)
 
 [See everything that's new in Discord Bot Version 6.5.2](https://changelog.botofthespecter.com/discord/6.5.2.html)
-
-### Version 6.0.0 (Twitch Bot - UP COMING)
-
-[See everything that's new in Version 6.0.0](https://changelog.botofthespecter.com/6.0.0.html)
-
-### Upcoming: v6 - Complete rewrite (TwitchIO 3.1.0)
-
-We are planning a complete rewrite of the bot system for v6.0.0, migrating the codebase to TwitchIO 3.1.0. This is a ground-up refactor and may include substantial architectural changes.
 
 ## BotOfTheSpecter Versioning Rules (since v2.5.0)
 
