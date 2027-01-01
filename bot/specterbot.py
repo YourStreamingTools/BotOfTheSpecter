@@ -990,7 +990,7 @@ class TaskCursorWrapper:
             query = query.replace("user_tasks", "streamer_tasks")
         return await self.cursor.execute(query, params)
 
-VERSION = "6.0.0"
+VERSION = "6.0.1"
 # Use V6 (not BETA) so version-control files don't overwrite the beta track.
 
 SQL_HOST = os.getenv('SQL_HOST')
@@ -4857,7 +4857,7 @@ class TwitchBot(commands.AutoBot):
                         CH.chat_logger.info(f"Ignoring AI mention of channel name in CUSTOM/SELF mode")
                         return
                     # Ignore messages from the channel owner in SELF mode
-                    if message.chatter.name.lower() == CH.CHANNEL_NAME.lower():
+                    if CH.SELF_MODE and message.chatter.name.lower() == CH.CHANNEL_NAME.lower():
                         CH.chat_logger.info(f"Ignoring AI mention from channel owner in SELF mode")
                         return
                     user_message = str(message.text).lower().replace(f'@{CH.BOT_USERNAME.lower()}', '').strip()
