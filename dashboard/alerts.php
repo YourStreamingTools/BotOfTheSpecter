@@ -581,8 +581,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !empty($_SERVER['HTTP_X_REQUESTED_W
         $screen_position = $_POST['screen_position'] ?? null;
         // Drag-to-place coordinates: box top-left as a 0-100 percentage of the 16:9
         // canvas. Clamped here so a bad payload can't push a box off-screen.
-        $position_x = max(0, min(100, floatval($_POST['position_x'] ?? 0)));
-        $position_y = max(0, min(100, floatval($_POST['position_y'] ?? 0)));
+        // No position sent is saved as NULL, which makes the overlay use screen_position.
+        $position_x = is_numeric($_POST['position_x'] ?? null) ? max(0, min(100, floatval($_POST['position_x']))) : null;
+        $position_y = is_numeric($_POST['position_y'] ?? null) ? max(0, min(100, floatval($_POST['position_y']))) : null;
         // Type string realigned to the real column types: 'd' for the two DECIMAL
         // animation durations (previously 'i', which truncated fractional seconds),
         // 'screen_position' (s) plus the two DECIMAL drag coordinates (d, d) appended

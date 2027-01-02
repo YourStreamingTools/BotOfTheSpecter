@@ -668,6 +668,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $bInt('duration', 1, 99); $bInt('animation_in_duration', 0.1, 5); $bInt('animation_out_duration', 0.1, 5);
         $bInt('bg_opacity', 0, 100); $bInt('padding', 0, 100); $bInt('gap', 0, 100); $bInt('font_size', 8, 120);
         $bInt('image_scale', 10, 200); $bInt('image_volume', 0, 100); $bInt('sound_volume', 0, 100);
+        // Ads have no x/y position, so the page sends them blank.
+        foreach (['position_x', 'position_y'] as $k) if (($_POST[$k] ?? null) === '') unset($_POST[$k]);
         $bInt('position_x', 0, 100); $bInt('position_y', 0, 100);
         if (isset($_POST['screen_position']) && $_POST['screen_position'] !== '' && !preg_match('/^(left|center|right)-(top|middle|center|bottom)$/', (string) $_POST['screen_position'])) beta_al_fail('Invalid screen position.');
         if (mb_strlen((string) ($_POST['variant_name'] ?? '')) > 100) beta_al_fail('Variant name is longer than 100 characters.');
