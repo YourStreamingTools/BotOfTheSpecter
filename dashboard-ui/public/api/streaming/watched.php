@@ -7,6 +7,7 @@ require_once dirname(__DIR__) . '/_live.php';
 require_once '/var/www/config/db_connect.php';
 include '/var/www/config/twitch.php';
 include '/var/www/dashboard/includes/userdata.php';
+require_once '/var/www/dashboard/includes/user_s3.php';
 
 const BETA_WATCHED_DEFAULT_LIMIT = 3;
 
@@ -108,6 +109,7 @@ try {
         $st->bind_param('is', $userId, $channel);
         $st->execute();
         $st->close();
+        user_s3_watched_remove($conn, $userId, $channel);
         beta_watched_page($conn, $userId, false, 'Channel removed. Recordings you already have are kept.');
     }
     beta_watched_out(400, ['success' => false, 'error' => 'Unknown action.']);

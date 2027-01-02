@@ -3155,7 +3155,7 @@ def write(path, body):
 ROWS = r"""
 function beta_stream_rows(): array
 {
-    global $libraryFiles, $youtubeJobs, $s3Jobs, $helixDurations, $canUpload, $isActAsUser, $canS3, $s3ListOk, $canS3Watched, $s3WatchedListOk;
+    global $libraryFiles, $youtubeJobs, $s3Jobs, $helixDurations, $canUpload, $isActAsUser, $canS3, $s3ListOk;
     $out = [];
     foreach ((array) $libraryFiles as $file) {
         if (!is_array($file)) continue;
@@ -3167,8 +3167,8 @@ function beta_stream_rows(): array
         $canDl = !$inProgress && empty($file['is_partial']) && strtolower((string) pathinfo($name, PATHINFO_EXTENSION)) === 'mp4';
         $isUserS3 = ($file['storage'] ?? '') === 'user_s3';
         $isWatched = ($file['s3_target'] ?? '') === 'watched';
-        $fileS3 = $isWatched ? $canS3Watched : $canS3;
-        $fileListOk = $isWatched ? $s3WatchedListOk : $s3ListOk;
+        $fileS3 = $isWatched ? !$isActAsUser : $canS3;
+        $fileListOk = $isWatched ? !empty($file['s3_list_ok']) : $s3ListOk;
         $tid = recordingTwitchId($file);
         $durRaw = (string) ($helixDurations[$tid] ?? '');
         $dur = youtube_parse_duration_seconds($durRaw);

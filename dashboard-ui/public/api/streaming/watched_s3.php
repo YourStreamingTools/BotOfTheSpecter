@@ -1,7 +1,7 @@
 <?php
-// Hand-written (not generated). "Recordings of other channels" part of the S3 card on the
-// Streaming page: use the default bucket or a custom one, and copy automatically or not.
-// Tables: website.user_s3_watched_settings / watched_recordings (migrations/website/20270102_0002).
+// Hand-written (not generated). S3 settings of each channel in the "Record other channels" card on
+// the Streaming page: use the default bucket or a custom one, and copy automatically or not.
+// Tables: website.user_s3_channel_settings / watched_recordings (migrations/website/20270102_0002 and 0003).
 // stream/s3_copy_queue.py queues the copies and stream/s3_vod_uploader.py sends them.
 require_once dirname(__DIR__) . '/_live.php';
 $userLanguage = $_SESSION['language'] ?? 'EN';
@@ -23,9 +23,12 @@ session_write_close();
 if ($userId <= 0) beta_ws3_fail('Not signed in.', 401);
 
 function beta_ws3_page(mysqli $conn, int $userId, bool $actAs, string $message = ''): never {
-    $pub = user_s3_watched_public(user_s3_watched_row($conn, $userId));
-    if ($actAs) $pub = ['mode' => $pub['mode'], 'auto_copy' => $pub['auto_copy'], 'connected' => $pub['connected']];
-    beta_ws3_out(200, ['success' => true, 'act_as' => $actAs, 'ready' => user_s3_watched_ready($conn), 'message' => $message] + $pub);
+    $channels = [];
+    foreach (user_s3_watched_rows($conn, $userId) as $login => $row) {
+        $pub = user_s3_watched_public($row);
+        $channels[$login] = $actAs ? ['mode' => $pub['mode'], 'auto_copy' => $pub['auto_copy'], 'connected' => $pub['connected']] : $pub;
+    }
+    beta_ws3_out(200, ['success' => true, 'act_as' => $actAs, 'ready' => user_s3_watched_ready($conn), 'message' => $message, 'channels' => (object) $channels]);
 }
 
 try {
@@ -42,21 +45,30 @@ try {
         if (mb_strlen($v) > $max || preg_match('/[\x00-\x1f\x7f]/', $v)) beta_ws3_fail('That S3 setting is not valid.');
     }
     $action = (string) ($_POST['action'] ?? '');
+    $channel = strtolower(trim((string) ($_POST['channel'] ?? '')));
+    $st = $conn->prepare('SELECT channel_login, display_name FROM watched_record_channels WHERE user_id = ? AND channel_login = ? LIMIT 1');
+    $st->bind_param('is', $userId, $channel);
+    $st->execute();
+    $listed = $st->get_result()->fetch_assoc();
+    $st->close();
+    if (!$listed) beta_ws3_fail('That channel is not on your list.', 404);
+    $channel = (string) $listed['channel_login'];
+    $name = (string) ($listed['display_name'] ?: $channel);
     if ($action === 'save') {
         $mode = (string) ($_POST['mode'] ?? '');
         if (!in_array($mode, ['default', 'custom'], true)) beta_ws3_fail('Choose the default or a custom bucket.');
-        $saved = user_s3_watched_save($conn, $userId, $mode, ($_POST['auto_copy'] ?? '') === '1', [
+        $saved = user_s3_watched_save($conn, $userId, $channel, $mode, ($_POST['auto_copy'] ?? '') === '1', [
             'endpoint' => $_POST['endpoint'] ?? '', 'region' => $_POST['region'] ?? '', 'bucket' => $_POST['bucket'] ?? '',
             'prefix' => $_POST['prefix'] ?? '', 'access_key' => $_POST['access_key'] ?? '', 'secret_key' => $_POST['secret_key'] ?? '',
             'path_style' => ($_POST['path_style'] ?? '') === '1',
         ]);
         if (empty($saved['ok'])) beta_ws3_fail(user_s3_error_message((string) ($saved['error'] ?? 'db'), (string) ($saved['detail'] ?? '')));
-        beta_ws3_page($conn, $userId, false, $mode === 'custom' ? 'Custom bucket saved. A test write succeeded.' : 'Saved. Recordings of other channels use your default bucket.');
+        beta_ws3_page($conn, $userId, false, $mode === 'custom' ? "Custom bucket saved for $name. A test write succeeded." : "Saved. Recordings of $name use your default bucket.");
     }
     if ($action === 'remove') {
-        $n = user_s3_watched_remove($conn, $userId);
+        $n = user_s3_watched_remove($conn, $userId, $channel);
         if ($n === null) beta_ws3_fail('The custom bucket could not be removed. Please try again.', 500);
-        beta_ws3_page($conn, $userId, false, 'Custom bucket removed.' . ($n > 0 ? " $n waiting " . ($n === 1 ? 'copy was' : 'copies were') . ' cancelled.' : ''));
+        beta_ws3_page($conn, $userId, false, "Custom bucket removed for $name." . ($n > 0 ? " $n waiting " . ($n === 1 ? 'copy was' : 'copies were') . ' cancelled.' : ''));
     }
     beta_ws3_fail('Unknown action.');
 } catch (mysqli_sql_exception $e) {

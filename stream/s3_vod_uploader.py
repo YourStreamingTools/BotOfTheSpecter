@@ -392,7 +392,8 @@ async def process_one(pool, skip_ids):
                        usr.username
                 FROM user_s3_uploads u
                 LEFT JOIN user_s3_settings s ON s.user_id = u.user_id
-                LEFT JOIN user_s3_watched_settings w ON w.user_id = u.user_id
+                LEFT JOIN watched_recordings r ON r.user_id = u.user_id AND r.filename = u.filename
+                LEFT JOIN user_s3_channel_settings w ON w.user_id = u.user_id AND w.channel_login = r.channel_login
                 JOIN users usr ON usr.id = u.user_id
                 WHERE (u.status = 'queued' OR (u.status = 'pulling' AND u.source = 'twitch_vod'))
                   AND (u.destination = 'watched' OR (

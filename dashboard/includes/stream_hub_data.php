@@ -973,19 +973,18 @@ $s3Settings = null;
 $s3Connected = false;
 $canS3 = false;
 $s3Jobs = [];
-$s3Watched = null;
-$s3WatchedConnected = false;
-$canS3Watched = false;
-$s3WatchedListOk = false;
+$s3ChannelRows = [];
+$s3ChannelPlaces = [];
+$s3Places = [];
+$s3WatchedFiles = [];
 if (isset($conn) && $conn instanceof mysqli && function_exists('user_s3_settings_row')) {
     $s3Settings = user_s3_settings_row($conn, $userId);
     $s3Connected = user_s3_connected($s3Settings);
     $canS3 = $s3Connected && !$isActAsUser;
-    $s3Watched = user_s3_watched_row($conn, $userId);
-    // The same folder as the default bucket is listed once, as the default.
-    $s3WatchedConnected = user_s3_connected($s3Watched) && !($s3Connected && user_s3_same_place($s3Settings, $s3Watched));
-    $canS3Watched = $s3WatchedConnected && !$isActAsUser;
-    if ($s3Connected || $s3WatchedConnected) {
+    $s3ChannelRows = user_s3_watched_rows($conn, $userId);
+    ['places' => $s3Places, 'channels' => $s3ChannelPlaces] = user_s3_watched_places($s3ChannelRows, $s3Settings);
+    $s3WatchedFiles = $s3Places ? user_s3_watched_files($conn, $userId) : [];
+    if ($s3Connected || $s3Places) {
         user_s3_fail_stale_jobs($conn, $userId);
         $s3Jobs = user_s3_upload_map($conn, $userId);
     }
@@ -1084,14 +1083,24 @@ if (!$isAjax && $canYoutube) {
     }
 }
 
-// Files whose copy lives in, or would go to, the bucket for recordings of other channels.
-if ($s3WatchedConnected) {
-    $s3WatchedFiles = ($s3Watched['mode'] ?? '') === 'custom' ? user_s3_watched_files($conn, $userId) : [];
+// Which custom bucket a copy job belongs to, or null when it is the default bucket's.
+$s3JobPlace = static fn(array $job): ?int => ($job['destination'] ?? '') === 'watched'
+    ? ($s3ChannelPlaces[$s3WatchedFiles[$job['filename'] ?? ''] ?? ''] ?? null)
+    : null;
+
+// Files whose copy lives in, or would go to, a custom bucket for recordings of other channels.
+if ($s3Places) {
     foreach ($libraryFiles as &$libraryFile) {
-        $targetJob = $s3Jobs[$libraryFile['name'] ?? ''] ?? null;
+        $targetName = (string) ($libraryFile['name'] ?? '');
+        $targetChannel = (string) ($s3WatchedFiles[$targetName] ?? '');
+        if (!isset($s3ChannelPlaces[$targetChannel])) {
+            continue;
+        }
+        $targetJob = $s3Jobs[$targetName] ?? null;
         $jobTarget = is_array($targetJob) && ($targetJob['status'] ?? '') !== 'failed' ? (string) ($targetJob['destination'] ?? 'default') : '';
-        if ($jobTarget === 'watched' || ($jobTarget === '' && isset($s3WatchedFiles[$libraryFile['name'] ?? '']))) {
+        if ($jobTarget === 'watched' || ($jobTarget === '' && ($s3ChannelRows[$targetChannel]['mode'] ?? '') === 'custom')) {
             $libraryFile['s3_target'] = 'watched';
+            $libraryFile['s3_place'] = $s3ChannelPlaces[$targetChannel];
         }
     }
     unset($libraryFile);
@@ -1157,7 +1166,7 @@ if ($s3ListOk) {
         if (!is_array($jobRow) || (string) ($jobRow['status'] ?? '') !== 'done') {
             continue;
         }
-        if ($s3WatchedConnected && ($jobRow['destination'] ?? '') === 'watched') {
+        if ($s3JobPlace($jobRow) !== null) {
             continue;
         }
         $jobKey = (string) ($jobRow['object_key'] ?? '');
@@ -1210,67 +1219,69 @@ if ($s3ListOk) {
     unset($libraryFile);
 }
 
-// The bucket for recordings of other channels. Its files can be downloaded; storing them back and reruns use the default bucket only.
-if ($s3WatchedConnected) {
-    $listed = user_s3_list_vods($s3Watched);
-    $s3WatchedListOk = !empty($listed['ok']);
-    if ($s3WatchedListOk) {
-        $watchedByKey = [];
-        $watchedByName = [];
-        foreach ($listed['objects'] as $obj) {
-            $watchedByKey[(string) $obj['key']] = $obj;
-            $watchedByName[strtolower((string) $obj['name'])] = $obj;
+// Custom buckets for recordings of other channels. Their files can be downloaded; storing them back and reruns use the default bucket only.
+foreach ($s3Places as $placeId => $placeRow) {
+    $listed = user_s3_list_vods($placeRow);
+    if (empty($listed['ok'])) {
+        continue;
+    }
+    $watchedByKey = [];
+    $watchedByName = [];
+    foreach ($listed['objects'] as $obj) {
+        $watchedByKey[(string) $obj['key']] = $obj;
+        $watchedByName[strtolower((string) $obj['name'])] = $obj;
+    }
+    $watchedMatched = [];
+    foreach ($libraryFiles as &$libraryFile) {
+        if (($libraryFile['s3_place'] ?? null) !== $placeId) {
+            continue;
         }
-        $watchedMatched = [];
-        foreach ($libraryFiles as &$libraryFile) {
-            if (($libraryFile['s3_target'] ?? '') !== 'watched') {
-                continue;
-            }
-            $jobKey = (string) (($s3Jobs[$libraryFile['name']] ?? [])['object_key'] ?? '');
-            $hit = $watchedByKey[$jobKey] ?? $watchedByName[strtolower((string) $libraryFile['name'])] ?? null;
-            $libraryFile['on_s3'] = $hit !== null;
-            if ($hit !== null) {
-                $watchedMatched[(string) $hit['key']] = true;
-            }
+        $libraryFile['s3_list_ok'] = true;
+        $jobKey = (string) (($s3Jobs[$libraryFile['name']] ?? [])['object_key'] ?? '');
+        $hit = $watchedByKey[$jobKey] ?? $watchedByName[strtolower((string) $libraryFile['name'])] ?? null;
+        $libraryFile['on_s3'] = $hit !== null;
+        if ($hit !== null) {
+            $watchedMatched[(string) $hit['key']] = true;
         }
-        unset($libraryFile);
-        $watchedDropIds = [];
-        foreach ($s3Jobs as $jobName => $jobRow) {
-            if (($jobRow['destination'] ?? '') !== 'watched' || ($jobRow['status'] ?? '') !== 'done' || isset($watchedByKey[(string) ($jobRow['object_key'] ?? '')])) {
-                continue;
-            }
-            $watchedDropIds[] = (int) ($jobRow['id'] ?? 0);
-            unset($s3Jobs[$jobName]);
+    }
+    unset($libraryFile);
+    $watchedDropIds = [];
+    foreach ($s3Jobs as $jobName => $jobRow) {
+        if (($jobRow['status'] ?? '') !== 'done' || $s3JobPlace($jobRow) !== $placeId || isset($watchedByKey[(string) ($jobRow['object_key'] ?? '')])) {
+            continue;
         }
-        if ($watchedDropIds) {
-            user_s3_drop_done_jobs($conn, (int) $userId, $watchedDropIds);
+        $watchedDropIds[] = (int) ($jobRow['id'] ?? 0);
+        unset($s3Jobs[$jobName]);
+    }
+    if ($watchedDropIds) {
+        user_s3_drop_done_jobs($conn, (int) $userId, $watchedDropIds);
+    }
+    foreach ($watchedByKey as $watchedKey => $obj) {
+        if (isset($watchedMatched[$watchedKey])) {
+            continue;
         }
-        foreach ($watchedByKey as $watchedKey => $obj) {
-            if (isset($watchedMatched[$watchedKey])) {
-                continue;
-            }
-            $watchedUrl = user_s3_presign_download($s3Watched, (string) $watchedKey, (string) $obj['name']);
-            $libraryFiles[] = [
-                'name' => (string) $obj['name'],
-                'title' => (string) pathinfo((string) $obj['name'], PATHINFO_FILENAME),
-                'size' => (int) $obj['size'],
-                'size_bytes' => (int) $obj['size'],
-                'modified' => null,
-                'is_directory' => false,
-                'is_partial' => false,
-                'storage' => 'user_s3',
-                's3_target' => 'watched',
-                'on_s3' => true,
-                's3_checked' => true,
-                's3_key' => '',
-                'can_extend' => false,
-                'download_direct' => $watchedUrl !== '',
-                'download_url' => $watchedUrl,
-                'expires_at' => null,
-                'expires_unix' => 0,
-                'twitch_video_id' => '',
-            ];
-        }
+        $watchedUrl = user_s3_presign_download($placeRow, (string) $watchedKey, (string) $obj['name']);
+        $libraryFiles[] = [
+            'name' => (string) $obj['name'],
+            'title' => (string) pathinfo((string) $obj['name'], PATHINFO_FILENAME),
+            'size' => (int) $obj['size'],
+            'size_bytes' => (int) $obj['size'],
+            'modified' => null,
+            'is_directory' => false,
+            'is_partial' => false,
+            'storage' => 'user_s3',
+            's3_target' => 'watched',
+            's3_list_ok' => true,
+            'on_s3' => true,
+            's3_checked' => true,
+            's3_key' => '',
+            'can_extend' => false,
+            'download_direct' => $watchedUrl !== '',
+            'download_url' => $watchedUrl,
+            'expires_at' => null,
+            'expires_unix' => 0,
+            'twitch_video_id' => '',
+        ];
     }
 }
 

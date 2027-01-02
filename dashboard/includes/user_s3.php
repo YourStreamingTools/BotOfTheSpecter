@@ -541,7 +541,7 @@ function user_s3_delete(mysqli $conn, int $userId): bool
     return $ok;
 }
 
-// Recordings of other channels: their own copy settings and, if the user wants, their own bucket.
+// Recordings of other channels: each channel has its own copy settings and, if the user wants, its own bucket.
 function user_s3_watched_ready(mysqli $conn): bool
 {
     static $ready = null;
@@ -549,7 +549,7 @@ function user_s3_watched_ready(mysqli $conn): bool
         return $ready;
     }
     $ready = user_s3_tables_ready($conn);
-    foreach (["SHOW TABLES LIKE 'user_s3_watched_settings'", "SHOW TABLES LIKE 'watched_recordings'", "SHOW COLUMNS FROM user_s3_uploads LIKE 'destination'"] as $sql) {
+    foreach (["SHOW TABLES LIKE 'user_s3_channel_settings'", "SHOW TABLES LIKE 'watched_recordings'", "SHOW COLUMNS FROM user_s3_uploads LIKE 'destination'"] as $sql) {
         $res = $ready ? $conn->query($sql) : false;
         $ready = $res && $res->num_rows > 0;
         if ($res) {
@@ -559,23 +559,28 @@ function user_s3_watched_ready(mysqli $conn): bool
     return $ready;
 }
 
-function user_s3_watched_row(mysqli $conn, int $userId): ?array
+// Saved settings by channel login. A channel with no row uses the default bucket, without automatic copies.
+function user_s3_watched_rows(mysqli $conn, int $userId): array
 {
     if ($userId <= 0 || !user_s3_watched_ready($conn)) {
-        return null;
+        return [];
     }
     $stmt = $conn->prepare(
-        'SELECT user_id, mode, auto_copy, endpoint, region, bucket, prefix, access_key, secret_key, path_style
-         FROM user_s3_watched_settings WHERE user_id = ? LIMIT 1'
+        'SELECT channel_login, mode, auto_copy, endpoint, region, bucket, prefix, access_key, secret_key, path_style
+         FROM user_s3_channel_settings WHERE user_id = ? ORDER BY channel_login'
     );
     if (!$stmt) {
-        return null;
+        return [];
     }
     $stmt->bind_param('i', $userId);
     $stmt->execute();
-    $row = $stmt->get_result()->fetch_assoc();
+    $res = $stmt->get_result();
+    $rows = [];
+    while ($row = $res->fetch_assoc()) {
+        $rows[(string) $row['channel_login']] = $row;
+    }
     $stmt->close();
-    return is_array($row) ? $row : null;
+    return $rows;
 }
 
 function user_s3_watched_public(?array $row): array
@@ -583,9 +588,9 @@ function user_s3_watched_public(?array $row): array
     return ['mode' => ($row['mode'] ?? '') === 'custom' ? 'custom' : 'default'] + user_s3_public_row($row);
 }
 
-function user_s3_watched_save(mysqli $conn, int $userId, string $mode, bool $auto, array $fields): array
+function user_s3_watched_save(mysqli $conn, int $userId, string $channel, string $mode, bool $auto, array $fields): array
 {
-    if ($userId <= 0 || !user_s3_watched_ready($conn)) {
+    if ($userId <= 0 || $channel === '' || !user_s3_watched_ready($conn)) {
         return ['ok' => false, 'error' => 'not_ready'];
     }
     $default = user_s3_settings_row($conn, $userId);
@@ -595,75 +600,78 @@ function user_s3_watched_save(mysqli $conn, int $userId, string $mode, bool $aut
             return ['ok' => false, 'error' => 'not_linked'];
         }
         $stmt = $conn->prepare(
-            "INSERT INTO user_s3_watched_settings (user_id, mode, auto_copy) VALUES (?, 'default', ?)
+            "INSERT INTO user_s3_channel_settings (user_id, channel_login, mode, auto_copy) VALUES (?, ?, 'default', ?)
              ON DUPLICATE KEY UPDATE mode = VALUES(mode), auto_copy = VALUES(auto_copy)"
         );
         if (!$stmt) {
             return ['ok' => false, 'error' => 'db'];
         }
-        $stmt->bind_param('ii', $userId, $autoCopy);
+        $stmt->bind_param('isi', $userId, $channel, $autoCopy);
         $ok = $stmt->execute();
         $stmt->close();
         return $ok ? ['ok' => true] : ['ok' => false, 'error' => 'db'];
     }
-    $checked = user_s3_check_fields($fields, [user_s3_watched_row($conn, $userId), $default], true);
+    $rows = user_s3_watched_rows($conn, $userId);
+    $checked = user_s3_check_fields($fields, array_merge([$rows[$channel] ?? null], array_values($rows), [$default]), true);
     if (empty($checked['ok'])) {
         return $checked;
     }
     $r = $checked['row'];
     $stmt = $conn->prepare(
-        "INSERT INTO user_s3_watched_settings
-            (user_id, mode, auto_copy, endpoint, region, bucket, prefix, access_key, secret_key, path_style)
-         VALUES (?, 'custom', ?, ?, ?, ?, ?, ?, ?, ?)
+        "INSERT INTO user_s3_channel_settings
+            (user_id, channel_login, mode, auto_copy, endpoint, region, bucket, prefix, access_key, secret_key, path_style)
+         VALUES (?, ?, 'custom', ?, ?, ?, ?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE mode = VALUES(mode), auto_copy = VALUES(auto_copy), endpoint = VALUES(endpoint), region = VALUES(region),
             bucket = VALUES(bucket), prefix = VALUES(prefix), access_key = VALUES(access_key), secret_key = VALUES(secret_key), path_style = VALUES(path_style)"
     );
     if (!$stmt) {
         return ['ok' => false, 'error' => 'db'];
     }
-    $stmt->bind_param('iissssssi', $userId, $autoCopy, $r['endpoint'], $r['region'], $r['bucket'], $r['prefix'], $r['access_key'], $r['secret_key'], $r['path_style']);
+    $stmt->bind_param('isissssssi', $userId, $channel, $autoCopy, $r['endpoint'], $r['region'], $r['bucket'], $r['prefix'], $r['access_key'], $r['secret_key'], $r['path_style']);
     $ok = $stmt->execute();
     $stmt->close();
     return $ok ? ['ok' => true] : ['ok' => false, 'error' => 'db'];
 }
 
-// Forget the custom bucket. Copies still waiting for it are failed, never sent to the default bucket. Returns how many, or null on error.
-function user_s3_watched_remove(mysqli $conn, int $userId): ?int
+// Forget a channel's S3 settings. Copies still waiting for its bucket are failed, never sent to the default bucket. Returns how many, or null on error.
+function user_s3_watched_remove(mysqli $conn, int $userId, string $channel): ?int
 {
-    if ($userId <= 0 || !user_s3_watched_ready($conn)) {
+    if ($userId <= 0 || $channel === '' || !user_s3_watched_ready($conn)) {
         return null;
     }
-    $stmt = $conn->prepare('DELETE FROM user_s3_watched_settings WHERE user_id = ?');
+    $stmt = $conn->prepare('DELETE FROM user_s3_channel_settings WHERE user_id = ? AND channel_login = ?');
     if (!$stmt) {
         return null;
     }
-    $stmt->bind_param('i', $userId);
+    $stmt->bind_param('is', $userId, $channel);
     $ok = $stmt->execute();
     $stmt->close();
     if (!$ok) {
         return null;
     }
     $stmt = $conn->prepare(
-        "UPDATE user_s3_uploads SET status = 'failed', error_message = 'custom_bucket_removed'
-         WHERE user_id = ? AND destination = 'watched' AND status = 'queued'"
+        "UPDATE user_s3_uploads u
+         JOIN watched_recordings r ON r.user_id = u.user_id AND r.filename = u.filename
+         SET u.status = 'failed', u.error_message = 'custom_bucket_removed'
+         WHERE u.user_id = ? AND r.channel_login = ? AND u.destination = 'watched' AND u.status = 'queued'"
     );
     if (!$stmt) {
         return 0;
     }
-    $stmt->bind_param('i', $userId);
+    $stmt->bind_param('is', $userId, $channel);
     $stmt->execute();
     $n = (int) $stmt->affected_rows;
     $stmt->close();
     return max(0, $n);
 }
 
-// File names recorded from other channels, as a name => true map.
+// File names recorded from other channels, as a name => channel login map.
 function user_s3_watched_files(mysqli $conn, int $userId): array
 {
     if ($userId <= 0 || !user_s3_watched_ready($conn)) {
         return [];
     }
-    $stmt = $conn->prepare('SELECT filename FROM watched_recordings WHERE user_id = ? ORDER BY id DESC LIMIT 2000');
+    $stmt = $conn->prepare('SELECT filename, channel_login FROM watched_recordings WHERE user_id = ? ORDER BY id DESC LIMIT 2000');
     if (!$stmt) {
         return [];
     }
@@ -672,10 +680,35 @@ function user_s3_watched_files(mysqli $conn, int $userId): array
     $res = $stmt->get_result();
     $out = [];
     while ($row = $res->fetch_assoc()) {
-        $out[(string) $row['filename']] = true;
+        $out[(string) $row['filename']] = (string) $row['channel_login'];
     }
     $stmt->close();
     return $out;
+}
+
+// Groups the channels' buckets so a shared one is listed once. Leaves out any that is the same place as the default bucket.
+function user_s3_watched_places(array $rows, ?array $default): array
+{
+    $places = [];
+    $byChannel = [];
+    foreach ($rows as $channel => $row) {
+        if (!user_s3_connected($row) || (user_s3_connected($default) && user_s3_same_place($default, $row))) {
+            continue;
+        }
+        $at = null;
+        foreach ($places as $i => $place) {
+            if (user_s3_same_place($place, $row)) {
+                $at = $i;
+                break;
+            }
+        }
+        if ($at === null) {
+            $places[] = $row;
+            $at = count($places) - 1;
+        }
+        $byChannel[(string) $channel] = $at;
+    }
+    return ['places' => $places, 'channels' => $byChannel];
 }
 
 // Both settings pointing at one folder of one bucket.
@@ -689,13 +722,12 @@ function user_s3_same_place(?array $a, ?array $b): bool
         && trim((string) $a['prefix'], '/') === trim((string) $b['prefix'], '/');
 }
 
-function user_s3_destination(mysqli $conn, int $userId, string $filename): string
+// The settings row of the custom bucket this file's copies go to, or null when it uses the default bucket.
+function user_s3_custom_row(mysqli $conn, int $userId, string $filename): ?array
 {
-    $row = user_s3_watched_row($conn, $userId);
-    if (!$row || ($row['mode'] ?? '') !== 'custom') {
-        return 'default';
-    }
-    return isset(user_s3_watched_files($conn, $userId)[$filename]) ? 'watched' : 'default';
+    $channel = user_s3_watched_files($conn, $userId)[$filename] ?? null;
+    $row = $channel === null ? null : (user_s3_watched_rows($conn, $userId)[$channel] ?? null);
+    return $row && ($row['mode'] ?? '') === 'custom' ? $row : null;
 }
 
 function user_s3_uploads_for_user(mysqli $conn, int $userId, int $limit = 100): array
@@ -812,8 +844,9 @@ function user_s3_enqueue(mysqli $conn, int $userId, string $filename, ?string $t
     if (!youtube_safe_filename($filename)) {
         return ['ok' => false, 'error' => 'bad_file'];
     }
-    $destination = user_s3_destination($conn, $userId, $filename);
-    $settings = $destination === 'watched' ? user_s3_watched_row($conn, $userId) : user_s3_settings_row($conn, $userId);
+    $custom = user_s3_custom_row($conn, $userId, $filename);
+    $destination = $custom ? 'watched' : 'default';
+    $settings = $custom ?? user_s3_settings_row($conn, $userId);
     if (!user_s3_connected($settings)) {
         return ['ok' => false, 'error' => 'not_linked'];
     }

@@ -2319,6 +2319,9 @@ span.vault-art { cursor: default; }
 .st-opt .dc-check { align-self: flex-start; }
 .st-opt-help { margin: -6px 0 6px 30px; line-height: 1.4; }
 .st-setup .row-btns { margin-top: 14px; }
+.st-ch-s3-sum { display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.st-ch-s3-sum .st-sub { display: block; }
+.st-ch-s3 { padding: 6px 4px 10px; max-width: 760px; }
 @media (max-width: 700px) { .st-form { grid-template-columns: 1fr; } .st-form .fld-wide { grid-column: auto; } }
 .st-secret { display: flex; gap: 6px; min-width: 0; }
 .st-secret .input { flex: 1; min-width: 0; }

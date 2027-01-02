@@ -34,19 +34,19 @@ async def mark_watched_recording(conn, username, filename, channel):
 
 
 # Which bucket an automatic copy goes to, or None when automatic copies are off or no bucket is connected.
-async def _auto_destination(cur, user_id, watched):
+async def _auto_destination(cur, user_id, channel):
     await cur.execute(
         "SELECT endpoint, bucket, access_key, secret_key, auto_copy FROM user_s3_settings WHERE user_id = %s LIMIT 1",
         (user_id,),
     )
     default = await cur.fetchone() or {}
-    if not watched:
+    if not channel:
         return "default" if default.get("auto_copy") and _has_bucket(default) else None
     try:
         await cur.execute(
             "SELECT mode, endpoint, bucket, access_key, secret_key, auto_copy "
-            "FROM user_s3_watched_settings WHERE user_id = %s LIMIT 1",
-            (user_id,),
+            "FROM user_s3_channel_settings WHERE user_id = %s AND channel_login = %s LIMIT 1",
+            (user_id, channel),
         )
         custom = await cur.fetchone() or {}
     except aiomysql.ProgrammingError as e:
@@ -60,13 +60,14 @@ async def _auto_destination(cur, user_id, watched):
     return "default" if _has_bucket(default) else None
 
 
+# channel is the other channel that was recorded, empty for the user's own stream.
 # Returns the destination queued, or None when there was nothing to do. Database errors are raised so the caller can retry.
-async def queue_s3_copy(conn, username, filename, title, watched=False):
+async def queue_s3_copy(conn, username, filename, title, channel=""):
     async with conn.cursor(aiomysql.DictCursor) as cur:
         user_id = await _user_id(cur, username)
         if user_id is None:
             return None
-        destination = await _auto_destination(cur, user_id, watched)
+        destination = await _auto_destination(cur, user_id, channel)
         if destination is None:
             return None
         await cur.execute(

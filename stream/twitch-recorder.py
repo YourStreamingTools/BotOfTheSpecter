@@ -1310,7 +1310,7 @@ class RecordChecker:
                     if channel:
                         await mark_watched_recording(conn, owner, filename, channel)
                     title = os.path.splitext(filename)[0]
-                    if await queue_s3_copy(conn, owner, filename, title, watched=bool(channel)):
+                    if await queue_s3_copy(conn, owner, filename, title, channel=channel or ""):
                         self.logger.info(f"Queued S3 copy for {owner}: {filename}")
                 except Exception as e:
                     self.logger.error(f"Could not queue the S3 copy for {owner}, will retry: {e}")
