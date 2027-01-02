@@ -173,7 +173,7 @@ export default function App() {
           <a href="#logout" onClick={async (e) => { e.preventDefault(); await logout(); markSignedOut(); setMe(null) }}>
             <i className="fas fa-sign-out-alt" /> <span>Log Out</span>
           </a>
-          <div className="version-row"><span className="version-badge">v{me.dashboard_version || '6.0.1'}</span><Copyright /></div>
+          <div className="version-row"><span className="version-badge">v{me.dashboard_version || '6.0.2'}</span><Copyright /></div>
         </div>
       </aside>
       <div className="main">
