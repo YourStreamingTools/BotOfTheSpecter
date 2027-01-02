@@ -3155,7 +3155,7 @@ def write(path, body):
 ROWS = r"""
 function beta_stream_rows(): array
 {
-    global $libraryFiles, $youtubeJobs, $s3Jobs, $helixDurations, $canUpload, $isActAsUser, $canS3, $s3ListOk;
+    global $libraryFiles, $youtubeJobs, $s3Jobs, $helixDurations, $canUpload, $isActAsUser, $canS3, $s3ListOk, $canS3Watched, $s3WatchedListOk;
     $out = [];
     foreach ((array) $libraryFiles as $file) {
         if (!is_array($file)) continue;
@@ -3166,13 +3166,16 @@ function beta_stream_rows(): array
         $inProgress = in_array($kind, ['recording', 'storing'], true);
         $canDl = !$inProgress && empty($file['is_partial']) && strtolower((string) pathinfo($name, PATHINFO_EXTENSION)) === 'mp4';
         $isUserS3 = ($file['storage'] ?? '') === 'user_s3';
+        $isWatched = ($file['s3_target'] ?? '') === 'watched';
+        $fileS3 = $isWatched ? $canS3Watched : $canS3;
+        $fileListOk = $isWatched ? $s3WatchedListOk : $s3ListOk;
         $tid = recordingTwitchId($file);
         $durRaw = (string) ($helixDurations[$tid] ?? '');
         $dur = youtube_parse_duration_seconds($durRaw);
         if (isset($file['duration_seconds']) && $file['duration_seconds'] !== null) $dur = max((int) $file['duration_seconds'], (int) ($dur ?? 0));
         $size = (int) ($file['size'] ?? 0);
         $yt = ['state' => 'none'];
-        if ($canUpload && !$isActAsUser && $canDl) {
+        if ($canUpload && !$isActAsUser && $canDl && !($isUserS3 && $isWatched)) {
             $job = $youtubeJobs[$name] ?? null;
             $st = is_array($job) ? (string) ($job['status'] ?? '') : '';
             if ($st === 'done') $yt = ['state' => 'done'];
@@ -3186,7 +3189,7 @@ function beta_stream_rows(): array
         $job = $s3Jobs[$name] ?? null;
         $st = is_array($job) ? (string) ($job['status'] ?? '') : '';
         $live = is_array($job) && (!function_exists('user_s3_job_is_live') || user_s3_job_is_live($job) || $st === 'queued');
-        if ($canS3 && $canDl && empty($file['on_s3']) && !$isUserS3 && ($s3ListOk || $st !== 'done')) {
+        if ($fileS3 && $canDl && empty($file['on_s3']) && !$isUserS3 && ($fileListOk || $st !== 'done')) {
             if ($st === 'queued' || ($st === 'uploading' && $live)) $s3 = ['state' => 'busy', 'status' => $st, 'percent' => $st === 'uploading' ? max(0, min(100, (float) user_s3_job_client_row($job)['percent'])) : 0];
             else $s3 = ['state' => $st === 'failed' ? 'retry' : 'send'];
         }

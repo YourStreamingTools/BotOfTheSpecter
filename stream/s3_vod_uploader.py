@@ -45,6 +45,8 @@ def stream_files_root():
 
 
 VOD_ROOT = stream_files_root()
+# Where twitch-recorder.py writes, which can differ from VOD_ROOT.
+RECORDER_ROOT = os.getenv("STREAM_FILES_ROOT") or os.getenv("STREAM_ROOT_PATH") or "/var/lib/specter-stream"
 log_dir = os.path.join(STREAM_DIR, "logs")
 os.makedirs(log_dir, exist_ok=True)
 log_file = os.path.join(log_dir, "s3_vod_uploader.log")
@@ -316,16 +318,25 @@ async def process_one(pool, skip_ids):
                 f"""
                 SELECT u.id AS job_id, u.user_id, u.filename, u.title, u.status AS job_status,
                        u.source, u.twitch_video_id,
-                       s.endpoint, s.region, s.bucket, s.prefix, s.access_key, s.secret_key, s.path_style,
+                       u.destination,
+                       IF(u.destination = 'watched', w.endpoint, s.endpoint) AS endpoint,
+                       IF(u.destination = 'watched', w.region, s.region) AS region,
+                       IF(u.destination = 'watched', w.bucket, s.bucket) AS bucket,
+                       IF(u.destination = 'watched', w.prefix, s.prefix) AS prefix,
+                       IF(u.destination = 'watched', w.access_key, s.access_key) AS access_key,
+                       IF(u.destination = 'watched', w.secret_key, s.secret_key) AS secret_key,
+                       IF(u.destination = 'watched', w.path_style, s.path_style) AS path_style,
                        usr.username
                 FROM user_s3_uploads u
-                JOIN user_s3_settings s ON s.user_id = u.user_id
+                LEFT JOIN user_s3_settings s ON s.user_id = u.user_id
+                LEFT JOIN user_s3_watched_settings w ON w.user_id = u.user_id
                 JOIN users usr ON usr.id = u.user_id
                 WHERE (u.status = 'queued' OR (u.status = 'pulling' AND u.source = 'twitch_vod'))
-                  AND s.endpoint IS NOT NULL AND s.endpoint != ''
-                  AND s.bucket IS NOT NULL AND s.bucket != ''
-                  AND s.access_key IS NOT NULL AND s.access_key != ''
-                  AND s.secret_key IS NOT NULL AND s.secret_key != ''
+                  AND (u.destination = 'watched' OR (
+                      s.endpoint IS NOT NULL AND s.endpoint != ''
+                      AND s.bucket IS NOT NULL AND s.bucket != ''
+                      AND s.access_key IS NOT NULL AND s.access_key != ''
+                      AND s.secret_key IS NOT NULL AND s.secret_key != ''))
                   {skip_sql}
                 ORDER BY u.id ASC
                 LIMIT 1
@@ -346,10 +357,17 @@ async def process_one(pool, skip_ids):
     if not SAFE_USER.match(username or "") or not _safe_filename(filename):
         await set_job(pool, job_id, "failed", error="unsafe_path")
         return True
+    if job.get("destination") == "watched" and not all(job.get(k) for k in ("endpoint", "bucket", "access_key", "secret_key")):
+        await set_job(pool, job_id, "failed", error="custom_bucket_removed")
+        return True
     if not endpoint_ok(job.get("endpoint") or ""):
         await set_job(pool, job_id, "failed", error="bad_endpoint")
         return True
     path = os.path.join(VOD_ROOT, username, filename)
+    if not is_twitch_vod and not os.path.isfile(path):
+        recorded = os.path.join(RECORDER_ROOT, username, filename)
+        if os.path.isfile(recorded):
+            path = recorded
     if is_twitch_vod:
         if not twitch_video_id:
             await set_job(pool, job_id, "failed", error="missing_twitch_video_id")

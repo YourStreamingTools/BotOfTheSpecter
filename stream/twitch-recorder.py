@@ -52,6 +52,7 @@ from ffmpeg_jobs import (
     remove_media_and_sidecars,
     sidecar_paths_for_media,
 )
+from s3_copy_queue import mark_watched_recording, queue_s3_copy
 from twitch_live_hls import twitch_live_hls
 import random
 import logging
@@ -651,6 +652,8 @@ class RecordChecker:
         self.watched_recordings: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._watched_last_live: Dict[Tuple[str, str], bool] = {}
         self.last_watched = set()
+        # Finished recordings still to be offered to the S3 copier: [owner, channel or "", file path]
+        self._finished_files: List[List[str]] = []
         self.forwarding_processes: Dict[str, Dict[str, Any]] = {}  # username -> {service: {procs, log}}
         self.logger = logging.getLogger("RecordChecker")
         self.running = False
@@ -761,6 +764,7 @@ class RecordChecker:
                     await self.check_and_record_user(username, force_live=force_live)
                 await self.check_watched_channels()
                 await self.cleanup_finished_recordings()
+                await self.queue_finished_copies()
                 await self.cleanup_finished_forwarders()
                 self._cleanup_tick += 1
                 cleanup_every = max(1, 60 // CHECK_INTERVAL)
@@ -1068,10 +1072,14 @@ class RecordChecker:
                     row[service] = {"pid": int(pid)}
             if row:
                 forwarding[username] = row
-        atomic_write_json(self._jobs_path, {"recordings": recordings, "watched": watched, "forwarding": forwarding})
+        atomic_write_json(self._jobs_path, {"recordings": recordings, "watched": watched, "forwarding": forwarding, "finished": self._finished_files})
 
     def _recover_ffmpeg_jobs(self) -> None:
         data = load_json(self._jobs_path, {})
+        finished = data.get("finished") if isinstance(data, dict) else []
+        for item in finished if isinstance(finished, list) else []:
+            if isinstance(item, list) and len(item) == 3 and all(isinstance(v, str) for v in item):
+                self._finished_files.append(item)
         recordings = data.get("recordings") if isinstance(data, dict) else {}
         if isinstance(recordings, dict):
             for username, info in recordings.items():
@@ -1081,6 +1089,7 @@ class RecordChecker:
                 filename = info.get("filename") or ""
                 if not pid_alive(pid) or not cmdline_has(pid, filename or os.path.basename(filename)):
                     self.logger.info(f"Dropping stale recording job for {username} (pid {pid})")
+                    self._note_finished(username, filename)
                     continue
                 prefix = info.get("output_prefix") or os.path.splitext(filename)[0]
                 storage = info.get("user_storage_path") or os.path.dirname(filename)
@@ -1110,6 +1119,7 @@ class RecordChecker:
                     continue
                 if not pid_alive(pid) or not cmdline_has(pid, filename or os.path.basename(filename)):
                     self.logger.info(f"Dropping stale recording job for {owner} (recording {channel}, pid {pid})")
+                    self._note_finished((owner, channel), filename)
                     continue
                 prefix = info.get("output_prefix") or os.path.splitext(filename)[0]
                 storage = info.get("user_storage_path") or os.path.dirname(filename)
@@ -1217,6 +1227,8 @@ class RecordChecker:
             self._persist_ffmpeg_jobs()
             self.logger.info(f"Started recording for {username}{f' (recording {channel})' if channel else ''}: {base_filename}.mp4")
             self.logger.info(f"Process PID: {process.pid}")
+            if channel:
+                await self._mark_watched(username, channel, f"{base_filename}.mp4")
         except Exception as e:
             self.logger.error(f"Error starting recording for {username}: {e}", exc_info=True)
 
@@ -1270,10 +1282,54 @@ class RecordChecker:
                 if output_prefix:
                     self._rename_part_files(username, output_prefix)
                 self.logger.info(f"Stopped recording for {username}")
+                self._note_finished(key, recording_info.get('filename'))
                 del table[key]
                 self._persist_ffmpeg_jobs()
         except Exception as e:
             self.logger.error(f"Error stopping recording for {username}: {e}")
+
+    def _note_finished(self, key, path):
+        owner, channel = key if isinstance(key, tuple) else (key, '')
+        if path:
+            self._finished_files.append([owner, channel, path])
+
+    async def queue_finished_copies(self):
+        if not self._finished_files:
+            return
+        waiting = []
+        conn = await self.mysql_manager.get_connection('website')
+        if not conn:
+            return
+        try:
+            for owner, channel, path in self._finished_files:
+                try:
+                    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+                        self.logger.info(f"Nothing to copy to S3 for {owner}: {os.path.basename(path)} has no video")
+                        continue
+                    filename = os.path.basename(path)
+                    if channel:
+                        await mark_watched_recording(conn, owner, filename, channel)
+                    title = os.path.splitext(filename)[0]
+                    if await queue_s3_copy(conn, owner, filename, title, watched=bool(channel)):
+                        self.logger.info(f"Queued S3 copy for {owner}: {filename}")
+                except Exception as e:
+                    self.logger.error(f"Could not queue the S3 copy for {owner}, will retry: {e}")
+                    waiting.append([owner, channel, path])
+        finally:
+            conn.close()
+        self._finished_files = waiting
+        self._persist_ffmpeg_jobs()
+
+    async def _mark_watched(self, owner, channel, filename):
+        conn = await self.mysql_manager.get_connection('website')
+        if not conn:
+            return
+        try:
+            await mark_watched_recording(conn, owner, filename, channel)
+        except Exception as e:
+            self.logger.warning(f"Could not note {filename} as a recording of {channel} yet: {e}")
+        finally:
+            conn.close()
 
     async def cleanup_finished_recordings(self):
         changed = False
@@ -1301,6 +1357,7 @@ class RecordChecker:
                     self._rename_part_files(username, output_prefix)
         for username in finished_users:
             self.logger.info(f"Cleaning up recording for {username}")
+            self._note_finished(username, table[username].get('filename'))
             del table[username]
         return bool(finished_users)
 

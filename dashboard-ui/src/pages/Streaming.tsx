@@ -104,7 +104,7 @@ export default function Streaming() {
       {cur === 'library' && <Library p={p} busy={busy} act={act} ask={setAsk} toast={setToast} refresh={() => poll.current()} />}
       {cur === 'import' && <Import p={p} busy={busy} act={act} />}
       {cur === 'reruns' && <Reruns p={p} busy={busy} act={act} ask={setAsk} toast={setToast} goSetup={() => { go('setup'); setTimeout(() => document.getElementById('ingest')?.scrollIntoView(), 50) }} />}
-      {cur === 'setup' && <Setup p={p} busy={busy} act={act} ask={setAsk} toast={setToast} />}
+      {cur === 'setup' && <Setup p={p} busy={busy} act={act} ask={setAsk} toast={setToast} refresh={() => poll.current()} />}
       {ask && <Confirm title={ask.title} yes={ask.yes} danger={ask.danger !== false} onClose={() => setAsk(null)} onYes={() => { const r = ask.run; setAsk(null); r() }}>{ask.body}</Confirm>}
     </div>
   )
@@ -416,6 +416,71 @@ function Watched({ toast, ask }: { toast?: (t: Toast) => void; ask?: Ctx['ask'] 
   </section>
 }
 
+// Where copies of other channels' recordings go (public/api/streaming/watched_s3.php).
+const WATCHED_S3_API = '/api/streaming/watched_s3.php'
+type WatchedS3Page = Page['s3'] & { success: boolean; act_as?: boolean; ready?: boolean; mode?: 'default' | 'custom'; message?: string; error?: string }
+const WS3_FIELDS = ['endpoint', 'region', 'bucket', 'prefix', 'access_key', 'secret_key'] as const
+function WatchedS3({ main, toast, ask, refresh }: { main: Page['s3']; toast?: (t: Toast) => void; ask?: Ctx['ask']; refresh: () => void }) {
+  const [w, setW] = useState<WatchedS3Page | null>(null), [err, setErr] = useState(''), [busy, setBusy] = useState('')
+  const [mode, setMode] = useState<'default' | 'custom'>('default'), [auto, setAuto] = useState(false), [pathStyle, setPathStyle] = useState(true)
+  const [f, setF] = useState<Record<typeof WS3_FIELDS[number], string>>({ endpoint: '', region: '', bucket: '', prefix: '', access_key: '', secret_key: '' })
+  function show(r: WatchedS3Page) {
+    const from = r.connected ? r : main
+    setW(r); setErr(''); setMode(r.mode ?? 'default'); setAuto(!!r.auto_copy); setPathStyle(from.path_style ?? true)
+    setF({ endpoint: from.endpoint ?? '', region: from.region ?? '', bucket: r.connected ? r.bucket ?? '' : '', prefix: r.connected ? r.prefix ?? '' : '', access_key: from.access_key ?? '', secret_key: '' })
+  }
+  async function load() {
+    try { const r = await get<WatchedS3Page>(`${WATCHED_S3_API}?_ts=${Date.now()}`); if (!r.success) throw new Error(); show(r) }
+    catch { setErr('These settings could not load. Refresh to try again.') }
+  }
+  useEffect(() => { load() }, [])
+  async function run(key: string, body: Record<string, string>) {
+    setBusy(key)
+    try {
+      const r = await send<WatchedS3Page>(WATCHED_S3_API, body)
+      if (r.success) { show(r); refresh() }
+      toast?.({ kind: r.success ? 'ok' : 'err', text: r.message || r.error || (r.success ? 'Saved.' : 'That did not work. Please try again.') })
+    } catch (e) { toast?.({ kind: 'err', text: (e as Error).message }) }
+    setBusy('')
+  }
+  const sameKey = (x: Page['s3']) => !!x.secret_set && x.access_key === f.access_key.trim() && (x.endpoint ?? '') === f.endpoint.trim().replace(/\/+$/, '')
+  const keeps = w && sameKey(w) ? w : sameKey(main) ? main : null
+  const ready = mode === 'default' ? !auto || main.connected : !!(f.endpoint.trim() && f.bucket.trim() && f.access_key.trim() && (f.secret_key || keeps))
+  const field = (k: typeof WS3_FIELDS[number], l: string, ph = '', help = '', wide = false) => <div className={wide ? 'fld fld-wide' : 'fld'}><label htmlFor={`ws3_${k}`}>{l}</label><input id={`ws3_${k}`} className="input" type={k === 'secret_key' ? 'password' : 'text'} autoComplete={k === 'secret_key' ? 'new-password' : 'off'} maxLength={k === 'endpoint' ? 500 : k === 'region' ? 64 : 255} placeholder={ph} value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} />{help && <span className="muted small">{help}</span>}</div>
+  function save() {
+    const b: Record<string, string> = { action: 'save', mode, auto_copy: auto ? '1' : '0' }
+    if (mode === 'custom') { WS3_FIELDS.forEach((k) => { b[k] = f[k] }); b.path_style = pathStyle ? '1' : '0' }
+    run('save', b)
+  }
+  return <div id="s3-others">
+    <h4 className="mp-h">Recordings of other channels</h4>
+    <p className="muted">Choose where copies go for the channels under "Record other channels". This applies to recordings started from now on, and to copies you send yourself.</p>
+    {err ? <div className="notice notice-warn"><i className="fas fa-circle-exclamation" /> <span>{err}</span></div> : !w ? <span className="skel skel-line" />
+      : w.act_as ? <p className="muted">S3 bucket settings are disabled while acting as another channel.</p>
+      : !w.ready ? <p className="muted">This is not available yet.</p> : <>
+        <div className="st-opts" role="radiogroup" aria-label="Bucket for recordings of other channels">
+          {([['default', 'Use default S3', main.connected ? `Copies go to your bucket above (${main.bucket}).` : 'Connect your bucket above to use this.'], ['custom', 'Use custom S3', 'Copies go to a different bucket.']] as const).map(([v, l, h]) => <div key={v} className="st-opt">
+            <label className="dc-check" htmlFor={`ws3_mode_${v}`}><input id={`ws3_mode_${v}`} type="radio" name="ws3_mode" checked={mode === v} onChange={() => setMode(v)} /> <span>{l}</span></label><p className="muted small st-opt-help">{h}</p>
+          </div>)}
+        </div>
+        {mode === 'custom' && <><div className="st-form">
+          {field('endpoint', 'Endpoint URL', 'https://s3.example.com', '', true)}
+          {field('region', 'Region', 'us-east-1')}
+          {field('bucket', 'Bucket')}
+          {field('prefix', 'Key prefix (optional)', 'other-channels', 'Leave blank for the top of the bucket.', true)}
+          {field('access_key', 'Access key')}
+          {field('secret_key', 'Secret key', keeps ? `Leave blank to use the saved secret${keeps.secret_last4 ? ` (ends ${keeps.secret_last4})` : ''}` : '')}
+        </div>
+        <div className="st-opts"><Opt id="ws3_path_style" on={pathStyle} set={setPathStyle} label="Path-style addressing" help="Leave this on for most non-AWS endpoints." /></div></>}
+        <div className="st-opts"><Opt id="ws3_auto" on={auto} set={setAuto} label="Copy these recordings automatically" help="When a recording of another channel finishes, Specter queues a copy to the bucket chosen here." /></div>
+        <div className="row-btns">
+          <Btn k="save" busy={busy} cls="btn" disabled={!ready} onClick={save}>{mode === 'custom' ? 'Save and test' : 'Save'}</Btn>
+          {w.connected && <Btn k="remove" busy={busy} cls="btn btn-danger" onClick={() => ask?.({ title: 'Remove custom bucket?', body: <p>Recordings of other channels go back to your default bucket, and automatic copies of them are turned off. Copies still waiting for the custom bucket are cancelled. Files already in it are not deleted.</p>, yes: 'Remove custom bucket', run: () => run('remove', { action: 'remove' }) })}>Remove custom bucket</Btn>}
+        </div>
+      </>}
+  </div>
+}
+
 function Camera() {
   return <section className="card" id="camera" aria-label="Phone Camera">
     <h3 className="card-h"><i className="fas fa-mobile-alt" /> Phone Camera</h3>
@@ -424,7 +489,7 @@ function Camera() {
   </section>
 }
 
-function Setup({ p, busy, act, ask, toast }: Ctx) {
+function Setup({ p, busy, act, ask, toast, refresh }: Ctx & { refresh: () => void }) {
   const [rec, setRec] = useState(p.auto_record)
   const s = p.s3
   const [s3f, setS3f] = useState({ s3_endpoint: s.endpoint ?? '', s3_region: s.region ?? '', s3_bucket: s.bucket ?? '', s3_prefix: s.prefix ?? '', s3_access_key: s.access_key ?? '', s3_secret_key: '' })
@@ -472,13 +537,14 @@ function Setup({ p, busy, act, ask, toast }: Ctx) {
         </div>
         <div className="st-opts">
           <Opt id="s3_path_style" on={pathStyle} set={setPathStyle} label="Path-style addressing" help="Leave this on for most non-AWS endpoints. Turn it off only if your provider needs virtual-hosted URLs." />
-          <Opt id="s3_auto_copy" on={auto} set={setAuto} label="Copy finished stream recordings automatically" help="When a live recording is converted to MP4, Specter also queues a copy to this bucket." />
+          <Opt id="s3_auto_copy" on={auto} set={setAuto} label="Copy finished stream recordings automatically" help="When a recording of your own stream finishes, Specter also queues a copy to this bucket." />
         </div>
         <div className="row-btns">
           <Btn k="s3s" busy={busy} cls="btn" disabled={!s3f.s3_endpoint.trim() || !s3f.s3_bucket.trim() || !s3f.s3_access_key.trim() || (!s.secret_set && !s3f.s3_secret_key)} onClick={() => { const b: Record<string, string> = { action: 'save_s3_settings', ...s3f }; if (pathStyle) b.s3_path_style = '1'; if (auto) b.s3_auto_copy = '1'; act('s3s', b, 'load') }}>Save and test</Btn>
           {s.connected && <Btn k="s3d" busy={busy} cls="btn btn-danger" onClick={() => ask?.({ title: 'Disconnect bucket?', body: <p>Remove this bucket from Specter? Existing objects in the bucket are not deleted.</p>, yes: 'Disconnect bucket', run: () => act('s3d', { action: 'disconnect_s3' }, 'load') })}>Disconnect bucket</Btn>}
         </div>
       </>}
+      <WatchedS3 key={`${s.connected}|${s.endpoint}|${s.bucket}|${s.access_key}`} main={s} toast={toast} ask={ask} refresh={refresh} />
     </section>
     <section className="card" id="ingest" aria-label="Sydney RTMPS ingest">
       <h3 className="card-h"><i className="fas fa-satellite-dish" /> Sydney RTMPS ingest</h3>
