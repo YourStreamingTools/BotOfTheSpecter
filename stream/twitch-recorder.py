@@ -537,7 +537,8 @@ class MySQLManager:
                         record_result = await cursor.fetchone()
                         await cursor.execute(
                             "SELECT 1 FROM stream_forward_settings "
-                            "WHERE enabled = 1 AND stream_key IS NOT NULL AND stream_key != '' LIMIT 1"
+                            "WHERE enabled = 1 AND stream_key IS NOT NULL AND stream_key != '' "
+                            "AND service != 'youtube_vertical' LIMIT 1"
                         )
                         forward_result = await cursor.fetchone()
                         if record_result or forward_result:

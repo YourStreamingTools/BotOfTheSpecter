@@ -218,6 +218,10 @@ _duration_probes: set[str] = set()
 
 # Phone camera relay: RTMP app "camera" is never recorded or forwarded, only relayed through the local MediaMTX.
 CAMERA_APP_NAME = "camera"
+# A channel's second, 9:16 stream: same key, published to /vertical instead of /app.
+VERTICAL_APP_NAME = "vertical"
+YOUTUBE_INGEST_URL = "rtmp://a.rtmp.youtube.com/live2/"
+_YOUTUBE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # RTSP, not RTMP: FLV can't carry Opus, and WebRTC viewers need Opus audio.
 MEDIAMTX_RTSP_HOST = os.getenv("MEDIAMTX_RTSP_HOST") or "127.0.0.1:8554"
 CAMERA_AUTH_HOST = "127.0.0.1"
@@ -696,6 +700,24 @@ async def get_streaming_settings(username):
         if userdb is not None:
             await userdb.ensure_closed()
 
+# The channel's YouTube key for its 9:16 stream, or None when that forwarding is off or the key is unusable.
+async def get_vertical_youtube_key(username):
+    userdb = None
+    try:
+        userdb = await userdb_connect(username)
+        async with userdb.cursor(aiomysql.DictCursor) as cursor:
+            await cursor.execute("SELECT stream_key FROM stream_forward_settings WHERE service = 'youtube_vertical' AND enabled = 1 LIMIT 1")
+            row = await cursor.fetchone()
+        key = ((row or {}).get("stream_key") or "").strip()
+        return key if _YOUTUBE_KEY_RE.match(key) else None
+    except Exception as e:
+        logger.error(f"Error in get_vertical_youtube_key for {username}: {e}")
+        return None
+    finally:
+        if userdb is not None:
+            await userdb.ensure_closed()
+
+
 class SessionRegistry:
     def __init__(self):
         self._sessions: dict[int, dict] = {}
@@ -709,6 +731,7 @@ class SessionRegistry:
             "username": None,
             "camera": None,
             "camera_device_id": None,
+            "vertical": False,
             "flv_file_path": None,
             "publish_started_at": None,
             "forwarding": None,
@@ -731,7 +754,7 @@ class SessionRegistry:
             logger.warning(f"force_disconnect callback raised: {e}")
         return True
 
-    def attach_publish(self, session_id: int, *, publishing_name: str, username: str, flv_file_path: str, camera: str | None = None, camera_device_id: int | None = None) -> None:
+    def attach_publish(self, session_id: int, *, publishing_name: str, username: str, flv_file_path: str, camera: str | None = None, camera_device_id: int | None = None, vertical: bool = False) -> None:
         s = self._sessions.get(session_id)
         if s is None:
             return
@@ -739,6 +762,7 @@ class SessionRegistry:
         s["username"] = username
         s["camera"] = camera
         s["camera_device_id"] = camera_device_id
+        s["vertical"] = vertical
         s["flv_file_path"] = flv_file_path
         s["publish_started_at"] = datetime.datetime.now()
 
@@ -746,11 +770,7 @@ class SessionRegistry:
         s = self._sessions.get(session_id)
         if s is None:
             return
-        # Mask the stream key portion of the Twitch ingest URL
-        masked = target_url
-        if "/app/" in target_url:
-            head, _, _ = target_url.partition("/app/")
-            masked = f"{head}/app/****"
+        masked = mask_stream_key(target_url)
         s["forwarding"] = {
             "target_url": masked,
             "ffmpeg_pid": ffmpeg_pid,
@@ -762,6 +782,11 @@ class SessionRegistry:
 
     def snapshot(self) -> list[dict]:
         return list(self._sessions.values())
+
+# Hide the stream key in any Twitch or YouTube ingest URL, including ones inside ffmpeg's error lines.
+def mask_stream_key(text: str) -> str:
+    return re.sub(r"(rtmps?://[^\s/]+/(?:app|live2)/)[^\s:'\"]+", r"\1****", text)
+
 
 class _StreamPipeSink:
     def __init__(self, real_file, ffmpeg_stdin):
@@ -963,28 +988,39 @@ class RTMP2FLVController(SimpleRTMPController):
             except ssl.SSLError as e:
                 logger.warning(f"Ignored SSL error after close notify: {e}")
             return
-        # Fetch streaming settings
-        twitch_key, forward_to_twitch = await get_streaming_settings(username)
+        # A channel may send one 16:9 and one 9:16 stream. A new publish replaces the old one of the same format,
+        # because an encoder that lost its connection leaves a dead session behind.
+        is_vertical = getattr(session, "rtmp_app", "") == VERTICAL_APP_NAME
+        for other in self.session_registry.snapshot():
+            if (other["id"] != id(session) and other.get("username") == username and not other.get("camera")
+                    and bool(other.get("vertical")) == is_vertical
+                    and self.session_registry.force_disconnect(other["id"])):
+                logger.info(f"{username}: new {'9:16' if is_vertical else '16:9'} publish, dropped the old session from {other.get('peer')}")
+        # The 9:16 stream never goes to Twitch.
+        twitch_key, forward_to_twitch = (None, False) if is_vertical else await get_streaming_settings(username)
+        youtube_key = await get_vertical_youtube_key(username) if is_vertical else None
         session.publishing_name = publishing_name
         start_date = datetime.datetime.now().strftime("%d-%m-%Y_%H-%M-%S")
-        file_path = os.path.join(user_dir, f"{start_date}.flv")
+        file_path = os.path.join(user_dir, f"{start_date}{'_vertical' if is_vertical else ''}.flv")
         session.flv_file_path = file_path
         session.twitch_key = twitch_key
         session.ffmpeg_process = None
         self.session_registry.attach_publish(
-            id(session), publishing_name=publishing_name, username=username, flv_file_path=file_path
+            id(session), publishing_name=publishing_name, username=username, flv_file_path=file_path, vertical=is_vertical
         )
-        # Set up FLV recording, optionally tee'd to ffmpeg for live Twitch forwarding
+        # Set up FLV recording, optionally tee'd to ffmpeg for live forwarding
         if forward_to_twitch and twitch_key:
             twitch_server_url = TWITCH_INGEST_SERVERS.get(self.twitch_server, TWITCH_INGEST_SERVERS[DEFAULT_INGEST_SERVER])
             twitch_url = f"{twitch_server_url}{twitch_key}"
             logger.info(f"Using Twitch ingest server: {self.twitch_server} ({twitch_server_url})")
-            await self._start_twitch_forwarding(session, file_path, twitch_url)
+            await self._start_forwarding(session, file_path, twitch_url, "Twitch")
+        elif youtube_key:
+            await self._start_forwarding(session, file_path, f"{YOUTUBE_INGEST_URL}{youtube_key}", "YouTube (9:16)")
         else:
             if forward_to_twitch and not twitch_key:
                 logger.warning(f"forward_to_twitch enabled for {username} but twitch_key is missing; recording only.")
             session.state = FLVFileWriter(output=file_path)
-        logger.info(f"Started recording stream {publishing_name} to {file_path}")
+        logger.info(f"Started recording {'9:16' if is_vertical else '16:9'} stream for {username} to {file_path}")
         await super().on_ns_publish(session, message)
 
     async def _camera_publish_ack(self, session, message) -> None:
@@ -1121,7 +1157,7 @@ class RTMP2FLVController(SimpleRTMPController):
         except Exception:
             pass
 
-    async def _spawn_ffmpeg_forwarder(self, twitch_url):
+    async def _spawn_ffmpeg_forwarder(self, target_url):
         command = [
             "ffmpeg",
             "-hide_banner",
@@ -1130,7 +1166,7 @@ class RTMP2FLVController(SimpleRTMPController):
             "-i", "pipe:0",
             "-c", "copy",
             "-f", "flv",
-            twitch_url,
+            target_url,
         ]
         return await asyncio.create_subprocess_exec(
             *command,
@@ -1139,13 +1175,14 @@ class RTMP2FLVController(SimpleRTMPController):
             stderr=subprocess.PIPE,
         )
 
-    async def _start_twitch_forwarding(self, session, file_path, twitch_url):
+    async def _start_forwarding(self, session, file_path, target_url, label):
         proc = None
+        session.forward_label = label
         try:
-            proc = await self._spawn_ffmpeg_forwarder(twitch_url)
+            proc = await self._spawn_ffmpeg_forwarder(target_url)
             writer = TeeFLVFileWriter(output=file_path, sink_stdin=proc.stdin)
         except Exception as e:
-            logger.error(f"Failed to start Twitch forwarding: {e}", exc_info=True)
+            logger.error(f"Failed to start {label} forwarding: {e}", exc_info=True)
             if proc is not None:
                 try:
                     proc.kill()
@@ -1161,8 +1198,8 @@ class RTMP2FLVController(SimpleRTMPController):
         session.drain_task = asyncio.create_task(self._drain_ffmpeg_stdin(session))
         session.health_monitor_task = asyncio.create_task(self.monitor_ffmpeg_health(session))
         session.ffmpeg_watcher_task = asyncio.create_task(self._watch_ffmpeg(session))
-        self.session_registry.attach_forwarding(id(session), target_url=twitch_url, ffmpeg_pid=proc.pid)
-        logger.info(f"Forwarding stream to Twitch via ffmpeg PID {proc.pid}: {twitch_url}")
+        self.session_registry.attach_forwarding(id(session), target_url=target_url, ffmpeg_pid=proc.pid)
+        logger.info(f"Forwarding stream to {label} via ffmpeg PID {proc.pid}: {mask_stream_key(target_url)}")
 
     async def _drain_ffmpeg_stdin(self, session):
         proc = session.ffmpeg_process
@@ -1187,7 +1224,7 @@ class RTMP2FLVController(SimpleRTMPController):
             async for line in proc.stderr:
                 decoded = line.decode(errors="replace").rstrip()
                 if decoded:
-                    logger.info(f"[ffmpeg] {decoded}")
+                    logger.info(f"[ffmpeg] {mask_stream_key(decoded)}")
         except asyncio.CancelledError:
             return
         except Exception:
@@ -1217,7 +1254,7 @@ class RTMP2FLVController(SimpleRTMPController):
         if rc == 0:
             logger.info(f"FFmpeg exited cleanly{tail}.")
         else:
-            logger.error(f"FFmpeg exited with code {rc}{tail}; Twitch forwarding stopped.")
+            logger.error(f"FFmpeg exited with code {rc}{tail}; {getattr(session, 'forward_label', 'Twitch')} forwarding stopped.")
 
     async def monitor_ffmpeg_health(self, session):
         try:
@@ -1355,7 +1392,7 @@ class RTMP2FLVController(SimpleRTMPController):
         # Convert FLV to MP4 using FFmpeg
         flv_file_path = session.flv_file_path
         asyncio.create_task(self.convert_flv_to_mp4_background(session, flv_file_path))
-        logger.info(f"Started background conversion for {session.publishing_name}.")
+        logger.info(f"Started background conversion for {flv_file_path}.")
         await super().on_stream_closed(session, exception)
 
     async def convert_flv_to_mp4_background(self, session, flv_file_path: str):

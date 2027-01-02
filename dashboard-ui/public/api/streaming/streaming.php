@@ -61,7 +61,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!$betaRe('rerun_id', '/^\d{1,10}$/') || !$betaRe('file_size', '/^\d{0,15}$/')) beta_cm_fail('Unknown action.');
     foreach (['vod_duration', 'file_duration'] as $k) if (!$betaRe($k, '/^[0-9hmsHMS:.]{0,20}$/')) beta_cm_fail('That duration is not valid.');
     if (!$betaRe('rerun_at', '/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/')) beta_cm_fail('Pick a valid start time.');
-    foreach (['twitch_key', 'forward_youtube_key', 'forward_kick_key', 'forward_trovo_key'] as $k) if (!$betaRe($k, '/^[\x21-\x7e]{0,256}$/')) beta_cm_fail('That stream key is not valid.');
+    foreach (['twitch_key', 'forward_youtube_key', 'forward_youtube_vertical_key', 'forward_kick_key', 'forward_trovo_key'] as $k) if (!$betaRe($k, '/^[\x21-\x7e]{0,256}$/')) beta_cm_fail('That stream key is not valid.');
     foreach (['s3_endpoint' => 500, 's3_region' => 64, 's3_bucket' => 255, 's3_prefix' => 255, 's3_access_key' => 512, 's3_secret_key' => 512] as $k => $max) if (!$betaS($k, $max)) beta_cm_fail('That S3 setting is too long.');
     foreach ($_POST as $k => $v) if (is_array($v) && $k !== 'items') beta_cm_fail('Unknown action.');
     if (isset($_POST['items'])) {

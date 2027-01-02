@@ -496,6 +496,11 @@ function Setup({ p, busy, act, ask, toast, refresh }: Ctx & { refresh: () => voi
   const [tk, setTk] = useState(p.ingest.twitch_key), [fwdTw, setFwdTw] = useState(p.ingest.forward_to_twitch)
   const [fwd, setFwd] = useState(() => p.forward.map((f) => ({ ...f })))
   const y = p.youtube
+  // The 9:16 stream uses the same server and key as the main one, with /vertical in place of /app.
+  const rtmpsVertical = p.ingest.rtmps.replace(/\/[^/]*$/, '/vertical')
+  const fwdKey = (s: string) => fwd.find((f) => f.service === s)?.stream_key.trim() ?? ''
+  const vert = fwd.find((f) => f.service === 'youtube_vertical')
+  const vertErr = !vert ? '' : vert.enabled && !vert.stream_key.trim() ? 'Enter a stream key to turn this on.' : vert.stream_key.trim() && !/^[A-Za-z0-9_-]{1,128}$/.test(vert.stream_key.trim()) ? 'Paste only the stream key, not the server address.' : vert.stream_key.trim() && vert.stream_key.trim() === fwdKey('youtube') ? 'Use a different stream key from your main YouTube stream.' : ''
   const keyOk = (k: string) => /^[\x21-\x7e]{0,256}$/.test(k)
   const s3Field = (k: keyof typeof s3f, l: string, ph = '', help?: string, wide = false) => <div className={wide ? 'fld fld-wide' : 'fld'}><label htmlFor={k}>{l}</label><input id={k} className="input" type="text" autoComplete="off" maxLength={k === 's3_endpoint' ? 512 : 256} placeholder={ph} value={s3f[k]} onChange={(e) => setS3f({ ...s3f, [k]: e.target.value })} />{help && <span className="muted small">{help}</span>}</div>
   return <div className="st-setup">
@@ -553,9 +558,10 @@ function Setup({ p, busy, act, ask, toast, refresh }: Ctx & { refresh: () => voi
         <div className="row-btns"><a className="btn" href="https://support.botofthespecter.com" target="_blank" rel="noopener noreferrer"><i className="fas fa-headset" /> Visit Support Page</a></div>
       </> : <>
         {p.ingest.has_slot ? <div className="notice notice-info"><i className="fas fa-circle-info" /> <span>{p.ingest.unlimited ? 'This channel has an ingest slot with no storage cap. Files are still removed after 24 hours.' : 'This channel has an ingest slot. Live publishes are recorded on Sydney (100GB cap, 24 hours).'}</span></div>
-          : <div className="notice notice-warn"><i className="fas fa-circle-exclamation" /> <span>This channel does not have an ingest slot yet. The Sydney server refuses the publish until a slot is granted (five channels max).</span></div>}
+          : <div className="notice notice-warn"><i className="fas fa-circle-exclamation" /> <span>This channel does not have an ingest slot yet. The Sydney server refuses the publish until a slot is granted.</span></div>}
         <p className="muted">Point OBS (or any encoder) at this server to record on Specter and optionally forward to Twitch.</p>
         <div className="st-form"><div className="fld fld-wide"><label htmlFor="rtmps">OBS server</label><div className="st-secret"><input id="rtmps" className="input mono" readOnly value={p.ingest.rtmps} /><Copy v={p.ingest.rtmps} toast={toast} /></div></div>
+          {p.ingest.has_slot && <div className="fld fld-wide"><label htmlFor="rtmps-v">OBS server for a vertical (9:16) stream</label><div className="st-secret"><input id="rtmps-v" className="input mono" readOnly value={rtmpsVertical} /><Copy v={rtmpsVertical} toast={toast} /></div><span className="muted small">Optional. Your slot takes one 16:9 and one 9:16 stream at the same time, both with the Specter stream key below. The vertical one is recorded as its own file, counts toward your storage, and is never sent to Twitch. To forward it, set up YouTube Vertical under "Stream Forwarding".</span></div>}
         {!p.act_as && <>
           <div className="fld"><label htmlFor="spk">Specter stream key</label><div className="st-secret"><Secret id="spk" value={p.ingest.specter_key} label="Specter stream key" readOnly warn ask={ask} /><Copy v={p.ingest.specter_key} toast={toast} /></div><span className="muted small">Your API Key (on your profile) is the stream key for our servers.</span></div>
           <div className="fld"><label htmlFor="tk">Twitch Stream Key</label><Secret id="tk" value={tk} onChange={setTk} label="Twitch stream key" warn ask={ask} /></div>
@@ -568,13 +574,14 @@ function Setup({ p, busy, act, ask, toast, refresh }: Ctx & { refresh: () => voi
     </section>
     <section className="card" id="forward" aria-label="Stream Forwarding">
       <h3 className="card-h"><i className="fas fa-broadcast-tower" /> Stream Forwarding</h3>
-      <p className="muted">Forwarding restreams your Twitch broadcast live to other platforms while it is recorded. It works on its own from the recording setting: you can forward without recording, or do both.</p>
+      <p className="muted">Forwarding restreams your Twitch broadcast live to other platforms while it is recorded. It works on its own from the recording setting: you can forward without recording, or do both. YouTube Vertical is different: it forwards the separate 9:16 stream you send to Specter, not your Twitch broadcast.</p>
       <div className="st-fwd">{fwd.map((f, i) => <div key={f.service} className="st-fwd-block">
         <div className="st-fwd-head">{f.icon && /^(https?:)?\//.test(f.icon) ? <img src={f.icon} alt="" /> : <i className={f.icon || 'fas fa-broadcast-tower'} />}<b>{f.label}</b></div>
         <Secret id={`fwd-${f.service}`} value={f.stream_key} label={`${f.label} stream key`} onChange={(v) => setFwd(fwd.map((x, j) => j === i ? { ...x, stream_key: v } : x))} />
         <Opt id={`fwd-on-${f.service}`} on={f.enabled} disabled={p.act_as} set={(v) => setFwd(fwd.map((x, j) => j === i ? { ...x, enabled: v } : x))} label="Enable forwarding" />
+        {f.service === 'youtube_vertical' && <span className={vertErr ? 'small st-fwd-err' : 'muted small'}>{vertErr || (p.ingest.has_slot ? 'Needs its own YouTube stream key. Changes apply the next time you start the vertical stream.' : 'Needs an ingest slot, which this channel does not have yet.')}</span>}
       </div>)}</div>
-      <div className="row-btns"><Btn k="fwd" busy={busy} cls="btn" disabled={p.act_as || fwd.some((f) => !keyOk(f.stream_key))} onClick={() => { const b: Record<string, string> = { save_forward_settings: '1' }; fwd.forEach((f) => { b[`forward_${f.service}_key`] = f.stream_key; if (f.enabled) b[`forward_${f.service}_enabled`] = 'on' }); act('fwd', b, 'load') }}>Save Forwarding Settings</Btn></div>
+      <div className="row-btns"><Btn k="fwd" busy={busy} cls="btn" disabled={p.act_as || vertErr !== '' || fwd.some((f) => !keyOk(f.stream_key))} onClick={() => { const b: Record<string, string> = { save_forward_settings: '1' }; fwd.forEach((f) => { b[`forward_${f.service}_key`] = f.stream_key; if (f.enabled) b[`forward_${f.service}_enabled`] = 'on' }); act('fwd', b, 'load') }}>Save Forwarding Settings</Btn></div>
     </section>
     <Camera />
   </div>

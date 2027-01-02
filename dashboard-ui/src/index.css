@@ -2330,7 +2330,8 @@ span.vault-art { cursor: default; }
 .st-yt-thumb { width: 48px; height: 48px; border-radius: 50%; object-fit: cover; display: grid; place-items: center; background: var(--panel-2); color: var(--red); }
 .st-yt-main { display: grid; flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
 .st-fwd { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; margin-bottom: 10px; }
-.st-fwd-block { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.st-fwd-block { display: grid; align-content: start; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; min-width: 0; }
+.st-fwd-err { color: var(--err-ink); }
 .st-fwd-head { display: flex; align-items: center; gap: 8px; }
 .st-fwd-head img { width: 22px; height: 22px; }
 @media (max-width: 600px) { .st-file-acts { display: grid; grid-template-columns: 1fr; } .st-file-acts .btn { width: 100%; } }

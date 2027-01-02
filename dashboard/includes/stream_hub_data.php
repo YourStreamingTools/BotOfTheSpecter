@@ -235,14 +235,17 @@ $forwardToTwitch = 0;
 $settingsId = null;
 $hasSlot = false;
 $quotaBytes = 0;
-$allowedForwardServices = ['youtube', 'kick', 'trovo'];
+// youtube_vertical is the 9:16 stream sent to our own ingest (stream.py); twitch-recorder.py forwards the others.
+$allowedForwardServices = ['youtube', 'youtube_vertical', 'kick', 'trovo'];
 $forwardServiceLabels = [
     'youtube' => 'YouTube',
+    'youtube_vertical' => 'YouTube Vertical (9:16)',
     'kick' => 'Kick.com',
     'trovo' => 'Trovo.live',
 ];
 $forwardServiceIcons = [
     'youtube' => ['type' => 'img', 'value' => 'https://cdn.brandfetch.io/idVfYwcuQz/theme/dark/symbol.svg?c=1bxid64Mup7aczewSAYMX&t=1728452988041'],
+    'youtube_vertical' => ['type' => 'img', 'value' => 'https://cdn.brandfetch.io/idVfYwcuQz/theme/dark/symbol.svg?c=1bxid64Mup7aczewSAYMX&t=1728452988041'],
     'kick' => ['type' => 'img', 'value' => 'https://cdn.brandfetch.io/id3gkQXO6j/w/400/h/400/theme/dark/icon.jpeg?c=1bxid64Mup7aczewSAYMX&t=1752548681236'],
     'trovo' => ['type' => 'img', 'value' => 'https://cdn.brandfetch.io/idiHGB0VOK/theme/dark/logo.svg?c=1bxid64Mup7aczewSAYMX&t=1772202851934'],
 ];
@@ -258,7 +261,7 @@ if ($loadStmt) {
     $loadStmt->close();
 }
 
-$loadFwdStmt = $db->prepare("SELECT service, stream_key, enabled FROM stream_forward_settings WHERE service IN ('youtube', 'kick', 'trovo')");
+$loadFwdStmt = $db->prepare("SELECT service, stream_key, enabled FROM stream_forward_settings WHERE service IN ('youtube', 'youtube_vertical', 'kick', 'trovo')");
 if ($loadFwdStmt) {
     $loadFwdStmt->execute();
     $loadFwdResult = $loadFwdStmt->get_result();
@@ -317,8 +320,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_recording_settin
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_forward_settings'])) {
+    $verticalKey = trim((string) ($_POST['forward_youtube_vertical_key'] ?? ''));
+    $verticalOn = isset($_POST['forward_youtube_vertical_enabled']);
+    if ($verticalKey !== '' && !preg_match('/^[A-Za-z0-9_-]{1,128}$/', $verticalKey)) {
+        stream_hub_redirect('forward', 'The YouTube Vertical stream key is not valid. Paste only the key, not the server address.', 'is-danger');
+    }
+    if ($verticalOn && $verticalKey === '') {
+        stream_hub_redirect('forward', 'Enter a stream key for YouTube Vertical before turning it on.', 'is-danger');
+    }
+    if ($verticalKey !== '' && $verticalKey === trim((string) ($_POST['forward_youtube_key'] ?? ''))) {
+        stream_hub_redirect('forward', 'YouTube Vertical needs a different stream key from your main YouTube stream.', 'is-danger');
+    }
     $fwdSaveOk = true;
     foreach ($allowedForwardServices as $svc) {
+        // A page opened before a service was added does not send it, so leave what is saved.
+        if (!isset($_POST["forward_{$svc}_key"])) {
+            continue;
+        }
         $streamKey = trim(strip_tags((string) ($_POST["forward_{$svc}_key"] ?? '')));
         $fwdEnabled = isset($_POST["forward_{$svc}_enabled"]) ? 1 : 0;
         $fwdStmt = $db->prepare(
