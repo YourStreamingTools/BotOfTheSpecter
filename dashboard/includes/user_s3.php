@@ -54,20 +54,56 @@ function user_s3_ip_public(string $ip): bool
     return (bool) filter_var($ip, FILTER_VALIDATE_IP, $flags);
 }
 
+// Every address of a public host, or an empty list when it has none or any of them is private.
+function user_s3_public_ips(string $host): array
+{
+    static $seen = [];
+    return $seen[$host] ??= user_s3_lookup_public_ips($host);
+}
+
 function user_s3_host_public(string $host): bool
+{
+    return user_s3_public_ips($host) !== [];
+}
+
+// The host names a client would contact: the endpoint, plus bucket.endpoint when path-style is off.
+function user_s3_contact_hosts(array $row): array
+{
+    $host = (string) parse_url(user_s3_normalise_endpoint((string) ($row['endpoint'] ?? '')), PHP_URL_HOST);
+    $hosts = [$host];
+    if ((int) ($row['path_style'] ?? 1) !== 1 && !filter_var(trim($host, '[]'), FILTER_VALIDATE_IP)) {
+        $hosts[] = trim((string) ($row['bucket'] ?? '')) . '.' . $host;
+    }
+    return $hosts;
+}
+
+function user_s3_hosts_ok(array $row): bool
+{
+    if (!user_s3_endpoint_ok((string) ($row['endpoint'] ?? ''))) {
+        return false;
+    }
+    foreach (user_s3_contact_hosts($row) as $host) {
+        if (!user_s3_host_public($host)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function user_s3_lookup_public_ips(string $host): array
 {
     $host = strtolower(trim($host));
     if ($host !== '' && $host[0] === '[' && substr($host, -1) === ']') {
         $host = substr($host, 1, -1);
     }
     if ($host === '' || $host === 'localhost' || str_ends_with($host, '.localhost') || str_ends_with($host, '.local')) {
-        return false;
+        return [];
     }
     if (filter_var($host, FILTER_VALIDATE_IP)) {
-        return user_s3_ip_public($host);
+        return user_s3_ip_public($host) ? [$host] : [];
     }
     if (!preg_match('/^[a-z0-9._-]+$/i', $host) || strpos($host, '..') !== false) {
-        return false;
+        return [];
     }
     $ips = [];
     $v4 = @gethostbynamel($host);
@@ -82,15 +118,12 @@ function user_s3_host_public(string $host): bool
             }
         }
     }
-    if (!$ips) {
-        return false;
-    }
     foreach ($ips as $ip) {
         if (!user_s3_ip_public((string) $ip)) {
-            return false;
+            return [];
         }
     }
-    return true;
+    return $ips;
 }
 
 function user_s3_endpoint_ok(string $endpoint): bool
@@ -206,7 +239,7 @@ function user_s3_public_row(?array $row): array
 
 function user_s3_client(array $row, int $timeout = 0)
 {
-    if (!user_s3_load_aws()) {
+    if (!user_s3_hosts_ok($row) || !user_s3_load_aws()) {
         return null;
     }
     $endpoint = user_s3_normalise_endpoint((string) ($row['endpoint'] ?? ''));
@@ -225,8 +258,17 @@ function user_s3_client(array $row, int $timeout = 0)
         ],
         'suppress_php_deprecation_warning' => true,
     ];
+    // Connect only to the addresses just checked, and never follow a redirect elsewhere.
+    $port = (int) (parse_url($endpoint, PHP_URL_PORT) ?: (str_starts_with(strtolower($endpoint), 'http://') ? 80 : 443));
+    $pins = [];
+    foreach (user_s3_contact_hosts($row) as $host) {
+        if (!filter_var(trim($host, '[]'), FILTER_VALIDATE_IP)) {
+            $pins[] = strtolower($host) . ':' . $port . ':' . implode(',', user_s3_public_ips($host));
+        }
+    }
+    $config['http'] = ['allow_redirects' => false, 'curl' => [CURLOPT_RESOLVE => $pins]];
     if ($timeout > 0) {
-        $config['http'] = ['connect_timeout' => 3, 'timeout' => $timeout];
+        $config['http'] += ['connect_timeout' => 3, 'timeout' => $timeout];
     }
     return new \Aws\S3\S3Client($config);
 }
@@ -330,6 +372,9 @@ function user_s3_test(array $row): array
     }
     if (!user_s3_bucket_ok($bucket)) {
         return ['ok' => false, 'error' => 'bad_bucket'];
+    }
+    if (!user_s3_hosts_ok($row)) {
+        return ['ok' => false, 'error' => 'bad_endpoint'];
     }
     if (!user_s3_prefix_ok((string) ($row['prefix'] ?? ''))) {
         return ['ok' => false, 'error' => 'bad_prefix'];

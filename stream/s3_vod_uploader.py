@@ -113,6 +113,21 @@ def endpoint_ok(raw):
     return _host_is_public(parsed.hostname)
 
 
+# Also checks bucket.endpoint, the host contacted when path-style is off.
+def hosts_ok(row):
+    if not endpoint_ok(row.get("endpoint") or ""):
+        return False
+    path_style = row.get("path_style")
+    if path_style is None or int(path_style):
+        return True
+    host = urlparse(_normalise_endpoint(row.get("endpoint") or "")).hostname
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return _host_is_public(f"{(row.get('bucket') or '').strip()}.{host}")
+
+
 _ID_NAME = re.compile(r"^twitch[- ]\d{1,20}$", re.I)
 
 
@@ -181,6 +196,8 @@ def make_client(row):
     import boto3
     from botocore.config import Config as BotoConfig
 
+    if not hosts_ok(row):
+        raise ValueError("s3_endpoint_rejected")
     endpoint = _normalise_endpoint(row.get("endpoint") or "")
     region = (row.get("region") or "").strip() or "us-east-1"
     return boto3.client(
