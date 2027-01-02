@@ -78,6 +78,13 @@ def _normalise_endpoint(raw):
     return raw.rstrip("/")
 
 
+# is_global also rules out shared ranges such as 100.64.0.0/10.
+def _ip_is_public(raw):
+    ip = ipaddress.ip_address(raw)
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+
 def _host_is_public(host):
     host = (host or "").strip().lower()
     if host.startswith("[") and host.endswith("]"):
@@ -91,15 +98,7 @@ def _host_is_public(host):
     if not infos:
         return False
     for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
+        if not _ip_is_public(info[4][0]):
             return False
     return True
 
@@ -192,6 +191,50 @@ def vacant_object_key(client, bucket, prefix, basename):
     return None
 
 
+# Resolve, check and connect to the same address, so a DNS change after hosts_ok() gains nothing.
+def _only_public_addresses(client):
+    from botocore.awsrequest import AWSHTTPConnection, AWSHTTPConnectionPool, AWSHTTPSConnection, AWSHTTPSConnectionPool
+    from urllib3.exceptions import NewConnectionError
+
+    class PublicOnly:
+        def _new_conn(self):
+            name = self._dns_host
+            try:
+                found = socket.getaddrinfo(name.strip("[]"), self.port, type=socket.SOCK_STREAM)
+            except OSError as e:
+                raise NewConnectionError(self, f"Could not resolve host: {e}") from e
+            addresses = list(dict.fromkeys(info[4][0] for info in found))
+            if not addresses or not all(_ip_is_public(a) for a in addresses):
+                raise NewConnectionError(self, "s3_endpoint_rejected")
+            # The real name goes back afterwards because TLS checks the certificate against it.
+            try:
+                for n, address in enumerate(addresses, 1):
+                    self._dns_host = address
+                    try:
+                        return super()._new_conn()
+                    except Exception:
+                        if n == len(addresses):
+                            raise
+            finally:
+                self._dns_host = name
+
+    class PublicHTTP(PublicOnly, AWSHTTPConnection):
+        pass
+
+    class PublicHTTPS(PublicOnly, AWSHTTPSConnection):
+        pass
+
+    class PublicHTTPPool(AWSHTTPConnectionPool):
+        ConnectionCls = PublicHTTP
+
+    class PublicHTTPSPool(AWSHTTPSConnectionPool):
+        ConnectionCls = PublicHTTPS
+
+    manager = client._endpoint.http_session._manager
+    manager.pool_classes_by_scheme = {"http": PublicHTTPPool, "https": PublicHTTPSPool}
+    return client
+
+
 def make_client(row):
     import boto3
     from botocore.config import Config as BotoConfig
@@ -200,16 +243,19 @@ def make_client(row):
         raise ValueError("s3_endpoint_rejected")
     endpoint = _normalise_endpoint(row.get("endpoint") or "")
     region = (row.get("region") or "").strip() or "us-east-1"
-    return boto3.client(
+    client = boto3.client(
         "s3",
         endpoint_url=endpoint,
         region_name=region,
         aws_access_key_id=row.get("access_key") or "",
         aws_secret_access_key=row.get("secret_key") or "",
         config=BotoConfig(
+            # No proxy from the environment: it would resolve names for us, unchecked.
+            proxies={},
             s3={"addressing_style": "path" if int(1 if row.get("path_style") is None else row.get("path_style")) else "virtual"}
         ),
     )
+    return _only_public_addresses(client)
 
 
 async def set_title(pool, job_id, title):

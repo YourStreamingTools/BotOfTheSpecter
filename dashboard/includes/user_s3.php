@@ -51,6 +51,16 @@ function user_s3_normalise_endpoint(string $raw): string
 function user_s3_ip_public(string $ip): bool
 {
     $flags = FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE;
+    // An IPv4 address written as IPv6 (::ffff:127.0.0.1) is judged as the IPv4 address it reaches.
+    $packed = (string) @inet_pton($ip);
+    if (strlen($packed) === 16 && str_starts_with($packed, str_repeat("\0", 10) . "\xff\xff")) {
+        $ip = (string) inet_ntop(substr($packed, 12));
+    }
+    // Shared range 100.64.0.0/10, which the flags above let through.
+    $long = ip2long($ip);
+    if ($long !== false && ($long & 0xFFC00000) === 0x64400000) {
+        return false;
+    }
     return (bool) filter_var($ip, FILTER_VALIDATE_IP, $flags);
 }
 
@@ -270,7 +280,16 @@ function user_s3_client(array $row, int $timeout = 0)
     if ($timeout > 0) {
         $config['http'] += ['connect_timeout' => 3, 'timeout' => $timeout];
     }
-    return new \Aws\S3\S3Client($config);
+    $client = new \Aws\S3\S3Client($config);
+    // The SDK can build a different host from some bucket names, so refuse any that was not checked and pinned.
+    $allowed = array_map('strtolower', user_s3_contact_hosts($row));
+    $client->getHandlerList()->appendSign(\Aws\Middleware::mapRequest(static function ($request) use ($allowed) {
+        if (!in_array(strtolower($request->getUri()->getHost()), $allowed, true)) {
+            throw new \RuntimeException('s3_endpoint_rejected');
+        }
+        return $request;
+    }), 'user_s3.host_check');
+    return $client;
 }
 
 function user_s3_list_vods(array $row): array
